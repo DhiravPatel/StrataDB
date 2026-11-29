@@ -13,7 +13,8 @@ pub use engine::{
     read_backup_manifest, restore_backup, verify_backup, BackupManifest, BackupReport, CommitLevel,
     CompactionOptions, CompactionReport, Engine, EngineOptions, EngineStats, FlushReport,
     IndexCheck, IndexRebuildReport, OpenReport, RestoreReport, RetentionReport, SegmentHandle,
-    SegmentIndexes, Snapshot, TenantUsage, UpgradeReport, WriteReceipt, WriteTimings,
+    SegmentIndexes, Snapshot, SnapshotIdentity, TenantUsage, UpgradeReport, WriteReceipt,
+    WriteTimings,
 };
 pub use idempotency::IdempotencyKey;
 pub use manifest::{Manifest, RetentionPolicy, SegmentEntry};

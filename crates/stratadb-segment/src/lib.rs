@@ -18,6 +18,7 @@
 pub mod bloom;
 mod columns;
 pub mod ngram;
+pub mod stats;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

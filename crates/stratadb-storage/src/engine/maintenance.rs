@@ -84,6 +84,9 @@ pub struct SegmentIndexes {
     pub bloom_bytes: usize,
     pub ngram_fields: Vec<String>,
     pub ngram_bytes: usize,
+    /// Fields with column statistics (ADR-0048), and their decoded size.
+    pub stats_fields: usize,
+    pub stats_bytes: usize,
     /// Present when verified.
     pub check: Option<IndexCheck>,
 }
@@ -325,11 +328,17 @@ impl Shared {
         let deletable: Vec<Arc<SegmentHandle>> = {
             let mut st = self.state.lock();
             // Unreferenced (only this list holds it) and old enough
-            // (STRATA-SYS-17-004).
+            // (STRATA-SYS-17-004). Once encryption is on, a replaced
+            // plaintext segment is not kept for the lifetime: it would leave
+            // readable data on disk after an encryption upgrade (ADR-0024).
             let lifetime = self.opts.old_segments_lifetime;
+            let encrypted = self.keys.is_some();
             let (del, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.obsolete)
                 .into_iter()
-                .partition(|(h, at)| Arc::strong_count(h) == 1 && at.elapsed() >= lifetime);
+                .partition(|(h, at)| {
+                    Arc::strong_count(h) == 1
+                        && (at.elapsed() >= lifetime || (encrypted && !h.reader.is_sealed()))
+                });
             st.obsolete = keep;
             del.into_iter().map(|(h, _)| h).collect::<Vec<_>>()
         };
@@ -592,6 +601,7 @@ impl Shared {
         for h in segs.iter() {
             let bloom = h.bloom();
             let ngram = h.ngram();
+            let stats = h.column_stats();
             let check = if verify {
                 let rows = h.reader.read_rows()?;
                 let refs: Vec<RowRef<'_>> = rows
@@ -605,11 +615,13 @@ impl Shared {
                 let mut false_negatives =
                     bloom.map(|b| b.false_negatives(&refs)).unwrap_or_default();
                 false_negatives.extend(ngram.map(|n| n.false_negatives(&refs)).unwrap_or_default());
+                false_negatives.extend(stats.map(|s| s.false_negatives(&refs)).unwrap_or_default());
                 let expected = self.index_extensions(&refs);
                 let footer = h.reader.footer();
                 let current = [
                     stratadb_segment::bloom::EXT_BLOOM,
                     stratadb_segment::ngram::EXT_NGRAM,
+                    stratadb_segment::stats::EXT_STATS,
                 ]
                 .iter()
                 .all(|tag| {
@@ -635,6 +647,8 @@ impl Shared {
                     .map(|n| n.fields().map(|f| f.describe()).collect())
                     .unwrap_or_default(),
                 ngram_bytes: ngram.map_or(0, |n| n.size_bytes()),
+                stats_fields: stats.map_or(0, |s| s.fields.len()),
+                stats_bytes: stats.map_or(0, |s| s.size_bytes()),
                 check,
             });
         }

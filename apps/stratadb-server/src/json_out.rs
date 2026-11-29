@@ -134,6 +134,15 @@ struct Column {
 /// Append `rows` as a JSON array of objects keyed by `names` (unique), in
 /// sorted key order, missing values omitted.
 pub fn write_rows(names: &[String], rows: &[Vec<Datum>], out: &mut Vec<u8>) {
+    out.push(b'[');
+    write_row_objects(names, rows, out);
+    out.push(b']');
+}
+
+/// The row objects of [`write_rows`] separated by commas, without the
+/// brackets: a streamed result's blocks joined with `,` form the array's
+/// contents.
+pub fn write_row_objects(names: &[String], rows: &[Vec<Datum>], out: &mut Vec<u8>) {
     let mut order: Vec<usize> = (0..names.len()).collect();
     order.sort_by(|a, b| names[*a].cmp(&names[*b]));
     let keys: Vec<Vec<u8>> = order
@@ -146,7 +155,6 @@ pub fn write_rows(names: &[String], rows: &[Vec<Datum>], out: &mut Vec<u8>) {
         })
         .collect();
     let mut cols: Vec<Column> = order.iter().map(|_| Column::default()).collect();
-    out.push(b'[');
     for (bi, block) in rows.chunks(BLOCK_ROWS).enumerate() {
         // Column at a time: one tight loop per column over the block.
         for (col, j) in cols.iter_mut().zip(&order) {
@@ -183,7 +191,6 @@ pub fn write_rows(names: &[String], rows: &[Vec<Datum>], out: &mut Vec<u8>) {
             out.push(b'}');
         }
     }
-    out.push(b']');
 }
 
 /// The bytes of `envelope` serialized as a JSON object with `raw_key` added,
@@ -283,6 +290,38 @@ impl http_body::Body for ChunkedBody {
 
     fn size_hint(&self) -> http_body::SizeHint {
         http_body::SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// A response body whose chunks arrive on a bounded channel while the query
+/// runs (spec STRATA-SYS-06-002). Hyper pulls a chunk only when the
+/// connection can take it, so a full socket fills the channel, and a full
+/// channel blocks the producer: backpressure into the query. Dropping the
+/// body (the client went away) closes the channel, which the producer sees
+/// as a send error.
+#[derive(Debug)]
+pub struct StreamBody {
+    rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+}
+
+impl StreamBody {
+    pub fn new(rx: tokio::sync::mpsc::Receiver<bytes::Bytes>) -> Self {
+        StreamBody { rx }
+    }
+}
+
+impl http_body::Body for StreamBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<bytes::Bytes>, Self::Error>>> {
+        self.get_mut()
+            .rx
+            .poll_recv(cx)
+            .map(|c| c.map(|b| Ok(http_body::Frame::data(b))))
     }
 }
 

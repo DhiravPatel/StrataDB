@@ -78,6 +78,9 @@ pub struct ServerConfig {
     /// Per-segment partial aggregate cache bytes (0 disables it; spec
     /// STRATA-ARCH-09-002, ADR-0045). Capped at the cache memory region.
     pub partial_cache_bytes: usize,
+    /// Whole-query result cache bytes (0 disables it; queries opt in with
+    /// `use_query_cache`; ADR-0046). Capped at the cache memory region.
+    pub result_cache_bytes: usize,
 }
 
 /// Limits for one tenant; `None` = unlimited.
@@ -134,6 +137,7 @@ impl Default for ServerConfig {
             plan_cache_entries: 10_000,
             plan_cache_bytes: 64 << 20,
             partial_cache_bytes: 0,
+            result_cache_bytes: 0,
         }
     }
 }
@@ -158,6 +162,8 @@ pub struct AppState {
     plan_cache: Arc<plan_cache::PlanCache>,
     /// Per-segment partial aggregates shared by all queries (ADR-0045).
     partial_cache: Option<Arc<stratadb_query::PartialCache>>,
+    /// Whole-query results for queries that opt in (ADR-0046).
+    result_cache: Option<Arc<stratadb_query::ResultCache>>,
     running: Arc<std::sync::Mutex<std::collections::HashMap<String, Running>>>,
     auth_limiter: Arc<std::sync::Mutex<AuthLimiter>>,
     audit: Option<Arc<audit::AuditLog>>,
@@ -301,6 +307,12 @@ impl AppState {
                     None,
                 ))
             }),
+            result_cache: (cfg.result_cache_bytes > 0).then(|| {
+                Arc::new(stratadb_query::ResultCache::new(
+                    cfg.result_cache_bytes,
+                    None,
+                ))
+            }),
             running: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             auth_limiter: Arc::new(std::sync::Mutex::new(AuthLimiter {
                 window: Instant::now(),
@@ -338,6 +350,13 @@ impl AppState {
             // Charged to the cache region and no larger than it.
             let bytes = (self.cfg.partial_cache_bytes as u64).min(m.plan.cache);
             self.partial_cache = Some(Arc::new(stratadb_query::PartialCache::new(
+                usize::try_from(bytes).unwrap_or(usize::MAX),
+                Some(Arc::clone(&m.cache)),
+            )));
+        }
+        if self.cfg.result_cache_bytes > 0 {
+            let bytes = (self.cfg.result_cache_bytes as u64).min(m.plan.cache);
+            self.result_cache = Some(Arc::new(stratadb_query::ResultCache::new(
                 usize::try_from(bytes).unwrap_or(usize::MAX),
                 Some(Arc::clone(&m.cache)),
             )));
@@ -522,6 +541,23 @@ fn status_of(k: ErrorKind) -> StatusCode {
 
 /// Convert an error into a response. Internal details (paths, OS errors) are
 /// logged server-side and replaced by a generic message (spec §18.9).
+/// The JSON error object of [`error_response`] (also ends a stream that
+/// failed after rows were sent).
+fn error_body(e: &Error) -> J {
+    let k = e.kind();
+    let msg = match k {
+        ErrorKind::Corruption | ErrorKind::Io | ErrorKind::Internal => {
+            tracing::error!(component = "server", kind = k.as_str(), detail = %e, "internal error (details withheld from client)");
+            "internal storage error; see server logs".to_owned()
+        }
+        ErrorKind::Indeterminate => {
+            "the write outcome is unknown; retry with the same data (at-least-once)".to_owned()
+        }
+        _ => e.to_string(),
+    };
+    json!({"error": k.as_str(), "message": msg, "retryable": k.is_retryable()})
+}
+
 fn error_response(e: &Error) -> Response {
     let k = e.kind();
     let msg = match k {
@@ -534,7 +570,8 @@ fn error_response(e: &Error) -> Response {
         }
         _ => e.to_string(),
     };
-    let body = Json(json!({"error": k.as_str(), "message": msg, "retryable": k.is_retryable()}));
+    let _ = msg;
+    let body = Json(error_body(e));
     let status = status_of(k);
     if k.is_retryable() {
         (status, [(header::RETRY_AFTER, "1")], body).into_response()
@@ -1231,7 +1268,21 @@ struct QueryRequest {
     /// Lower the query's work class (`normal` or `batch`); a request can
     /// never raise it (spec VIII.11.1).
     workload_class: Option<String>,
+    /// Opt in to the result cache (spec STRATA-ARCH-09-001, ADR-0046): use
+    /// a cached result of this query over the same data if it is younger
+    /// than `query_cache_ttl_ms` (default 60 s, at most 1 h), and cache
+    /// this one.
+    use_query_cache: Option<bool>,
+    query_cache_ttl_ms: Option<u64>,
+    /// Stream the result (spec STRATA-SYS-06-002, ADR-0047): when it grows
+    /// past one block, the response starts while the query runs. Not for
+    /// paginated queries.
+    stream: Option<bool>,
 }
+
+/// Default and largest result cache TTL a request may ask for.
+const RESULT_CACHE_DEFAULT_TTL: Duration = Duration::from_secs(60);
+const RESULT_CACHE_MAX_TTL: Duration = Duration::from_secs(3600);
 
 /// A running query in the registry.
 #[derive(Debug)]
@@ -1283,6 +1334,8 @@ struct EncodedRows {
     names: Vec<String>,
     rows_json: Vec<u8>,
     took: Duration,
+    /// Rows in the result.
+    rows: u64,
 }
 
 /// Query with latency and outcome measurement. Unauthenticated/unauthorized
@@ -1536,6 +1589,12 @@ async fn query_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes
     let started = Instant::now();
     let worker_life = Arc::clone(&life);
     let partial_cache = st.partial_cache.clone();
+    let result_cache = st.result_cache.clone();
+    let result_cache_ttl = req.use_query_cache.unwrap_or(false).then(|| {
+        req.query_cache_ttl_ms
+            .map_or(RESULT_CACHE_DEFAULT_TTL, Duration::from_millis)
+            .min(RESULT_CACHE_MAX_TTL)
+    });
     let memory = st.memory.as_ref().map(|m| {
         (
             m.query_parent(&principal.tenant, &query_id),
@@ -1543,9 +1602,38 @@ async fn query_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes
             m.plan.wait,
         )
     });
-    let res = st
-        .blk
-        .run(move || {
+    // Aggregates and EXPLAIN have bounded results: a page size is ignored
+    // ("paginated": false), a cursor is still an error.
+    let paginate = req.cursor.is_some() || (req.page_size.is_some() && prepared.paginable());
+    // Streamed results (spec STRATA-SYS-06-002): blocks of encoded rows go
+    // through a queue of STREAM_QUEUE_BLOCKS; a full queue blocks the
+    // worker, which pauses the query.
+    let names = unique_names(prepared.columns());
+    let (mut block_tx, mut block_rx) = if req.stream.unwrap_or(false) && !paginate {
+        let (t, r) = tokio::sync::mpsc::channel::<Vec<u8>>(STREAM_QUEUE_BLOCKS);
+        (Some(t), Some(r))
+    } else {
+        (None, None)
+    };
+    let encode_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let done = QueryDone {
+        st: st.clone(),
+        tenant: principal.tenant.clone(),
+        query_id: query_id.clone(),
+        fp: fp.clone(),
+        arrived,
+        arrived_ns,
+        estimate: estimate.get().copied(),
+        plan_cache_hit,
+        class,
+        life: Arc::clone(&life),
+        cancel: Arc::clone(&cancel),
+    };
+    let blk = Arc::clone(&st.blk);
+    let worker_names = names.clone();
+    let worker_encode = Arc::clone(&encode_ns);
+    let job = tokio::spawn(async move {
+        blk.run(move || {
             let queued = admission_wait + started.elapsed();
             worker_life
                 .lock()
@@ -1567,6 +1655,8 @@ async fn query_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes
                     stratadb_query::TARGET_MS_PER_WORKER
                 },
                 partial_cache: partial_cache.clone(),
+                result_cache: result_cache.clone(),
+                result_cache_ttl,
                 ..QueryOptions::default()
             };
             if let Some((parent, limit, wait)) = memory {
@@ -1574,10 +1664,24 @@ async fn query_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes
                 opts.max_memory_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
                 opts.memory_wait = wait;
             }
-            // Aggregates and EXPLAIN have bounded results: a page size is
-            // ignored ("paginated": false), a cursor is still an error.
-            let paginate =
-                req.cursor.is_some() || (req.page_size.is_some() && prepared.paginable());
+            // Encode and queue one block; a closed queue means the client
+            // went away, which cancels the query. Used by the executor while
+            // it scans and for the rows left at the end.
+            let sink = block_tx.take().map(|tx| {
+                let (names, enc) = (worker_names.clone(), Arc::clone(&worker_encode));
+                stratadb_query::StreamSink::new(move |rows| {
+                    let t0 = Instant::now();
+                    let mut b = Vec::new();
+                    json_out::write_row_objects(&names, &rows, &mut b);
+                    enc.fetch_add(
+                        t0.elapsed().as_nanos() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    tx.blocking_send(b)
+                        .map_err(|_| Error::new(ErrorKind::Cancelled, "the client disconnected"))
+                })
+            });
+            opts.stream = sink.clone();
             let out = if paginate {
                 let page = PageRequest {
                     page_size: req.page_size.unwrap_or(max_rows).min(max_rows),
@@ -1588,6 +1692,7 @@ async fn query_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes
             } else {
                 execute_prepared(&catalog, &prepared, &opts).map(|o| (o, None))
             };
+            drop(opts); // the stream sink's queue handle
             if let Ok((o, _)) = &out {
                 permit.finish(o.stats.cpu);
             }
@@ -1595,157 +1700,281 @@ async fn query_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes
             drop(permit); // frees the slot before the response is built
                           // Encode the rows here, on the blocking pool, so a large result
                           // never occupies an async reactor thread (spec
-                          // STRATA-SYS-06-003, ADR-0044).
-            let out = out.map(|(o, c)| {
+                          // STRATA-SYS-06-003, ADR-0044). A streamed query sends what is
+                          // left in blocks; a large sorted or aggregate result streams too.
+            let out = out.and_then(|(mut o, c)| {
                 let started = Instant::now();
-                let names = unique_names(&o.columns);
-                let mut rows_json = Vec::new();
-                json_out::write_rows(&names, &o.rows, &mut rows_json);
-                let enc = EncodedRows {
-                    names,
-                    rows_json,
-                    took: started.elapsed(),
+                let total = o.stats.rows_streamed + o.rows.len() as u64;
+                let stream_rest = sink.as_ref().filter(|_| {
+                    o.stats.rows_streamed > 0 || o.rows.len() >= stratadb_query::STREAM_BLOCK_ROWS
+                });
+                let enc = match stream_rest {
+                    Some(sink) => {
+                        // Moved into the blocks: a streamed result is not
+                        // returned whole.
+                        let mut rows = std::mem::take(&mut o.rows).into_iter();
+                        loop {
+                            let block: Vec<_> = rows
+                                .by_ref()
+                                .take(stratadb_query::STREAM_BLOCK_ROWS)
+                                .collect();
+                            if block.is_empty() {
+                                break;
+                            }
+                            sink.send(block)?;
+                        }
+                        EncodedRows {
+                            names: worker_names.clone(),
+                            rows_json: Vec::new(),
+                            took: Duration::ZERO,
+                            rows: total,
+                        }
+                    }
+                    None => {
+                        let mut rows_json = Vec::new();
+                        json_out::write_rows(&worker_names, &o.rows, &mut rows_json);
+                        EncodedRows {
+                            names: worker_names.clone(),
+                            rows_json,
+                            took: started.elapsed(),
+                            rows: total,
+                        }
+                    }
                 };
-                (o, c, paginate, enc)
+                Ok((o, c, paginate, enc))
             });
             Ok((queued, class, out))
         })
-        .await;
-    let (queued, ran_class, res) = match res {
-        Ok((queued, c, r)) => (Some(queued), Some(c), r),
-        Err(e) => (None, None, Err(e)),
+        .await
+    });
+    let join = |r: std::result::Result<JobResult, tokio::task::JoinError>| {
+        r.unwrap_or_else(|e| Err(Error::internal(format!("query task failed: {e}"))))
     };
-    let res = res.map(|(o, c, paginated, enc)| ((o, c), paginated, enc));
-    let ran_class = ran_class.unwrap_or(class);
-    match res {
-        Ok(((out, next_cursor), paginated, enc)) => {
-            let queued = queued.unwrap_or_default();
-            use telemetry::QueryStage;
-            step(Q::Streaming, "result ready");
-            let serializing = Instant::now();
-            st.metrics.query_work(&out.stats);
-            let q_error = estimate
-                .get()
-                .map(|(rows, _)| telemetry::q_error(*rows, out.stats.rows_scanned));
-            if let Some(q) = q_error {
-                st.metrics.estimate(q);
-            }
-            let EncodedRows {
-                names,
-                rows_json,
-                took: encode_took,
-            } = enc;
-            let s = &out.stats;
-            let us = |d: Duration| d.as_secs_f64() * 1e6;
-            let envelope = json!({
-                "query_id": query_id,
-                "columns": names,
-                "explain": out.explain,
-                "partial": false,
-                "next_cursor": next_cursor,
-                "paginated": paginated,
-                "stats": {
-                    // From arrival: parse, plan and admission happen before
-                    // the worker starts, so queue + parse + plan + exec <=
-                    // elapsed holds.
-                    "elapsed_ms": arrived.elapsed().as_secs_f64() * 1000.0,
-                    "rows_scanned": s.rows_scanned, "rows_matched": s.rows_matched,
-                    "segment_bytes_read": s.bytes_read, "segments_total": s.segments_total,
-                    "segments_scanned": s.segments_scanned,
-                    "segments_pruned": s.segments_pruned_time + s.segments_pruned_keys + s.segments_pruned_severity + s.segments_pruned_bloom + s.segments_pruned_ngram + s.segments_pruned_cursor,
-                    "indexes_used": s.indexes_used,
-                    // Segments/windows answered from metadata (STRATA-SYS-09-006).
-                    "sources_from_metadata": s.sources_from_metadata,
-                    "plan_cache": if plan_cache_hit { "hit" } else { "miss" },
-                    "column_cache_hits": s.column_cache_hits,
-                    // Plan-time estimate vs actual (STRATA-SYS-12-004).
-                    "est_rows": estimate.get().map(|e| e.0),
-                    "q_error": q_error,
-                    // Sources skipped by an ordered ORDER BY event_time LIMIT scan.
-                    "sources_skipped_by_order": s.sources_skipped_by_order,
-                    // Sorting (STRATA-SYS-14-001/003): segment runs merged,
-                    // rows skipped against the shared top-k bound.
-                    "sort_runs_merged": s.sort_runs_merged,
-                    "topk_rows_skipped": s.topk_rows_skipped,
-                    // Segments answered from the partial aggregate cache
-                    // and the rows they did not rescan (ADR-0045).
-                    "partials_from_cache": s.partials_from_cache,
-                    "rows_from_cache": s.rows_from_cache,
-                    // Phase decomposition (spec VIII.1.4, STRATA-SYS-01-007):
-                    // queue + parse + plan + exec (+ serialize) ≈ elapsed.
-                    "queue_us": us(queued), "parse_us": us(s.parse),
-                    "plan_us": us(s.plan), "exec_us": us(s.elapsed),
-                    // Degree of parallelism (STRATA-SYS-11-008).
-                    "scan_workers": s.scan_workers, "est_cpu_ms": s.est_cpu_ms,
-                    // Work class at admission and when it finished (a
-                    // demotion lowers it; spec VIII.11.1).
-                    "class": class.name(), "final_class": ran_class.name(),
-                    "cpu_us": us(s.cpu),
-                },
-                "fingerprint": fp.hex(),
+    // Wait for the first streamed block or the end, whichever comes first:
+    // errors before any row keep their status codes, and results that never
+    // streamed are answered whole, exactly as without streaming.
+    let mut job = job;
+    let start = match block_rx.as_mut() {
+        None => Start::Done(join((&mut job).await)),
+        Some(rx) => tokio::select! {
+            b = rx.recv() => match b {
+                Some(b) => Start::Streaming(b),
+                None => Start::Done(join((&mut job).await)),
+            },
+            r = &mut job => match rx.try_recv() {
+                Ok(b) => Start::Finished(b, join(r)),
+                Err(_) => Start::Done(join(r)),
+            },
+        },
+    };
+    let (first, finished) = match start {
+        Start::Done(r) => return done.respond(r),
+        Start::Streaming(b) => (b, None),
+        Start::Finished(b, r) => (b, Some(r)),
+    };
+    let Some(rx) = block_rx else {
+        return done.respond(Err(Error::internal("stream without a queue")));
+    };
+    step(Q::Streaming, "first result block");
+    let rest: std::pin::Pin<Box<dyn std::future::Future<Output = JobResult> + Send>> =
+        match finished {
+            Some(r) => Box::pin(async move { r }),
+            None => Box::pin(async move { join(job.await) }),
+        };
+    done.stream(names, first, rx, rest, encode_ns)
+}
+
+/// The query worker's result: (queue wait, final class, the run's outcome
+/// with its encoded rows).
+type JobResult = stratadb_common::Result<(
+    Duration,
+    stratadb_common::workload::WorkClass,
+    stratadb_common::Result<(
+        stratadb_query::QueryOutput,
+        Option<String>,
+        bool,
+        EncodedRows,
+    )>,
+)>;
+
+/// How a query's response starts (see `query_inner`).
+enum Start {
+    /// Finished without streaming (or failed before any row).
+    Done(JobResult),
+    /// The first block of a streamed result; the query still runs.
+    Streaming(Vec<u8>),
+    /// The query finished after queueing streamed blocks.
+    Finished(Vec<u8>, JobResult),
+}
+
+/// Blocks a streamed query may queue before its worker waits for the client
+/// (spec STRATA-SYS-06-002, `max_result_queue_blocks`).
+const STREAM_QUEUE_BLOCKS: usize = 16;
+
+/// Everything finishing a query needs once its worker is done, owned so a
+/// streamed response can finish in a task after the handler returned.
+#[derive(Clone)]
+struct QueryDone {
+    st: AppState,
+    tenant: TenantId,
+    query_id: String,
+    fp: stratadb_query::Fingerprint,
+    arrived: Instant,
+    arrived_ns: i64,
+    estimate: Option<(u64, f64)>,
+    plan_cache_hit: bool,
+    class: stratadb_common::workload::WorkClass,
+    life:
+        Arc<std::sync::Mutex<stratadb_common::state::Tracker<stratadb_common::state::QueryState>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl QueryDone {
+    fn record(
+        &self,
+        status: &str,
+        queue: Duration,
+        serialize: Duration,
+        stats: Option<&stratadb_query::QueryStats>,
+        rows: u64,
+    ) {
+        if let Some(q) = &self.st.query_log {
+            q.record(&query_log::Entry {
+                tenant: &self.tenant,
+                started_unix_ns: self.arrived_ns,
+                query_id: &self.query_id,
+                fingerprint: &self.fp,
+                status,
+                queue,
+                elapsed: self.arrived.elapsed(),
+                serialize,
+                stats,
+                result_rows: rows,
+                estimate: self.estimate,
             });
-            // The envelope is small; the rows are already JSON. The body is
-            // sent as prefix + rows + suffix with an exact length, so the
-            // encoded rows are never copied; "rows" goes where serde_json
-            // would put it, so the bytes are unchanged.
-            let parts = match &envelope {
-                J::Object(env) => json_out::envelope_parts(env, "rows"),
-                _ => Err(serde::ser::Error::custom("envelope is not an object")),
-            };
-            let (prefix, suffix) = match parts {
-                Ok(p) => p,
-                Err(e) => {
-                    return fail(
-                        &Error::internal(format!("response encoding: {e}")),
-                        Some(queued),
-                    )
-                }
-            };
-            let body = json_out::ChunkedBody::new(vec![prefix, rows_json, suffix]);
-            let r = (
-                [(header::CONTENT_TYPE, "application/json")],
-                axum::body::Body::new(body),
-            )
-                .into_response();
-            let serialize = serializing.elapsed() + encode_took;
-            for (stage, d) in [
-                (QueryStage::Queue, queued),
-                (QueryStage::Parse, s.parse),
-                (QueryStage::Plan, s.plan),
-                (QueryStage::Exec, s.elapsed),
-                (QueryStage::Serialize, serialize),
-            ] {
-                st.metrics.query_stage(stage, d);
-            }
-            // Query log line (no SQL text or values: they may carry tenant
-            // data; the fingerprint identifies the query shape).
-            tracing::info!(
-                target: "query", query_id = %query_id, tenant = %principal.tenant,
-                fingerprint = %fp.hex(),
-                queue_us = us(queued) as u64, parse_us = us(s.parse) as u64,
-                plan_us = us(s.plan) as u64, exec_us = us(s.elapsed) as u64,
-                cpu_us = us(s.cpu) as u64,
-                serialize_us = us(serialize) as u64, rows_scanned = s.rows_scanned,
-                rows_returned = out.rows.len(), segment_bytes_read = s.bytes_read, "query"
-            );
-            record("ok", queued, serialize, Some(s), out.rows.len() as u64);
-            step(Q::Finished, "response built");
-            with_query_headers(
-                r,
-                &query_id,
-                &fp,
-                &[
-                    ("x-stratadb-queue-us", queued),
-                    ("x-stratadb-parse-us", s.parse),
-                    ("x-stratadb-plan-us", s.plan),
-                    ("x-stratadb-exec-us", s.elapsed),
-                    ("x-stratadb-cpu-us", s.cpu),
-                ],
-            )
         }
-        Err(e) => {
-            let mut t = life.lock().unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn step(&self, to: stratadb_common::state::QueryState, why: &str) {
+        self.life
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to(to, why);
+    }
+
+    /// The response's `stats` object (also feeds the work and Q-error
+    /// metrics).
+    fn stats_json(
+        &self,
+        s: &stratadb_query::QueryStats,
+        queued: Duration,
+        ran_class: stratadb_common::workload::WorkClass,
+    ) -> J {
+        self.st.metrics.query_work(s);
+        let q_error = self
+            .estimate
+            .map(|(rows, _)| telemetry::q_error(rows, s.rows_scanned));
+        if let Some(q) = q_error {
+            self.st.metrics.estimate(q);
+        }
+        let us = |d: Duration| d.as_secs_f64() * 1e6;
+        json!({
+            // From arrival: parse, plan and admission happen before the
+            // worker starts, so queue + parse + plan + exec <= elapsed holds.
+            "elapsed_ms": self.arrived.elapsed().as_secs_f64() * 1000.0,
+            "rows_scanned": s.rows_scanned, "rows_matched": s.rows_matched,
+            "segment_bytes_read": s.bytes_read, "segments_total": s.segments_total,
+            "segments_scanned": s.segments_scanned,
+            "segments_pruned": s.segments_pruned(),
+            // Of which by column statistics (ADR-0048).
+            "segments_pruned_stats": s.segments_pruned_stats,
+            // Sources not read: they cannot beat the top-k bound.
+            "sources_skipped_by_bound": s.sources_skipped_by_bound,
+            "indexes_used": s.indexes_used,
+            // Segments/windows answered from metadata (STRATA-SYS-09-006).
+            "sources_from_metadata": s.sources_from_metadata,
+            "plan_cache": if self.plan_cache_hit { "hit" } else { "miss" },
+            "column_cache_hits": s.column_cache_hits,
+            // Plan-time estimate vs actual (STRATA-SYS-12-004).
+            "est_rows": self.estimate.map(|e| e.0),
+            "q_error": q_error,
+            // Sources skipped by an ordered ORDER BY event_time LIMIT scan.
+            "sources_skipped_by_order": s.sources_skipped_by_order,
+            // Sorting (STRATA-SYS-14-001/003): segment runs merged, rows
+            // skipped against the shared top-k bound.
+            "sort_runs_merged": s.sort_runs_merged,
+            "topk_rows_skipped": s.topk_rows_skipped,
+            // Segments answered from the partial aggregate cache and the
+            // rows they did not rescan (ADR-0045).
+            "partials_from_cache": s.partials_from_cache,
+            "rows_from_cache": s.rows_from_cache,
+            // Whole result from the result cache, and its age.
+            "result_from_cache": s.result_from_cache,
+            "result_cache_age_ms": s.result_from_cache.then_some(s.result_cache_age.as_secs_f64() * 1000.0),
+            // Rows sent while the query ran (STRATA-SYS-06-002).
+            "rows_streamed": s.rows_streamed,
+            // Phase decomposition (spec VIII.1.4, STRATA-SYS-01-007):
+            // queue + parse + plan + exec (+ serialize) ≈ elapsed.
+            "queue_us": us(queued), "parse_us": us(s.parse),
+            "plan_us": us(s.plan), "exec_us": us(s.elapsed),
+            // Degree of parallelism (STRATA-SYS-11-008).
+            "scan_workers": s.scan_workers, "est_cpu_ms": s.est_cpu_ms,
+            // Work class at admission and when it finished (a demotion
+            // lowers it; spec VIII.11.1).
+            "class": self.class.name(), "final_class": ran_class.name(),
+            "cpu_us": us(s.cpu),
+        })
+    }
+
+    /// Stage metrics, the query log line and record, then FINISHED.
+    fn finish_ok(
+        &self,
+        s: &stratadb_query::QueryStats,
+        queued: Duration,
+        serialize: Duration,
+        rows: u64,
+    ) {
+        use telemetry::QueryStage;
+        for (stage, d) in [
+            (QueryStage::Queue, queued),
+            (QueryStage::Parse, s.parse),
+            (QueryStage::Plan, s.plan),
+            (QueryStage::Exec, s.elapsed),
+            (QueryStage::Serialize, serialize),
+        ] {
+            self.st.metrics.query_stage(stage, d);
+        }
+        let us = |d: Duration| d.as_secs_f64() * 1e6;
+        // Query log line (no SQL text or values: they may carry tenant
+        // data; the fingerprint identifies the query shape).
+        tracing::info!(
+            target: "query", query_id = %self.query_id, tenant = %self.tenant,
+            fingerprint = %self.fp.hex(),
+            queue_us = us(queued) as u64, parse_us = us(s.parse) as u64,
+            plan_us = us(s.plan) as u64, exec_us = us(s.elapsed) as u64,
+            cpu_us = us(s.cpu) as u64,
+            serialize_us = us(serialize) as u64, rows_scanned = s.rows_scanned,
+            rows_returned = rows, segment_bytes_read = s.bytes_read,
+            streamed = s.rows_streamed > 0, "query"
+        );
+        self.record("ok", queued, serialize, Some(s), rows);
+        self.step(
+            stratadb_common::state::QueryState::Finished,
+            "response built",
+        );
+    }
+
+    /// Lifecycle and record of a failed run.
+    fn failed(&self, e: &Error, queued: Option<Duration>) {
+        use stratadb_common::state::QueryState as Q;
+        {
+            let mut t = self.life.lock().unwrap_or_else(|e| e.into_inner());
             match (t.state(), e.kind()) {
+                // Rows were already sent: the stream is aborted.
+                (Q::Streaming, _) => {
+                    t.to(Q::Cancelling, "failed while streaming");
+                    t.to(Q::Cancelled, "stream aborted");
+                }
                 // A blocking-pool rejection: the query never started.
                 (Q::Queued, _) => {
                     t.to(Q::Rejected, "worker pool full");
@@ -1758,9 +1987,181 @@ async fn query_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes
                     t.to(Q::Failed, "runtime error");
                 }
             }
-            drop(t);
-            fail(&e, queued)
         }
+        self.record(
+            e.kind().as_str(),
+            queued.unwrap_or_default(),
+            Duration::ZERO,
+            None,
+            0,
+        );
+    }
+
+    /// The whole (not streamed) response.
+    fn respond(&self, res: JobResult) -> Response {
+        let (queued, ran_class, res) = match res {
+            Ok(r) => r,
+            Err(e) => {
+                self.failed(&e, None);
+                return with_query_headers(error_response(&e), &self.query_id, &self.fp, &[]);
+            }
+        };
+        let (out, next_cursor, paginated, enc) = match res {
+            Ok(r) => r,
+            Err(e) => {
+                self.failed(&e, Some(queued));
+                return with_query_headers(
+                    error_response(&e),
+                    &self.query_id,
+                    &self.fp,
+                    &[("x-stratadb-queue-us", queued)],
+                );
+            }
+        };
+        self.step(
+            stratadb_common::state::QueryState::Streaming,
+            "result ready",
+        );
+        let serializing = Instant::now();
+        let s = &out.stats;
+        let envelope = json!({
+            "query_id": self.query_id,
+            "columns": enc.names,
+            "explain": out.explain,
+            "partial": false,
+            "next_cursor": next_cursor,
+            "paginated": paginated,
+            "stats": self.stats_json(s, queued, ran_class),
+            "fingerprint": self.fp.hex(),
+        });
+        // The envelope is small; the rows are already JSON. The body is sent
+        // as prefix + rows + suffix with an exact length, so the encoded rows
+        // are never copied; "rows" goes where serde_json would put it, so
+        // the bytes are unchanged.
+        let parts = match &envelope {
+            J::Object(env) => json_out::envelope_parts(env, "rows"),
+            _ => Err(serde::ser::Error::custom("envelope is not an object")),
+        };
+        let (prefix, suffix) = match parts {
+            Ok(p) => p,
+            Err(e) => {
+                let e = Error::internal(format!("response encoding: {e}"));
+                self.failed(&e, Some(queued));
+                return with_query_headers(error_response(&e), &self.query_id, &self.fp, &[]);
+            }
+        };
+        let body = json_out::ChunkedBody::new(vec![prefix, enc.rows_json, suffix]);
+        let r = (
+            [(header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::new(body),
+        )
+            .into_response();
+        let serialize = serializing.elapsed() + enc.took;
+        self.finish_ok(s, queued, serialize, enc.rows);
+        with_query_headers(
+            r,
+            &self.query_id,
+            &self.fp,
+            &[
+                ("x-stratadb-queue-us", queued),
+                ("x-stratadb-parse-us", s.parse),
+                ("x-stratadb-plan-us", s.plan),
+                ("x-stratadb-exec-us", s.elapsed),
+                ("x-stratadb-cpu-us", s.cpu),
+            ],
+        )
+    }
+
+    /// A streamed response (spec STRATA-SYS-06-002): 200 at once, then the
+    /// envelope, each queued block, and finally `partial`, `stats` (and
+    /// `error` when the query failed after rows were sent). Chunked
+    /// transfer encoding; the timing headers are in `stats` instead.
+    fn stream(
+        self,
+        names: Vec<String>,
+        first: Vec<u8>,
+        mut blocks: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        rest: std::pin::Pin<Box<dyn std::future::Future<Output = JobResult> + Send>>,
+        encode_ns: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Response {
+        let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(2);
+        let mut head = format!(
+            "{{\"columns\":{},\"explain\":null,\"fingerprint\":{},\"next_cursor\":null,\"paginated\":false,\"query_id\":{},\"rows\":[",
+            J::from(names.clone()),
+            J::from(self.fp.hex()),
+            J::from(self.query_id.clone()),
+        )
+        .into_bytes();
+        head.extend_from_slice(&first);
+        let fp = self.fp.clone();
+        let query_id = self.query_id.clone();
+        tokio::spawn(async move {
+            // A send error means the client went away: stop forwarding, and
+            // let the closed block queue cancel the query.
+            let mut open = tx.send(bytes::Bytes::from(head)).await.is_ok();
+            while open {
+                // Also notice a client that left while no block is ready (a
+                // selective query): the body is dropped, closing `tx`.
+                let next = tokio::select! {
+                    b = blocks.recv() => b,
+                    _ = tx.closed() => {
+                        open = false;
+                        break;
+                    }
+                };
+                match next {
+                    Some(b) => {
+                        let mut chunk = Vec::with_capacity(b.len() + 1);
+                        chunk.push(b',');
+                        chunk.extend_from_slice(&b);
+                        open = tx.send(bytes::Bytes::from(chunk)).await.is_ok();
+                    }
+                    None => break,
+                }
+            }
+            if !open {
+                self.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                drop(blocks);
+            }
+            let res = rest.await;
+            let tail = match res {
+                Ok((queued, ran_class, Ok((out, _, _, enc)))) => {
+                    let stats = self.stats_json(&out.stats, queued, ran_class);
+                    let serialize =
+                        Duration::from_nanos(encode_ns.load(std::sync::atomic::Ordering::Relaxed));
+                    self.finish_ok(&out.stats, queued, serialize, enc.rows);
+                    format!("],\"partial\":false,\"stats\":{stats}}}")
+                }
+                Ok((queued, _, Err(e))) => {
+                    self.failed(&e, Some(queued));
+                    format!(
+                        "],\"error\":{},\"partial\":true,\"stats\":null}}",
+                        error_body(&e)
+                    )
+                }
+                Err(e) => {
+                    self.failed(&e, None);
+                    format!(
+                        "],\"error\":{},\"partial\":true,\"stats\":null}}",
+                        error_body(&e)
+                    )
+                }
+            };
+            if open {
+                let _ = tx.send(bytes::Bytes::from(tail)).await;
+            }
+        });
+        let mut r = (
+            [(header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::new(json_out::StreamBody::new(rx)),
+        )
+            .into_response();
+        r.headers_mut().insert(
+            "x-stratadb-streamed",
+            header::HeaderValue::from_static("true"),
+        );
+        with_query_headers(r, &query_id, &fp, &[])
     }
 }
 
@@ -2254,6 +2655,45 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
             true,
         );
     }
+    if let Some(c) = st.result_cache.as_ref().map(|c| c.stats()) {
+        for (name, kind, help, v) in [
+            (
+                "hits_total",
+                "counter",
+                "Query results served from the result cache.",
+                c.hits as f64,
+            ),
+            (
+                "misses_total",
+                "counter",
+                "Opted-in queries executed (no fresh cached result).",
+                c.misses as f64,
+            ),
+            (
+                "insertions_total",
+                "counter",
+                "Results added.",
+                c.insertions as f64,
+            ),
+            (
+                "evictions_total",
+                "counter",
+                "Results evicted (SLRU).",
+                c.evictions as f64,
+            ),
+            (
+                "bytes",
+                "gauge",
+                "Bytes of results held (charged to the cache region).",
+                c.bytes as f64,
+            ),
+            ("entries", "gauge", "Results held.", c.entries as f64),
+        ] {
+            out.push_str(&format!(
+                "# HELP strata_result_cache_{name} {help}\n# TYPE strata_result_cache_{name} {kind}\nstrata_result_cache_{name} {v}\n"
+            ));
+        }
+    }
     // Snapshots and retained obsolete segments (spec STRATA-SYS-17-005).
     let snaps = st.engine.snapshots();
     let oldest = snaps.open.iter().map(|s| s.age_ms).max().unwrap_or(0) as f64 / 1000.0;
@@ -2358,6 +2798,15 @@ async fn admin_caches(State(st): State<AppState>, headers: HeaderMap) -> Respons
             "capacity_bytes": c.capacity_bytes,
             "hit_p99_us": c.hit_seconds.quantile_upper_bound(0.99).map(|x| x * 1e6),
         })),
+        "result_cache": st.result_cache.as_ref().map(|c| {
+            let c = c.stats();
+            json!({
+                "hits": c.hits, "misses": c.misses, "insertions": c.insertions,
+                "evictions": c.evictions, "entries": c.entries, "bytes": c.bytes,
+                "capacity_bytes": c.capacity_bytes,
+                "hit_p99_us": c.hit_seconds.quantile_upper_bound(0.99).map(|x| x * 1e6),
+            })
+        }),
         "partial_cache": st.partial_cache.as_ref().map(|c| {
             let c = c.stats();
             json!({

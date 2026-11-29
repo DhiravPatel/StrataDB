@@ -239,3 +239,78 @@ async fn repeated_aggregates_reuse_cached_segment_partials() {
     let (_, _, text) = req(addr, "GET", "/api/v1/metrics", &ops, "").await;
     assert!(text.contains("strata_partial_cache_entries 3"), "metrics");
 }
+
+/// `[limits] result_cache_bytes` with the per-request opt-in (ADR-0046):
+/// only opted-in queries use the cache, a write invalidates it, and the
+/// cache shows in `/admin/caches` and the metrics.
+#[tokio::test(flavor = "multi_thread")]
+async fn opted_in_queries_reuse_cached_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TokenStore::load(dir.path()).unwrap();
+    let mut mk = |t: &str, p: &[Permission]| {
+        store
+            .create(
+                TenantId::new(t).unwrap(),
+                p.iter().copied().collect::<BTreeSet<_>>(),
+                None,
+                None,
+            )
+            .unwrap()
+            .1
+    };
+    let rw = mk("t", &[Permission::Ingest, Permission::Query]);
+    let ops = mk("ops", &[Permission::ClusterRead]);
+    let mut o = EngineOptions::new(dir.path().join("data"));
+    o.wal.durability = Durability::Async;
+    o.background = false;
+    let engine = Arc::new(Engine::open(o).unwrap());
+    let cfg = ServerConfig {
+        result_cache_bytes: 16 << 20,
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(
+        Arc::clone(&engine),
+        TokenStore::load(dir.path()).unwrap(),
+        cfg,
+    );
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ingest = |n: usize| {
+        let lines: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"body":"b{i}","service":"s{}"}}"#, i % 3))
+            .collect();
+        format!("[{}]", lines.join(","))
+    };
+    let (st, _, b) = req(addr, "POST", "/api/v1/ingest", &rw, &ingest(30)).await;
+    assert_eq!(st, 200, "{b}");
+    let sql = "SELECT service, count(*) AS n FROM logs GROUP BY service ORDER BY service";
+    let q = |opt: bool| {
+        serde_json::json!({"query": sql, "use_query_cache": opt, "query_cache_ttl_ms": 30000})
+            .to_string()
+    };
+    let get = |b: &str| -> Value { serde_json::from_str(b).unwrap() };
+    let (_, _, a) = req(addr, "POST", "/api/v1/query", &rw, &q(true)).await;
+    let (_, _, b) = req(addr, "POST", "/api/v1/query", &rw, &q(true)).await;
+    let (_, _, c) = req(addr, "POST", "/api/v1/query", &rw, &q(false)).await;
+    let (a, b, c) = (get(&a), get(&b), get(&c));
+    assert_eq!(a["stats"]["result_from_cache"], false, "{a}");
+    assert_eq!(b["stats"]["result_from_cache"], true, "{b}");
+    assert!(b["stats"]["result_cache_age_ms"].as_f64().is_some());
+    assert_eq!(c["stats"]["result_from_cache"], false, "not opted in");
+    assert_eq!(a["rows"], b["rows"]);
+    assert_eq!(b["rows"], c["rows"]);
+    // A write changes what the tenant sees: the next opted-in run misses.
+    let (st, _, _) = req(addr, "POST", "/api/v1/ingest", &rw, &ingest(3)).await;
+    assert_eq!(st, 200);
+    let (_, _, d) = req(addr, "POST", "/api/v1/query", &rw, &q(true)).await;
+    let d = get(&d);
+    assert_eq!(d["stats"]["result_from_cache"], false, "{d}");
+    assert_ne!(d["rows"], a["rows"]);
+    let (_, _, caches) = req(addr, "GET", "/api/v1/admin/caches", &ops, "").await;
+    let cs: Value = serde_json::from_str(&caches).unwrap();
+    assert_eq!(cs["result_cache"]["hits"], 1, "{cs}");
+    let (_, _, text) = req(addr, "GET", "/api/v1/metrics", &ops, "").await;
+    assert!(text.contains("strata_result_cache_hits_total 1"), "metrics");
+}

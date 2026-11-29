@@ -73,6 +73,19 @@ pub struct QueryOptions {
     /// parallel scans are), and cached partials merge exactly like fresh
     /// ones: results do not depend on hits or misses.
     pub partial_cache: Option<Arc<crate::partial_cache::PartialCache>>,
+    /// Whole-query result cache (spec STRATA-ARCH-09-001; `None`: off) and
+    /// this query's opt-in: use a cached result no older than this TTL, and
+    /// cache this one (`None`: neither). See `result_cache`.
+    pub result_cache: Option<Arc<crate::result_cache::ResultCache>>,
+    pub result_cache_ttl: Option<Duration>,
+    /// Stream result rows (spec STRATA-SYS-06-002): unsorted row queries
+    /// hand rows to the sink in blocks of [`STREAM_BLOCK_ROWS`] as the scan
+    /// produces them, and the output then holds only the rows not yet
+    /// handed over. The sink may block, which pauses the scan
+    /// (backpressure); an error from it stops the query. Sorted and
+    /// aggregate queries, which must see every row first, are unaffected
+    /// (the caller streams their output).
+    pub stream: Option<StreamSink>,
     /// `ORDER BY event_time [ASC|DESC] LIMIT k`: read sources best-first by
     /// their time ranges and stop when the k-th row beats every remaining
     /// source (STRATA-SYS-14-004). Disabling it must never change results.
@@ -113,6 +126,9 @@ impl Default for QueryOptions {
             enable_normalized_sort: true,
             enable_topk_bound: true,
             partial_cache: None,
+            result_cache: None,
+            result_cache_ttl: None,
+            stream: None,
             enable_ordered_scan: true,
             parse_limits: Default::default(),
             parallelism: std::thread::available_parallelism()
@@ -152,6 +168,13 @@ pub struct QueryStats {
     pub segments_pruned_ngram: usize,
     /// Segments skipped because a pagination cursor excludes all their rows.
     pub segments_pruned_cursor: usize,
+    /// Segments skipped because their column statistics rule out a
+    /// comparison or `IN` list (spec STRATA-ARCH-08-007, ADR-0048).
+    pub segments_pruned_stats: usize,
+    /// Sources not read because their best possible first sort key sorts
+    /// after the query-wide top-k bound (spec STRATA-SYS-14-003; all
+    /// workers).
+    pub sources_skipped_by_bound: u64,
     /// Segment-scope reads served from shredded attribute columns.
     pub shredded_reads: u64,
     /// Indexes that pruned at least one segment (e.g. `bloom(trace_id)`).
@@ -211,6 +234,14 @@ pub struct QueryStats {
     /// (STRATA-ARCH-09-002; not included in `rows_scanned`).
     pub partials_from_cache: u64,
     pub rows_from_cache: u64,
+    /// The whole result came from the result cache (ADR-0046); the age of
+    /// the cached result. `rows_from_cache` then counts the rows its
+    /// original execution scanned.
+    pub result_from_cache: bool,
+    pub result_cache_age: Duration,
+    /// Rows handed to [`QueryOptions::stream`] during the scan (not in
+    /// `QueryOutput::rows`).
+    pub rows_streamed: u64,
     /// Times a conjunction of the vectorized filter changed its evaluation
     /// order from observed cost and selectivity (STRATA-SYS-08-019; all
     /// workers).
@@ -226,6 +257,43 @@ pub struct QueryStats {
     /// Peak memory reserved by the query on its tracker (operator state and
     /// column batches, in reservation batches).
     pub memory_reserved_peak: u64,
+}
+
+impl QueryStats {
+    /// Segments skipped from metadata before reading, for any reason.
+    pub fn segments_pruned(&self) -> usize {
+        self.segments_pruned_time
+            + self.segments_pruned_keys
+            + self.segments_pruned_severity
+            + self.segments_pruned_bloom
+            + self.segments_pruned_ngram
+            + self.segments_pruned_stats
+            + self.segments_pruned_cursor
+    }
+}
+
+/// Rows per block handed to a [`StreamSink`].
+pub const STREAM_BLOCK_ROWS: usize = 4096;
+
+/// Receives blocks of result rows while a query runs (see
+/// [`QueryOptions::stream`]).
+#[derive(Clone)]
+pub struct StreamSink(Arc<dyn Fn(Vec<Vec<Datum>>) -> Result<()> + Send + Sync>);
+
+impl StreamSink {
+    pub fn new(f: impl Fn(Vec<Vec<Datum>>) -> Result<()> + Send + Sync + 'static) -> Self {
+        StreamSink(Arc::new(f))
+    }
+
+    pub fn send(&self, rows: Vec<Vec<Datum>>) -> Result<()> {
+        (self.0)(rows)
+    }
+}
+
+impl std::fmt::Debug for StreamSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamSink")
+    }
 }
 
 /// Result of a query. `rows[i][j]` is `None` when the value is missing.
@@ -311,6 +379,11 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// The result's column names (before de-duplication).
+    pub fn columns(&self) -> &[String] {
+        &self.plan.output_names
+    }
+
     /// Whether pagination applies: row queries only (not aggregates, not
     /// EXPLAIN).
     pub fn paginable(&self) -> bool {
@@ -411,8 +484,48 @@ pub fn execute_prepared<C: Catalog + ?Sized>(
     opts: &QueryOptions,
 ) -> Result<QueryOutput> {
     let cpu = stratadb_common::cpu::thread_cpu_time();
+    let started = Instant::now();
     let plan = &prepared.plan;
     let snapshot = resolve(catalog, plan)?;
+    // Whole-result cache (opt-in per query; spec STRATA-ARCH-09-001).
+    let cached = match (&opts.result_cache, opts.result_cache_ttl) {
+        (Some(cache), Some(ttl)) if plan.explain == crate::ast::ExplainMode::None => {
+            let key: Arc<str> = Arc::from(format!(
+                "v1|{}|{}|{:?}",
+                catalog.tenant().as_str(),
+                opts.max_rows_scanned,
+                plan
+            ));
+            let identity = snapshot.identity();
+            if let Some(hit) = cache.get(&key, &identity, ttl) {
+                if hit.rows.len() > opts.max_result_rows {
+                    return Err(Error::resource_exhausted(format!(
+                        "result has more than {} rows; add a LIMIT or paginate",
+                        opts.max_result_rows
+                    )));
+                }
+                let stats = QueryStats {
+                    result_from_cache: true,
+                    result_cache_age: hit.age,
+                    rows_from_cache: hit.rows_scanned,
+                    parse: prepared.parse,
+                    plan: prepared.plan_time,
+                    elapsed: started.elapsed(),
+                    cpu: prepared.cpu + stratadb_common::cpu::thread_cpu_time().saturating_sub(cpu),
+                    table: plan.table.name(),
+                    ..QueryStats::default()
+                };
+                return Ok(QueryOutput {
+                    columns: hit.columns,
+                    rows: hit.rows,
+                    stats,
+                    explain: None,
+                });
+            }
+            Some((Arc::clone(cache), key, identity))
+        }
+        _ => None,
+    };
     let mut res = run(&snapshot, plan, opts, None)?;
     res.output.stats.parse = prepared.parse;
     res.output.stats.plan = prepared.plan_time;
@@ -423,13 +536,25 @@ pub fn execute_prepared<C: Catalog + ?Sized>(
         .stats
         .cpu
         .saturating_sub(res.output.stats.cpu_lent);
-    if res.output.explain.is_none() && res.rows.len() > opts.max_result_rows {
+    let total = res.rows.len() + res.output.stats.rows_streamed as usize;
+    if res.output.explain.is_none() && total > opts.max_result_rows {
         return Err(Error::resource_exhausted(format!(
             "result has more than {} rows; add a LIMIT or paginate",
             opts.max_result_rows
         )));
     }
     res.output.rows = res.rows.into_iter().map(|r| r.out).collect();
+    // A streamed result is not whole here: never cache it.
+    let cached = cached.filter(|_| res.output.stats.rows_streamed == 0);
+    if let Some((cache, key, identity)) = cached {
+        cache.put(
+            key,
+            identity,
+            &res.output.columns,
+            &res.output.rows,
+            res.output.stats.rows_scanned,
+        );
+    }
     Ok(res.output)
 }
 
@@ -1225,7 +1350,7 @@ fn type_err(f: &str, v: &Value) -> Error {
     ))
 }
 
-fn datum_size(d: &Datum) -> usize {
+pub(crate) fn datum_size(d: &Datum) -> usize {
     d.as_ref().map_or(8, Value::approx_size)
 }
 
@@ -1560,7 +1685,43 @@ impl Ctx<'_> {
     }
 
     fn limit_reached(&self) -> bool {
-        !self.plan.aggregate && !self.sorted() && self.keep.is_some_and(|l| self.rows.len() >= l)
+        !self.plan.aggregate
+            && !self.sorted()
+            && self
+                .keep
+                .is_some_and(|l| self.rows.len() + self.stats.rows_streamed as usize >= l)
+    }
+
+    /// Hand a full block of rows to the stream sink (unsorted row queries
+    /// only; spec STRATA-SYS-06-002). The result row bound applies to rows
+    /// streamed so far.
+    fn emit_ready(&mut self) -> Result<()> {
+        let Some(sink) = self.opts.stream.clone() else {
+            return Ok(());
+        };
+        if self.plan.aggregate || self.sorted() {
+            return Ok(());
+        }
+        while self.rows.len() >= STREAM_BLOCK_ROWS {
+            let streamed = self.stats.rows_streamed as usize;
+            // Never past the LIMIT (rows beyond it are not kept anyway).
+            let room = self.keep.unwrap_or(usize::MAX).saturating_sub(streamed);
+            let take = STREAM_BLOCK_ROWS.min(room);
+            if take == 0 {
+                return Ok(());
+            }
+            if streamed + take > self.opts.max_result_rows {
+                return Err(Error::resource_exhausted(format!(
+                    "result has more than {} rows; add a LIMIT or paginate",
+                    self.opts.max_result_rows
+                )));
+            }
+            let block: Vec<Vec<Datum>> = self.rows.drain(..take).map(|r| r.out).collect();
+            self.mem = self.rows.iter().map(row_size).sum();
+            self.stats.rows_streamed += block.len() as u64;
+            sink.send(block)?;
+        }
+        Ok(())
     }
 
     /// Sort and keep the first `keep` rows. With a bound smaller than the
@@ -1636,6 +1797,27 @@ impl Ctx<'_> {
             self.budget.offer_bound(order, &b);
             self.bound = Some(b);
         }
+    }
+
+    /// Whether every row of `src` sorts strictly after the top-k bound by its
+    /// first key alone, judged from metadata (spec STRATA-SYS-14-003): such
+    /// a source is not read. Its best possible first key sorts after the
+    /// bound's, so each of its rows has `k` rows ahead of it whatever the
+    /// later keys and row ids.
+    fn bound_excludes(&mut self, src: &dyn ScanSource) -> bool {
+        if !self.uses_bound() {
+            return false;
+        }
+        self.refresh_bound();
+        let (Some(bound), Some((field, desc))) = (&self.bound, first_sort_field(self.plan)) else {
+            return false;
+        };
+        let (Some(first), Some(best)) = (bound.0.first(), src.best_key(&field, desc)) else {
+            return false;
+        };
+        let o = eval::sort_cmp(&best, first);
+        let o = if desc { o.reverse() } else { o };
+        o == std::cmp::Ordering::Greater
     }
 
     /// Adopt a tighter query-wide bound published by another worker.
@@ -1865,6 +2047,7 @@ impl Ctx<'_> {
             let end = (start + crate::vector::CHUNK).min(b.len);
             self.check_budget()?;
             self.refresh_bound();
+            self.emit_ready()?;
             if self.limit_reached() {
                 self.stats.early_stop = true;
                 return Ok(());
@@ -2027,6 +2210,28 @@ fn row_size(r: &Row) -> usize {
         .chain(r.keys.iter())
         .map(datum_size)
         .sum::<usize>()
+}
+
+/// The first `ORDER BY` key when it is a plain column a source can bound
+/// from metadata, with its direction (`true`: descending).
+fn first_sort_field(plan: &Plan) -> Option<(stratadb_storage::scan::SortField, bool)> {
+    use stratadb_storage::scan::SortField;
+    let (src, desc) = plan.order.first()?;
+    let e = match src {
+        SortSource::Hidden(e) => e,
+        SortSource::Output(i) => match plan.outputs.get(*i)? {
+            OutputSource::Row(e) => e,
+            _ => return None,
+        },
+    };
+    let Expr::Column(c) = e else {
+        return None;
+    };
+    let f = match c {
+        ColumnRef::EventTime => SortField::EventTime,
+        other => SortField::Field(crate::plan::stat_field(other)?),
+    };
+    Some((f, *desc))
 }
 
 /// True when the first `ORDER BY` key is the plain `event_time` column.
@@ -2277,7 +2482,9 @@ impl ScanShared {
         p.groups =
             crate::groups::GroupTable::with_hasher(self.plan.aggregates.len(), self.hasher.clone());
         p.check_budget()?;
-        if p.scan(
+        if p.bound_excludes(&*self.segs[i]) {
+            p.stats.sources_skipped_by_bound += 1;
+        } else if p.scan(
             &*self.segs[i],
             &self.needed,
             &self.tenant,
@@ -2692,6 +2899,7 @@ fn scan_parallel(
         s.filter_reorders += p.stats.filter_reorders;
         s.column_cache_hits += p.stats.column_cache_hits;
         s.topk_rows_skipped += p.stats.topk_rows_skipped;
+        s.sources_skipped_by_bound += p.stats.sources_skipped_by_bound;
         s.partials_from_cache += p.stats.partials_from_cache;
         s.rows_from_cache += p.stats.rows_from_cache;
         s.rows_scanned += p.stats.rows_scanned;
@@ -2793,6 +3001,7 @@ fn run(
             Some(Pruned::Severity) => ctx.stats.segments_pruned_severity += 1,
             Some(Pruned::Equals(_)) => ctx.stats.segments_pruned_bloom += 1,
             Some(Pruned::Like(_)) => ctx.stats.segments_pruned_ngram += 1,
+            Some(Pruned::Stats(_)) => ctx.stats.segments_pruned_stats += 1,
             None => to_scan.push(seg),
         }
         if let Some(name) = why.and_then(|w| plan.pruning.index_name(w)) {
@@ -2862,6 +3071,10 @@ fn run(
                 break;
             }
             ctx.check_budget()?;
+            if ctx.bound_excludes(&**seg) {
+                ctx.stats.sources_skipped_by_bound += 1;
+                continue;
+            }
             if ctx.scan(&**seg, &needed, tenant, opts.enable_map_projection)? {
                 ctx.stats.segments_scanned += 1;
             }
@@ -2964,7 +3177,8 @@ fn run(
         ctx.sort_keep();
     }
     if let Some(k) = ctx.keep {
-        ctx.rows.truncate(k);
+        ctx.rows
+            .truncate(k.saturating_sub(ctx.stats.rows_streamed as usize));
     }
     ctx.stats.peak_memory_bytes = ctx.stats.peak_memory_bytes.max(ctx.mem);
     ctx.stats.memory_reserved_peak = ctx.budget.tracker.peak();
@@ -3078,13 +3292,14 @@ fn explain_text(
     }
     let _ = writeln!(
         t,
-        "  segments: {} total, pruned {} by time, {} by keys, {} by severity, {} by bloom, {} by ngram, {} to scan",
+        "  segments: {} total, pruned {} by time, {} by keys, {} by severity, {} by bloom, {} by ngram, {} by column stats, {} to scan",
         s.segments_total,
         s.segments_pruned_time,
         s.segments_pruned_keys,
         s.segments_pruned_severity,
         s.segments_pruned_bloom,
         s.segments_pruned_ngram,
+        s.segments_pruned_stats,
         to_scan
     );
     let _ = writeln!(
@@ -3134,11 +3349,11 @@ fn explain_text(
                 s.sources_skipped_by_order
             );
         }
-        if s.sort_runs_merged > 0 || s.topk_rows_skipped > 0 {
+        if s.sort_runs_merged > 0 || s.topk_rows_skipped > 0 || s.sources_skipped_by_bound > 0 {
             let _ = writeln!(
                 t,
-                "Sort: {} sorted segment run(s) merged, {} row(s) skipped by the top-k bound",
-                s.sort_runs_merged, s.topk_rows_skipped
+                "Sort: {} sorted segment run(s) merged, {} row(s) and {} source(s) skipped by the top-k bound",
+                s.sort_runs_merged, s.topk_rows_skipped, s.sources_skipped_by_bound
             );
         }
         if s.filter_reorders > 0 {

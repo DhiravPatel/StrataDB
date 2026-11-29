@@ -87,6 +87,18 @@
   - **Q-error:** it is per query, not per operator.
   - **Wire protocol:** there is no native or columnar protocol.
 
+- Streamed results (ADR-0047):
+  - **Opt-in:** it needs `"stream": true` per request.
+  - **Late errors:** an error after rows were sent cannot change the 200
+    status, so clients must check `partial`.
+  - **Not streamed:** paginated queries and ingest bodies.
+  - **Sorted and aggregate queries:** they stream only after computing
+    their whole result.
+- Result cache (ADR-0046):
+  - **Opt-in:** both the server and each request must enable it.
+  - **Not cached:** paginated queries.
+  - **Conservative misses:** any write or flush to the tenant misses, even
+    when the answer would be the same.
 - Partial aggregate cache (ADR-0045):
   - **Opt-in:** it is off by default.
   - **Scope:** aggregates only; memtable windows are always rescanned.

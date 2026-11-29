@@ -143,6 +143,19 @@
               "batch"
             ],
             "description": "Lower the query's work class (spec VIII.11.1); a request can never raise the class chosen from its cost estimate or the tenant's configured class."
+          },
+          "use_query_cache": {
+            "type": "boolean",
+            "description": "Opt in to the result cache (ADR-0046; server needs [limits] result_cache_bytes > 0): return a cached result of this query over exactly the same data if younger than query_cache_ttl_ms, and cache this one. Not for EXPLAIN or paginated queries."
+          },
+          "query_cache_ttl_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Maximum age of a cached result to accept (default 60000, at most 3600000)."
+          },
+          "stream": {
+            "type": "boolean",
+            "description": "Stream the result (ADR-0047): once it exceeds one block (4096 rows), the 200 response starts while the query runs (chunked, header x-stratadb-streamed: true), with partial and stats after the rows; an error after rows were sent ends the body with partial: true and error. Smaller results and earlier errors are answered as without streaming. Not for paginated queries."
           }
         }
       }

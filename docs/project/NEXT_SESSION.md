@@ -210,6 +210,22 @@ P3-1..4 are **done** (ADR-0040).
 `strata-studio serve`, see `docs/studio/README.md`). Its server requests are
 done (ADR-0042).
 
+Streamed results (06-002) are **done for HTTP results** (ADR-0047).
+- **Executor:** `QueryOptions::stream` / `StreamSink`, `Ctx::emit_ready`
+  and `stats.rows_streamed`.
+- **Server:** `query_inner` spawns the worker and waits for the first block
+  or the end (`Start`). `QueryDone` owns the bookkeeping (`respond`,
+  `stream`, `finish_ok`, `failed`).
+- **Body and blocks:** `json_out::StreamBody` and `write_row_objects`.
+
+The result cache (ARCH-09-001) is **done** (ADR-0046).
+- **Code:** `stratadb_query::result_cache` (`ResultCache`) and
+  `Snapshot::identity` / `SnapshotIdentity`.
+- **Executor:** the hook is at the top of `execute_prepared` (the hit
+  path), with a `put` after the run.
+- **Server:** `[limits] result_cache_bytes`, plus `use_query_cache` and
+  `query_cache_ttl_ms` on the request.
+
 The partial aggregate cache (ARCH-09-002/003) is **done** (ADR-0045).
 - **Code:**
   - `stratadb_query::partial_cache` (`PartialCache`, `CachedPartial`);

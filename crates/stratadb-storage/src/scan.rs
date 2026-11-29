@@ -17,6 +17,9 @@ use stratadb_schema::column::{ColumnData, ColumnId, RawValues, Scope, StrBuilder
 use stratadb_schema::Value;
 use stratadb_segment::bloom::BloomField;
 use stratadb_segment::ngram::NgramField;
+/// Column statistics vocabulary, re-exported for the planner (which must not
+/// depend on the segment crate; ADR-0028).
+pub use stratadb_segment::stats::{Cmp as StatCmp, StatField};
 
 use crate::engine::SegmentHandle;
 use crate::memtable::Chunk;
@@ -73,6 +76,10 @@ pub struct Pruning {
     /// `field LIKE pattern`, compiled to the folded trigrams every match
     /// contains.
     like: Vec<(NgramField, Vec<String>)>,
+    /// `field OP literal` and `field IN (...)`, judged against per-segment
+    /// column statistics (ADR-0048).
+    compares: Vec<(StatField, StatCmp, Value)>,
+    ins: Vec<(StatField, Vec<Value>)>,
 }
 
 impl Pruning {
@@ -86,6 +93,17 @@ impl Pruning {
             }
             None => false,
         }
+    }
+
+    /// Record that a matching row satisfies `field OP lit` (pruned by column
+    /// statistics, spec STRATA-ARCH-08-007).
+    pub fn add_compare(&mut self, field: StatField, op: StatCmp, lit: Value) {
+        self.compares.push((field, op, lit));
+    }
+
+    /// Record that a matching row's `field` equals one of `values`.
+    pub fn add_in(&mut self, field: StatField, values: Vec<Value>) {
+        self.ins.push((field, values));
     }
 
     /// Record that a matching row's `field` matches the `LIKE`/`ILIKE`
@@ -126,6 +144,13 @@ impl Pruning {
         match why {
             Pruned::Equals(i) => self.equals.get(i).map(|(f, _)| f.describe()),
             Pruned::Like(i) => self.like.get(i).map(|(f, _)| f.describe()),
+            Pruned::Stats(i) => match self.compares.get(i) {
+                Some((f, _, _)) => Some(f.describe()),
+                None => self
+                    .ins
+                    .get(i - self.compares.len())
+                    .map(|(f, _)| f.describe()),
+            },
             Pruned::Time | Pruned::Keys | Pruned::Severity => None,
         }
     }
@@ -144,6 +169,16 @@ pub enum Pruned {
     Equals(usize),
     /// The `LIKE` predicate at this index matches no row (trigram filter).
     Like(usize),
+    /// The comparison (then `IN` list) at this index is impossible by the
+    /// column statistics.
+    Stats(usize),
+}
+
+/// A sort key [`ScanSource::best_key`] can bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SortField {
+    EventTime,
+    Field(StatField),
 }
 
 /// What a scan needs from a source. Attribute scopes referenced only through
@@ -219,6 +254,15 @@ pub trait ScanSource: Send + Sync + std::fmt::Debug {
     fn severity_counts(&self) -> Option<Vec<(u8, u64)>> {
         None
     }
+
+    /// A key no row of this source sorts before under `ORDER BY field`
+    /// (`descending`: reversed), from metadata: `None` when unknown,
+    /// `Some(None)` for missing. A scan skips a source whose best key sorts
+    /// strictly after the query's top-k bound (spec STRATA-SYS-14-003).
+    fn best_key(&self, field: &SortField, descending: bool) -> Option<Option<Value>> {
+        let _ = (field, descending);
+        None
+    }
 }
 
 /// Per-row size of a decoded column slot (the vector element itself).
@@ -260,6 +304,18 @@ fn foreign() -> Error {
 impl ScanSource for SegmentHandle {
     fn identity(&self) -> Option<u64> {
         Some(self.uid())
+    }
+
+    fn best_key(&self, field: &SortField, descending: bool) -> Option<Option<Value>> {
+        match field {
+            // Exact, from the footer; every row has an event time.
+            SortField::EventTime => Some(Some(Value::Timestamp(if descending {
+                self.entry.max_event_time
+            } else {
+                self.entry.min_event_time
+            }))),
+            SortField::Field(f) => self.column_stats()?.best_key(f, descending),
+        }
     }
 
     fn owned_by(&self, tenant: &TenantId) -> bool {
@@ -327,6 +383,20 @@ impl ScanSource for SegmentHandle {
                 for (i, (field, probes)) in p.like.iter().enumerate() {
                     if !ns.may_match(field, probes) {
                         return Some(Pruned::Like(i));
+                    }
+                }
+            }
+        }
+        if !p.compares.is_empty() || !p.ins.is_empty() {
+            if let Some(st) = self.column_stats() {
+                for (i, (field, op, lit)) in p.compares.iter().enumerate() {
+                    if !st.may_match(field, *op, lit) {
+                        return Some(Pruned::Stats(i));
+                    }
+                }
+                for (j, (field, vals)) in p.ins.iter().enumerate() {
+                    if !vals.iter().any(|v| st.may_match(field, StatCmp::Eq, v)) {
+                        return Some(Pruned::Stats(p.compares.len() + j));
                     }
                 }
             }

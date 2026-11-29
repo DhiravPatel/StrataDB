@@ -178,12 +178,7 @@ impl ServerMetrics {
         self.bytes_read.fetch_add(s.bytes_read, Ordering::Relaxed);
         self.segments_scanned
             .fetch_add(s.segments_scanned as u64, Ordering::Relaxed);
-        let pruned = s.segments_pruned_time
-            + s.segments_pruned_keys
-            + s.segments_pruned_severity
-            + s.segments_pruned_bloom
-            + s.segments_pruned_ngram
-            + s.segments_pruned_cursor;
+        let pruned = s.segments_pruned();
         self.segments_pruned
             .fetch_add(pruned as u64, Ordering::Relaxed);
     }

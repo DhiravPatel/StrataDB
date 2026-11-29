@@ -229,13 +229,17 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
 9. ◐ **P3-7** Network and estimates.
    - ✅ The columnar JSON serializer (06-003 IMPLEMENTED, 587 MB/s per
      core, ADR-0044).
-   - ☐ Streamed results with backpressure (06-002).
+   - ◐ Streamed results with backpressure (06-002 PARTIAL): HTTP results
+     with `"stream": true` (ADR-0047). Ingest streaming and the native
+     protocol are open.
    - ☐ A columnar native protocol (06-001, 06-004, 06-005).
    - ☐ A cost model (12-003: NDV sketches, histograms).
    - ☐ Granule skipping against the top-k bound for keys other than
      `event_time`.
 10. ✅ **ARCH-09-002/003** Per-segment partial aggregate cache: repeated
     dashboards rescan only new and edge segments (ADR-0045).
-11. ☐ **StrataStudio follow-up:** use `whoami` for permissions and
+11. ✅ **ARCH-09-001** Whole-query result cache: opt-in per query with a
+    TTL, keyed by plan and snapshot identity (ADR-0046).
+12. ☐ **StrataStudio follow-up:** use `whoami` for permissions and
     `schema` for the object browser, instead of probing and the fixed
     column list.

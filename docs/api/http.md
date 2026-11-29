@@ -53,6 +53,27 @@ query, counting the executing thread and the scan-pool workers that helped.
 The body also carries `fingerprint`, the query's normalized 64-bit hash (16 hex
 digits; literals replaced, whitespace and keyword case ignored).
 
+**Streaming** (`"stream": true`; spec STRATA-SYS-06-002, ADR-0047):
+- **When it streams:** once a result exceeds one block of 4096 rows.
+  - The response is a 200 at once, with chunked transfer encoding and
+    `x-stratadb-streamed: true`.
+  - Rows are sent while the query runs: unsorted row queries as they are
+    found, sorted and aggregate queries in blocks after computing.
+- **Body:**
+  `{"columns", "explain": null, "fingerprint", "next_cursor": null, "paginated": false, "query_id", "rows": [...], "partial": false, "stats": {...}}`.
+  `stats` comes last and adds `rows_streamed`.
+- **When it does not stream:** results that stay under one block, and
+  errors before the first block, are answered exactly as without
+  streaming, with the usual status codes.
+- **Errors after rows were sent:** the status is already 200, so the body
+  ends with `"partial": true`, an `"error"` object (as in error responses)
+  and `"stats": null`. Clients must check `partial`.
+- **Backpressure:** at most 16 encoded blocks are queued per query. A slow
+  client pauses the query, and a client that disconnects cancels it.
+- **Restrictions:** not with `page_size`/`cursor`. The timing headers
+  (`x-stratadb-exec-us`, ...) are not sent, because the values are in
+  `stats`.
+
 **Encoding** (ADR-0044):
 - **Values:** timestamps are RFC 3339 strings with 9 fractional digits,
   bytes are lowercase hex, and floats use the shortest round-trip form
@@ -227,7 +248,11 @@ The plan cache:
 
 Query responses report `stats.plan_cache` (`hit`/`miss`), `est_rows`,
 `q_error`, `sources_skipped_by_order`, `column_cache_hits`,
-`partials_from_cache` / `rows_from_cache` (segments whose aggregate
+`result_from_cache` / `result_cache_age_ms` (the whole result came from
+the result cache: request `"use_query_cache": true` with optional
+`"query_cache_ttl_ms"`, default 60000, at most 3600000, when the server has
+`[limits] result_cache_bytes`; ADR-0046), `partials_from_cache` /
+`rows_from_cache` (segments whose aggregate
 partial came from the partial cache, and the rows not rescanned; ADR-0045),
 `sort_runs_merged` (sorted segment runs merged) and `topk_rows_skipped`
 (rows of an `ORDER BY ... LIMIT` beaten by the shared top-k bound before

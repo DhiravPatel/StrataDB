@@ -143,6 +143,15 @@ fn enabling_encryption_on_existing_data_and_upgrading() {
     assert_eq!(up.segments_upgraded, 0, "dry run");
     let up = e.upgrade_segments(false).unwrap();
     assert!(up.segments_upgraded >= 1, "{up:?}");
+    // The replaced plaintext segment is deleted at once, not kept for the
+    // obsolete lifetime (it would leave readable data on disk). Checked by
+    // name: compression can hide the secret's bytes from a content scan.
+    let first = d
+        .path()
+        .join("segments")
+        .join(tenant().as_str())
+        .join(format!("seg-{:020}.sseg", 1));
+    assert!(!first.exists(), "{} still exists", first.display());
     assert_eq!(ids(&e).len(), 50);
     drop(e);
     assert_eq!(

@@ -814,3 +814,13 @@ note = "opt-in ([limits] partial_cache_bytes, default 0); aggregates only"
 [req."STRATA-ARCH-09-003"]
 status = "IMPLEMENTED"
 evidence = "entries keyed by ScanSource::identity (process-unique per opened segment; rewrites get new identities), never by time; tests/partial_cache.rs compaction_yields_new_identities_and_tenants_never_share"
+
+[req."STRATA-ARCH-09-001"]
+status = "IMPLEMENTED"
+evidence = "stratadb_query::result_cache: key = tenant + max_rows_scanned + plan text (all literals, insensitive to whitespace/case) + Snapshot::identity (segment identities + per-memtable-view rows and max seq); verified hits; default off ([limits] result_cache_bytes = 0), per-query opt-in (use_query_cache + query_cache_ttl_ms, default 60 s, max 1 h); tests/result_cache.rs (identical hits, writes/flush/compaction miss, other tenants' writes do not, TTL and max_result_rows of the asking query, EXPLAIN never cached, bounds/accounting; identity and TTL mutations caught), server tests/snapshots.rs; ADR-0046"
+note = "unpaginated results only; any write or flush to the tenant misses (conservative)"
+
+[req."STRATA-SYS-06-002"]
+status = "PARTIAL"
+evidence = "HTTP results stream with \"stream\": true: unsorted row queries hand 4096-row blocks to QueryOptions::stream during the scan; blocks are encoded on the blocking pool into a 16-block bounded queue (max_result_queue_blocks), forwarded into a pulled response body (backpressure pauses the query; a disconnect cancels it); errors before the first block keep status codes, later ones end the body with partial/error; crates/stratadb-query/tests/stream.rs, apps/stratadb-server/tests/stream.rs (disconnect test fails without cancellation); ADR-0047"
+note = "result direction only and opt-in; ingest bodies are not streamed; no native protocol; pagination not streamed"

@@ -122,6 +122,10 @@ pub struct EngineOptions {
     /// attributes listed here) to prune `LIKE`/`ILIKE` scans. Spec §12.4.
     pub ngram_enabled: bool,
     pub ngram_attribute_keys: Vec<String>,
+    /// Build per-segment column statistics (min/max per type, presence) for
+    /// pruning on every column and skipping segments against a top-k bound
+    /// (spec STRATA-ARCH-08-007, STRATA-SYS-14-003; ADR-0048).
+    pub column_stats: bool,
     /// LZ4-compress segment chunks (segment format v2, RFC-0001).
     pub segment_compression: bool,
     /// Store hot attribute keys as separate columns (segment v3, RFC-0002).
@@ -185,6 +189,7 @@ impl EngineOptions {
             bloom_resource_keys: Vec::new(),
             ngram_enabled: true,
             ngram_attribute_keys: Vec::new(),
+            column_stats: true,
             segment_compression: true,
             segment_shredding: true,
             encryption: None,
@@ -268,6 +273,7 @@ pub struct SegmentHandle {
     pub reader: SegmentReader,
     bloom: std::sync::OnceLock<Option<Charged<stratadb_segment::bloom::BloomSet>>>,
     ngram: std::sync::OnceLock<Option<Charged<stratadb_segment::ngram::NgramSet>>>,
+    stats: std::sync::OnceLock<Option<Charged<stratadb_segment::stats::StatsSet>>>,
     /// Where decoded filters are accounted.
     cache: Option<Arc<stratadb_common::memory::MemoryTracker>>,
     /// Decoded column cache shared by the engine's segments (opt-in).
@@ -275,6 +281,15 @@ pub struct SegmentHandle {
     /// Process-unique identity of this immutable segment
     /// ([`crate::scan::ScanSource::identity`]).
     uid: u64,
+}
+
+/// See [`Snapshot::identity`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SnapshotIdentity {
+    /// Segment identities, sorted.
+    pub segments: Vec<u64>,
+    /// Per memtable view (frozen ones first): visible rows, largest seq.
+    pub memory: Vec<(u64, u64)>,
 }
 
 /// Source of [`SegmentHandle::uid`]: every opened segment gets a new value,
@@ -331,6 +346,31 @@ impl SegmentHandle {
                     Ok(n) => Some(Charged::new(n, x.data.len(), self.cache.as_ref())),
                     Err(e) => {
                         tracing::warn!(segment = self.entry.id, error = %e, "ignoring undecodable ngram filters");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+            .map(|c| &c.value)
+    }
+
+    /// The segment's column statistics, decoded on first use (`None`:
+    /// absent, as in segments written before them, or undecodable — then
+    /// nothing is pruned by them).
+    pub fn column_stats(&self) -> Option<&stratadb_segment::stats::StatsSet> {
+        self.stats
+            .get_or_init(|| {
+                let x = self.reader.footer().extension(stratadb_segment::stats::EXT_STATS)?;
+                match stratadb_segment::stats::StatsSet::decode(&x.data) {
+                    Ok(s) if s.rows == self.reader.footer().row_count => {
+                        Some(Charged::new(s, x.data.len(), self.cache.as_ref()))
+                    }
+                    Ok(_) => {
+                        tracing::warn!(segment = self.entry.id, "ignoring column statistics of another row count");
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(segment = self.entry.id, error = %e, "ignoring undecodable column statistics");
                         None
                     }
                 }
@@ -501,6 +541,26 @@ impl Snapshot {
     /// The visible memtable rows of each memtable (frozen ones first).
     pub fn memory_views(&self) -> &[MemView] {
         &self.memory
+    }
+
+    /// What this snapshot can see, as a value: the identities of its
+    /// segments and, per memtable view, the visible row count and largest
+    /// sequence number. Two snapshots of one tenant with equal identities
+    /// see exactly the same rows (segments are immutable and keep their
+    /// identity; memtables only grow, and every write raises both numbers).
+    /// Other tenants' writes do not change it. Keys result caches (spec
+    /// STRATA-ARCH-09-001).
+    pub fn identity(&self) -> SnapshotIdentity {
+        let mut segments: Vec<u64> = self.segments.iter().map(|s| s.uid()).collect();
+        segments.sort_unstable();
+        SnapshotIdentity {
+            segments,
+            memory: self
+                .memory
+                .iter()
+                .map(|v| (v.rows() as u64, v.max_seq()))
+                .collect(),
+        }
     }
 
     /// Largest WAL sequence number of any row this snapshot can see (0 when
@@ -902,6 +962,7 @@ fn open_segment(
         reader,
         bloom: std::sync::OnceLock::new(),
         ngram: std::sync::OnceLock::new(),
+        stats: std::sync::OnceLock::new(),
         cache: None,
         column_cache: None,
         uid: NEXT_SEGMENT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1516,6 +1577,9 @@ impl Shared {
                 &[],
             );
             x.push(n.to_extension());
+        }
+        if self.opts.column_stats {
+            x.push(stratadb_segment::stats::StatsSet::build(rows).to_extension());
         }
         x
     }

@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0ead360ff2c1ae3cb1ad7038a1f2a5b73b12aa4888e4781db26d5a5850b521b6 # shrinks to vals = [Some(Float(-inf))], op = Le, lit = Float(-inf)
+cc 8e412bf1846555bf7b8f000f924222c82634aa1aa6f39acb09f6659cfc4d4467 # shrinks to vals = [Some(Int(-37672683093937233))], desc = false
+cc 1590ff599bab3d2e74e737e2066518793600f052c3d41f13ab6779e20e107a12 # shrinks to vals = [Some(String("ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppbba"))], op = Gt, lit = String("ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppbb")
+cc 994602c0a48d0213aef7fb843213a4fc7643b011ca4aed0ec59139336053d218 # shrinks to vals = [Some(Bytes([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]))], op = Eq, lit = Bytes([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7])

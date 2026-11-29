@@ -100,6 +100,9 @@ fn batch_memory_is_reserved_before_the_read() {
     // with a limit below that, the read is refused before it happens.
     let o = QueryOptions {
         max_memory_bytes: 16 << 10,
+        // No body equals 'x', so the column statistics would skip every
+        // segment (ADR-0048); this test needs the read to be attempted.
+        enable_pruning: false,
         ..opts(&pool, 1)
     };
     let err = execute(&snap, "SELECT count(*) FROM logs WHERE body = 'x'", &o).unwrap_err();

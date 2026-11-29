@@ -372,6 +372,8 @@ const STAT_KEYS: &[&str] = &[
     "segments_pruned_severity",
     "segments_pruned_bloom",
     "segments_pruned_ngram",
+    "segments_pruned_stats",
+    "sources_skipped_by_bound",
     "shredded_reads",
     "memory_rows_scanned",
     "memory_chunks_pruned",
@@ -386,12 +388,7 @@ const STAT_KEYS: &[&str] = &[
 ];
 
 fn stat(s: &QueryStats, result_rows: usize, key: &str) -> f64 {
-    let pruned = s.segments_pruned_time
-        + s.segments_pruned_keys
-        + s.segments_pruned_severity
-        + s.segments_pruned_bloom
-        + s.segments_pruned_ngram
-        + s.segments_pruned_cursor;
+    let pruned = s.segments_pruned();
     (match key {
         "result_rows" => result_rows as u64,
         "rows_scanned" => s.rows_scanned,
@@ -405,6 +402,8 @@ fn stat(s: &QueryStats, result_rows: usize, key: &str) -> f64 {
         "segments_pruned_severity" => s.segments_pruned_severity as u64,
         "segments_pruned_bloom" => s.segments_pruned_bloom as u64,
         "segments_pruned_ngram" => s.segments_pruned_ngram as u64,
+        "segments_pruned_stats" => s.segments_pruned_stats as u64,
+        "sources_skipped_by_bound" => s.sources_skipped_by_bound,
         "shredded_reads" => s.shredded_reads,
         "memory_rows_scanned" => s.memory_rows_scanned,
         "memory_chunks_pruned" => s.memory_chunks_pruned,

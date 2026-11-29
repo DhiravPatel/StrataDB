@@ -9,19 +9,19 @@ HW-REF-1 runner exists), `PARTIAL`, `MISSING`, `BLOCKED` (cannot be done or
 verified in this environment), `DEFERRED` (later phase by decision, ADR-0026).
 Requirements without a status entry are `MISSING`.
 
-**416 requirements** — IMPLEMENTED 78, PARTIAL 80, MISSING 252, BLOCKED 4, DEFERRED 2. MUST only: IMPLEMENTED 74, PARTIAL 76, MISSING 187, BLOCKED 4, DEFERRED 1.
+**416 requirements** — IMPLEMENTED 79, PARTIAL 81, MISSING 250, BLOCKED 4, DEFERRED 2. MUST only: IMPLEMENTED 75, PARTIAL 77, MISSING 185, BLOCKED 4, DEFERRED 1.
 
 | Phase | Requirements | IMPLEMENTED | PARTIAL | MISSING | BLOCKED | DEFERRED |
 |---|---|---|---|---|---|---|
 | P0 | 45 | 10 | 14 | 17 | 3 | 1 |
 | P1 | 139 | 32 | 23 | 84 | 0 | 0 |
 | P2 | 57 | 14 | 15 | 27 | 1 | 0 |
-| P3 | 40 | 7 | 7 | 26 | 0 | 0 |
+| P3 | 40 | 7 | 8 | 25 | 0 | 0 |
 | P4 | 10 | 0 | 0 | 10 | 0 | 0 |
 | A0 | 18 | 5 | 9 | 4 | 0 | 0 |
 | A1 | 54 | 8 | 10 | 35 | 0 | 1 |
 | A2 | 37 | 0 | 2 | 35 | 0 | 0 |
-| A3 | 9 | 2 | 0 | 7 | 0 | 0 |
+| A3 | 9 | 3 | 0 | 6 | 0 | 0 |
 | A4 | 7 | 0 | 0 | 7 | 0 | 0 |
 
 ## Phase P0
@@ -285,7 +285,7 @@ Requirements without a status entry are `MISSING`.
 | ID | Level | Area | Status | Requirement | Evidence / note |
 |---|---|---|---|---|---|
 | STRATA-SYS-06-001 | MUST | Network | MISSING | The native protocol MUST transmit data as columnar blocks in the engine's in-memory format (or Arrow IPC), so that the server performs no row-by-row transcoding on SELECT results and INSERT payloads. |  |
-| STRATA-SYS-06-002 | MUST | Network | MISSING | Every protocol MUST support streaming in both directions with bounded buffers: the server begins sending result blocks as soon as the first is ready, and pauses execution (backpressure) when the socket send buffer and… |  |
+| STRATA-SYS-06-002 | MUST | Network | PARTIAL | Every protocol MUST support streaming in both directions with bounded buffers: the server begins sending result blocks as soon as the first is ready, and pauses execution (backpressure) when the socket send buffer and… | HTTP results stream with "stream": true: unsorted row queries hand 4096-row blocks to QueryOptions::stream during the scan; blocks are encoded on the blocking pool into a 16-block bounded queue (max_result_queue_blocks), forwarded into a pulled response body (backpressure pauses the query; a disconnect cancels it); errors before the first block keep status codes, later ones end the body with partial/error; crates/stratadb-query/tests/stream.rs, apps/stratadb-server/tests/stream.rs (disconnect test fails without cancellation); ADR-0047; result direction only and opt-in; ingest bodies are not streamed; no native protocol; pagination not streamed |
 | STRATA-SYS-06-003 | MUST | Network | IMPLEMENTED | JSON output is the slowest path; its serializer MUST be vectorized per column (write all values of a column into a scratch buffer, then interleave), MUST use a fast float formatter (Ryu or equivalent shortest round-tr… | apps/stratadb-server/src/json_out.rs: rows encoded per column in 1,024-row blocks into scratch buffers, then interleaved with pre-encoded keys; itoa + zmij (shortest round-trip) numbers, non-allocating RFC 3339 timestamps; byte-identical to serde_json (proptests incl. escaping, key order, missing cells, nested values); 587 MB/s per core vs 186 MB/s for the old value tree (3.17x) on events-table rows (json_throughput, report 2026-11-28-json-serializer, ADR-0044); rows are encoded off the async reactor (blocking pool); the response is still built whole, not streamed (06-002) |
 | STRATA-SYS-06-004 | MUST | Network | MISSING | Frame decode MUST validate `payload_len` against the per-connection limit before allocating, and MUST read directly into a pooled buffer of the right size (no intermediate copy). |  |
 | STRATA-SYS-06-005 | MUST | Network | MISSING | Compression MUST be negotiated; default LZ4 for intra-DC, ZSTD level 1 for WAN or when the client requests. The server MUST skip compression for blocks < 4 KiB. |  |
@@ -468,7 +468,7 @@ Requirements without a status entry are `MISSING`.
 
 | ID | Level | Area | Status | Requirement | Evidence / note |
 |---|---|---|---|---|---|
-| STRATA-ARCH-09-001 | MUST | Result reuse | MISSING | Query result cache keyed by (normalized query text, parameter values, snapshot identity = set of part UUIDs + memtable LSN watermark, settings affecting results, effective row policies). Default off; per-query opt-in … |  |
+| STRATA-ARCH-09-001 | MUST | Result reuse | IMPLEMENTED | Query result cache keyed by (normalized query text, parameter values, snapshot identity = set of part UUIDs + memtable LSN watermark, settings affecting results, effective row policies). Default off; per-query opt-in … | stratadb_query::result_cache: key = tenant + max_rows_scanned + plan text (all literals, insensitive to whitespace/case) + Snapshot::identity (segment identities + per-memtable-view rows and max seq); verified hits; default off ([limits] result_cache_bytes = 0), per-query opt-in (use_query_cache + query_cache_ttl_ms, default 60 s, max 1 h); tests/result_cache.rs (identical hits, writes/flush/compaction miss, other tenants' writes do not, TTL and max_result_rows of the asking query, EXPLAIN never cached, bounds/accounting; identity and TTL mutations caught), server tests/snapshots.rs; ADR-0046; unpaginated results only; any write or flush to the tenant misses (conservative) |
 | STRATA-ARCH-09-002 | SHOULD | Result reuse | IMPLEMENTED | *Partial result caching per part*: for aggregation queries over immutable parts, cache the partial aggregate state per (query fingerprint, part UUID). A repeated dashboard query recomputes only parts that are new sinc… | stratadb_query::partial_cache: per-segment aggregate partials keyed by (query shape without event_time bounds, time part empty when the segment is covered, segment identity), verified on hit, rehashed and merged in segment order; tests/partial_cache.rs (on/off identical hit or miss, moving window hits covered segments, new data/compaction rescan only what changed, tenants never share, memory region accounting; 3 mutations caught), server tests/snapshots.rs; ADR-0045; opt-in ([limits] partial_cache_bytes, default 0); aggregates only |
 | STRATA-ARCH-09-003 | MUST | Result reuse | IMPLEMENTED | Partial caches MUST be invalidated by part identity only (parts are immutable), never by time; merges create new part UUIDs, so cached states of merged-away parts naturally expire. | entries keyed by ScanSource::identity (process-unique per opened segment; rewrites get new identities), never by time; tests/partial_cache.rs compaction_yields_new_identities_and_tenants_never_share |
 | STRATA-ARCH-09-004 | SHOULD | Result reuse | MISSING | Subquery and CTE results used more than once in a query SHOULD be materialized once (in memory, spillable) rather than recomputed. |  |

@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use stratadb_common::{Error, Result};
 use stratadb_schema::column::ColumnId;
 use stratadb_schema::{Severity, Value};
-use stratadb_storage::scan::IndexField;
+use stratadb_storage::scan::{IndexField, StatCmp, StatField};
 /// Per-source pruning predicates, defined by storage (spec STRATA-ARCH-01-003):
 /// the planner states them, storage evaluates them against its statistics
 /// and indexes.
@@ -271,6 +271,34 @@ fn equals_field(c: &ColumnRef) -> Option<IndexField> {
     })
 }
 
+/// The column statistics field of a column (ADR-0048); `event_time` and
+/// `severity` are covered by the footer itself.
+pub(crate) fn stat_field(c: &ColumnRef) -> Option<StatField> {
+    Some(match c {
+        ColumnRef::Service => StatField::Service,
+        ColumnRef::SeverityText => StatField::SeverityText,
+        ColumnRef::TraceId => StatField::TraceId,
+        ColumnRef::SpanId => StatField::SpanId,
+        ColumnRef::EventId => StatField::EventId,
+        ColumnRef::Body => StatField::Body,
+        ColumnRef::IngestTime => StatField::IngestTime,
+        ColumnRef::Attr(k) => StatField::Attr(k.clone()),
+        ColumnRef::Resource(k) => StatField::Resource(k.clone()),
+        _ => return None,
+    })
+}
+
+fn stat_cmp(op: CmpOp) -> Option<StatCmp> {
+    Some(match op {
+        CmpOp::Eq => StatCmp::Eq,
+        CmpOp::Lt => StatCmp::Lt,
+        CmpOp::Le => StatCmp::Le,
+        CmpOp::Gt => StatCmp::Gt,
+        CmpOp::Ge => StatCmp::Ge,
+        CmpOp::Ne => return None,
+    })
+}
+
 fn severity_code(v: &Value) -> Option<u8> {
     // Unknown severity text can never match; u8::MAX is not a valid code.
     v.as_str()
@@ -413,6 +441,9 @@ pub fn extract_pruning(filter: &Expr) -> Pruning {
                 if let (CmpOp::Eq, Value::String(v), Some(f)) = (op, lit, equals_field(col)) {
                     p.add_equals(&f, vec![v.clone()]);
                 }
+                if let (Some(f), Some(op)) = (stat_field(col), stat_cmp(op)) {
+                    p.add_compare(f, op, lit.clone());
+                }
                 if let (ColumnRef::Severity, CmpOp::Eq) = (col, op) {
                     if let Some(code) = severity_code(lit) {
                         intersect_sev(&mut p, BTreeSet::from([code]));
@@ -433,6 +464,9 @@ pub fn extract_pruning(filter: &Expr) -> Pruning {
                         list.iter().map(|v| v.as_str().map(str::to_owned)).collect();
                     if let (Some(f), Some(vals)) = (equals_field(col), strings) {
                         p.add_equals(&f, vals);
+                    }
+                    if let Some(f) = stat_field(col) {
+                        p.add_in(f, list.clone());
                     }
                 }
             }

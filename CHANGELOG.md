@@ -18,6 +18,22 @@
   queries) and `GET /api/v1/admin/backup` (backup list). A `page_size` on
   aggregate or EXPLAIN queries is now ignored (`"paginated": false`)
   instead of rejected.
+- **Streamed query results (ADR-0047).** With `"stream": true`, a query
+  whose result exceeds 4096 rows starts its 200 response while it runs.
+  - **Bounded:** at most 16 blocks are queued per query. A slow client
+    pauses the query, and a disconnect cancels it.
+  - **Status codes:** smaller results and early errors are unchanged.
+  - **Late errors:** an error after rows were sent ends the body with
+    `"partial": true` and `"error"`.
+- **Query result cache (ADR-0046).** Configure `[limits]
+  result_cache_bytes`, then send `"use_query_cache": true` (and optionally
+  `"query_cache_ttl_ms"`) on a query.
+  - **Effect:** an identical query over unchanged data is answered from
+    the cache.
+  - **Invalidation:** any write, flush or compaction affecting the tenant
+    invalidates it.
+  - **Observability:** `result_from_cache` in the stats, `/admin/caches`,
+    and the `strata_result_cache_*` metrics.
 - **Partial aggregate cache (ADR-0045).** An opt-in
   `[limits] partial_cache_bytes` caches each segment's aggregate partial.
   - **Effect:** a repeated or refreshing dashboard query rescans only new

@@ -197,7 +197,7 @@ pub fn run(a: Args) -> Result<J> {
             "rows_scanned": s.rows_scanned, "rows_matched": s.rows_matched, "segment_bytes_read": s.bytes_read,
             "segments_total": s.segments_total, "segments_scanned": s.segments_scanned,
             "indexes_used": s.indexes_used,
-            "segments_pruned": s.segments_pruned_time + s.segments_pruned_keys + s.segments_pruned_severity + s.segments_pruned_bloom + s.segments_pruned_ngram,
+            "segments_pruned": s.segments_pruned(),
         }));
     }
     drop(snap);
