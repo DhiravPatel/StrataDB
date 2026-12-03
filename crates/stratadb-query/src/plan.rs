@@ -11,11 +11,11 @@ use std::collections::BTreeSet;
 use stratadb_common::{Error, Result};
 use stratadb_schema::column::ColumnId;
 use stratadb_schema::{Severity, Value};
-use stratadb_storage::scan::{IndexField, StatCmp, StatField};
 /// Per-source pruning predicates, defined by storage (spec STRATA-ARCH-01-003):
 /// the planner states them, storage evaluates them against its statistics
 /// and indexes.
 pub use stratadb_storage::scan::Pruning;
+use stratadb_storage::scan::{IndexField, StatCmp, StatField};
 
 use crate::ast::*;
 

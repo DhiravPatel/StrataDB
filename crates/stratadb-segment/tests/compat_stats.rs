@@ -8,7 +8,7 @@
 //! **Never regenerate it to make a failing test pass**: a failure is a
 //! compatibility break.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics are failures
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)] // test code; reads and writes the fixture file directly
 
 use std::path::{Path, PathBuf};
 
@@ -27,7 +27,11 @@ fn events() -> Vec<Event> {
     let long = "z".repeat(PREFIX + 10);
     (0..8i64)
         .map(|i| {
-            let mut e = Event::new(t.clone(), 1_700_000_000_000_000_000 + i, 1_700_000_000_000_000_100 + i);
+            let mut e = Event::new(
+                t.clone(),
+                1_700_000_000_000_000_000 + i,
+                1_700_000_000_000_000_100 + i,
+            );
             e.service = Some(["api", "db"][(i % 2) as usize].to_owned());
             e.severity_text = (i % 3 == 0).then(|| "warn".to_owned());
             e.trace_id = Some(format!("{i:032x}"));
@@ -41,8 +45,10 @@ fn events() -> Vec<Event> {
                 6 => Value::List(vec![Value::Int(1)]),
                 _ => Value::Timestamp(-5),
             });
-            e.attributes.insert("n".into(), Value::Float(i as f64 * 1.5 - 3.0));
-            e.attributes.insert("u".into(), Value::UInt(u64::MAX - i as u64));
+            e.attributes
+                .insert("n".into(), Value::Float(i as f64 * 1.5 - 3.0));
+            e.attributes
+                .insert("u".into(), Value::UInt(u64::MAX - i as u64));
             if i % 2 == 0 {
                 e.attributes.insert("flag".into(), Value::Bool(i % 4 == 0));
             }
@@ -82,13 +88,19 @@ fn the_v1_fixture_decodes_exactly_and_the_writer_is_unchanged() {
     let ext = build().to_extension();
     assert_eq!(ext.tag, EXT_STATS);
     assert!(!ext.required, "optional: older readers ignore it");
-    assert_eq!(ext.data, bytes, "the writer's encoding changed: bump the extension version");
+    assert_eq!(
+        ext.data, bytes,
+        "the writer's encoding changed: bump the extension version"
+    );
     let s = StatsSet::decode(&bytes).unwrap();
     assert_eq!(s, build());
     assert_eq!(s.rows, 8);
     // Spot checks of the decoded values.
     let svc = s.get(&StatField::Service).unwrap();
-    assert_eq!((svc.present, svc.str.clone()), (8, Some((b"api".to_vec(), b"db".to_vec()))));
+    assert_eq!(
+        (svc.present, svc.str.clone()),
+        (8, Some((b"api".to_vec(), b"db".to_vec())))
+    );
     let body = s.get(&StatField::Body).unwrap();
     assert_eq!((body.present, body.nulls), (8, 1));
     assert!(body.has_nan && body.has_true && body.has_list && !body.has_false);
@@ -103,9 +115,15 @@ fn the_v1_fixture_decodes_exactly_and_the_writer_is_unchanged() {
         s.get(&StatField::IngestTime).unwrap().ts,
         Some((1_700_000_000_000_000_100, 1_700_000_000_000_000_107))
     );
-    assert_eq!(s.get(&StatField::Attr("n".into())).unwrap().num, Some((-3.0, 7.5)));
+    assert_eq!(
+        s.get(&StatField::Attr("n".into())).unwrap().num,
+        Some((-3.0, 7.5))
+    );
     let flag = s.get(&StatField::Attr("flag".into())).unwrap();
-    assert_eq!((flag.present, flag.has_true, flag.has_false), (4, true, true));
+    assert_eq!(
+        (flag.present, flag.has_true, flag.has_false),
+        (4, true, true)
+    );
     assert!(s.get(&StatField::Resource("host".into())).is_some());
     assert!(!s.may_match(&StatField::Service, Cmp::Eq, &Value::from("web")));
 }

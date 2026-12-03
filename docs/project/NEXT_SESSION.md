@@ -210,6 +210,20 @@ P3-1..4 are **done** (ADR-0040).
 `strata-studio serve`, see `docs/studio/README.md`). Its server requests are
 done (ADR-0042).
 
+Per-segment column statistics are **done** (ADR-0048).
+- **Format:** `stratadb_segment::stats`, footer tag 4 (optional), with the
+  fixture `tests/fixtures/column-stats-v1`.
+- **Storage:** `SegmentHandle::column_stats`, `Pruning::add_compare` /
+  `add_in`, `Pruned::Stats`, and `ScanSource::best_key` / `SortField`.
+- **Executor:** `plan::stat_field`, `exec::first_sort_field` and
+  `Ctx::bound_excludes`.
+- **Stats:** `segments_pruned_stats`, `sources_skipped_by_bound`, and
+  `QueryStats::segments_pruned()`.
+- **Switches:** `EngineOptions::column_stats`, default on.
+- **Encryption fix:** under encryption, replaced plaintext segments are now
+  reclaimed at once rather than kept for `old_segments_lifetime`.
+- **Next:** NDV sketches and estimates (12-003) on these statistics.
+
 Streamed results (06-002) are **done for HTTP results** (ADR-0047).
 - **Executor:** `QueryOptions::stream` / `StreamSink`, `Ctx::emit_ready`
   and `stats.rows_streamed`.

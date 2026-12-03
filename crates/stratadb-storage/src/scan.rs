@@ -675,6 +675,16 @@ impl ScanSource for MemChunk<'_> {
         (t.clone().min().unwrap_or(0), t.max().unwrap_or(0))
     }
 
+    fn best_key(&self, field: &SortField, descending: bool) -> Option<Option<Value>> {
+        match field {
+            SortField::EventTime if self.from < self.to => {
+                let (lo, hi) = self.event_time_range();
+                Some(Some(Value::Timestamp(if descending { hi } else { lo })))
+            }
+            _ => None,
+        }
+    }
+
     fn seq_range(&self) -> (u64, u64) {
         let s = self.ids().map(|i| self.chunk.seq(i));
         (s.clone().min().unwrap_or(0), s.max().unwrap_or(0))

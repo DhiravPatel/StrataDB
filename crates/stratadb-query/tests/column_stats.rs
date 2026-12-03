@@ -35,10 +35,18 @@ fn open(dir: &std::path::Path, stats: bool) -> Engine {
 }
 
 fn event(s: i64, i: i64) -> Event {
-    let mut ev = Event::new(tenant(), BASE + (s * 1000 + i) * 1_000_000, BASE + s * 7 + i);
+    let mut ev = Event::new(
+        tenant(),
+        BASE + (s * 1000 + i) * 1_000_000,
+        BASE + s * 7 + i,
+    );
     ev.service = Some(format!("svc-{s}"));
-    ev.body = Some(Value::String(format!("{} request {i}", ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"][s as usize])));
-    ev.attributes.insert("latency".into(), Value::Int(s * 100 + i % 100));
+    ev.body = Some(Value::String(format!(
+        "{} request {i}",
+        ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"][s as usize]
+    )));
+    ev.attributes
+        .insert("latency".into(), Value::Int(s * 100 + i % 100));
     ev.attributes
         .insert("region".into(), Value::String(format!("r{}", (s + i) % 3)));
     // Integers around 2^53 in one segment, floats elsewhere.
@@ -144,15 +152,20 @@ fn ordered_limits_skip_segments_that_cannot_beat_the_bound() {
             assert_eq!(got.rows, want.rows, "{sql} (parallelism {parallelism})");
         }
     }
-    // Sequentially, every segment after the first is beaten by the bound.
+    // Best-first (ordered scan): the segments that cannot beat the k-th
+    // row are never read.
+    let sql = "SELECT attributes['latency'] AS l FROM logs ORDER BY attributes['latency'] LIMIT 10";
+    let got = run(sql, &QueryOptions::default());
+    assert!(got.stats.sources_skipped_by_order >= 3, "{:?}", got.stats);
+    assert_eq!(got.rows, run(sql, &plain()).rows);
+    // Without the ordered scan, the shared bound skips them (sequential:
+    // every segment after the first is beaten by it).
     let o = QueryOptions {
         parallelism: 1,
+        enable_ordered_scan: false,
         ..QueryOptions::default()
     };
-    let got = run(
-        "SELECT attributes['latency'] AS l FROM logs ORDER BY attributes['latency'] LIMIT 10",
-        &o,
-    );
+    let got = run(sql, &o);
     assert!(got.stats.sources_skipped_by_bound >= 3, "{:?}", got.stats);
 }
 
@@ -200,7 +213,10 @@ fn an_index_rebuild_adds_statistics_to_older_segments() {
     let before = execute(&e.snapshot(&tenant()), sql, &QueryOptions::default()).unwrap();
     assert_eq!(before.stats.segments_pruned_stats, 0, "no statistics yet");
     let check = e.indexes(true).unwrap();
-    assert!(check.iter().all(|s| s.check.as_ref().is_some_and(|c| !c.current && c.false_negatives.is_empty())));
+    assert!(check.iter().all(|s| s
+        .check
+        .as_ref()
+        .is_some_and(|c| !c.current && c.false_negatives.is_empty())));
     let report = e.rebuild_indexes(false).unwrap();
     assert_eq!(report.segments_rebuilt, 1, "{report:?}");
     let after = execute(&e.snapshot(&tenant()), sql, &QueryOptions::default()).unwrap();
@@ -241,5 +257,116 @@ proptest! {
         let want = run(&sql, &plain());
         let got = run(&sql, &QueryOptions::default());
         prop_assert_eq!(got.rows, want.rows, "{}", sql);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    /// Best-first ordered scans on any statistics key (ties included: the
+    /// region has three values) equal the default scan, sequential or
+    /// parallel.
+    #[test]
+    fn ordered_scans_on_any_key_match_the_default_scan(
+        key in 0usize..6,
+        desc in any::<bool>(),
+        limit in 1usize..900,
+        parallelism in prop_oneof![Just(1usize), Just(4)],
+    ) {
+        let keys = ["attributes['latency']", "service", "body", "ingest_time", "attributes['region']", "event_time"];
+        let sql = format!(
+            "SELECT event_id, {k} FROM logs ORDER BY {k}{} LIMIT {limit}",
+            if desc { " DESC" } else { "" },
+            k = keys[key]
+        );
+        let o = |ordered: bool| QueryOptions {
+            enable_ordered_scan: ordered,
+            parallelism,
+            ..QueryOptions::default()
+        };
+        prop_assert_eq!(run(&sql, &o(true)).rows, run(&sql, &o(false)).rows, "{}", sql);
+    }
+}
+
+/// Same data written with and without statistics; interleaved timings.
+/// Run with `cargo test --release -p stratadb-query --test column_stats
+/// column_stats_ab -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing measurement"]
+fn column_stats_ab() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let engines: Vec<Engine> = dirs
+        .iter()
+        .zip([false, true])
+        .map(|(d, stats)| {
+            let e = open(d.path(), stats);
+            // 24 segments; services and latencies drift with time, as in
+            // ingest-ordered logs.
+            for s in 0..24i64 {
+                let evs: Vec<Event> = (0..20_000i64)
+                    .map(|i| {
+                        let mut ev = Event::new(
+                            tenant(),
+                            BASE + (s * 20_000 + i) * 1_000_000,
+                            BASE + s * 20_000 + i,
+                        );
+                        ev.service = Some(format!("svc-{:02}", s / 3));
+                        ev.body = Some(Value::String(format!("request {i} of batch {s}")));
+                        ev.attributes
+                            .insert("latency".into(), Value::Int(s * 1000 + i % 1000));
+                        ev
+                    })
+                    .collect();
+                e.write_batch(&tenant(), evs).unwrap();
+                e.flush().unwrap();
+            }
+            e
+        })
+        .collect();
+    for (name, sql) in [
+        (
+            "service_eq",
+            "SELECT count(*), max(attributes['latency']) FROM logs WHERE service = 'svc-03'",
+        ),
+        (
+            "attr_range",
+            "SELECT count(*) FROM logs WHERE attributes['latency'] >= 21500",
+        ),
+        (
+            "order_limit",
+            "SELECT body FROM logs ORDER BY attributes['latency'] DESC LIMIT 10",
+        ),
+    ] {
+        let mut t = [Vec::new(), Vec::new()];
+        let mut info = String::new();
+        for round in 0..9 {
+            for k in 0..2 {
+                let with = (round + k) % 2;
+                let started = std::time::Instant::now();
+                let out = execute(
+                    &engines[with].snapshot(&tenant()),
+                    sql,
+                    &QueryOptions::default(),
+                )
+                .unwrap();
+                t[with].push(started.elapsed().as_secs_f64() * 1e3);
+                if with == 1 {
+                    info = format!(
+                        "{} pruned, {} skipped, {} scanned",
+                        out.stats.segments_pruned_stats,
+                        out.stats.sources_skipped_by_bound,
+                        out.stats.segments_scanned
+                    );
+                }
+            }
+        }
+        for v in &mut t {
+            v.sort_by(f64::total_cmp);
+        }
+        let (off, on) = (t[0][4], t[1][4]);
+        println!(
+            "{name:12} no stats {off:8.2} ms | stats {on:8.2} ms ({:.1}x) | {info}",
+            off / on
+        );
     }
 }

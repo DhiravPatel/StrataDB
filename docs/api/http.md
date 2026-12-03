@@ -248,7 +248,9 @@ The plan cache:
 
 Query responses report `stats.plan_cache` (`hit`/`miss`), `est_rows`,
 `q_error`, `sources_skipped_by_order`, `column_cache_hits`,
-`result_from_cache` / `result_cache_age_ms` (the whole result came from
+`segments_pruned_stats` (segments ruled out by column statistics) and
+`sources_skipped_by_bound` (segments not read because they cannot beat the
+top-k bound; ADR-0048), `result_from_cache` / `result_cache_age_ms` (the whole result came from
 the result cache: request `"use_query_cache": true` with optional
 `"query_cache_ttl_ms"`, default 60000, at most 3600000, when the server has
 `[limits] result_cache_bytes`; ADR-0046), `partials_from_cache` /

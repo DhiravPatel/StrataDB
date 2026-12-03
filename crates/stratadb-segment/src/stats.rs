@@ -597,7 +597,10 @@ impl StatsSet {
                 }
                 s.ts = Some((a, b));
             }
-            for (on, slot) in [(flags & 128 != 0, &mut s.str), (flags2 & 1 != 0, &mut s.bytes)] {
+            for (on, slot) in [
+                (flags & 128 != 0, &mut s.str),
+                (flags2 & 1 != 0, &mut s.bytes),
+            ] {
                 if on {
                     let a = d.get_bytes(PREFIX)?.to_vec();
                     let b = d.get_bytes(PREFIX)?.to_vec();
@@ -848,7 +851,9 @@ mod tests {
     fn int_float(i: i128, f: f64) -> std::cmp::Ordering {
         let t = f.trunc();
         match i.cmp(&(t as i128)) {
-            std::cmp::Ordering::Equal => 0.0f64.partial_cmp(&(f - t)).unwrap_or(std::cmp::Ordering::Equal),
+            std::cmp::Ordering::Equal => 0.0f64
+                .partial_cmp(&(f - t))
+                .unwrap_or(std::cmp::Ordering::Equal),
             o => o,
         }
     }
@@ -896,7 +901,10 @@ mod tests {
                     for v in &vals {
                         let o = sort_cmp(v, &best);
                         let o = if desc { o.reverse() } else { o };
-                        assert!(o != std::cmp::Ordering::Less, "{v:?} before {best:?} desc {desc}");
+                        assert!(
+                            o != std::cmp::Ordering::Less,
+                            "{v:?} before {best:?} desc {desc}"
+                        );
                     }
                 }
             }
@@ -921,16 +929,20 @@ mod tests {
         let s = stats(&evs);
         let svc = s.get(&StatField::Service).unwrap();
         assert_eq!(svc.present, 300);
-        assert_eq!(
-            svc.str,
-            Some((b"svc-0".to_vec(), b"svc-2".to_vec()))
-        );
+        assert_eq!(svc.str, Some((b"svc-0".to_vec(), b"svc-2".to_vec())));
         assert!(svc.str_max_exact);
         let body = s.get(&StatField::Body).unwrap();
         assert_eq!(body.str.as_ref().unwrap().0.len(), PREFIX);
         assert!(!body.str_max_exact);
-        assert_eq!(s.get(&StatField::IngestTime).unwrap().ts, Some((1_000, 1_299)));
-        let keys = s.fields.keys().filter(|f| matches!(f, StatField::Attr(_))).count();
+        assert_eq!(
+            s.get(&StatField::IngestTime).unwrap().ts,
+            Some((1_000, 1_299))
+        );
+        let keys = s
+            .fields
+            .keys()
+            .filter(|f| matches!(f, StatField::Attr(_)))
+            .count();
         assert_eq!(keys, MAX_KEYS, "most frequent keys kept");
         assert!(s.get(&StatField::Attr("k000".into())).is_some());
         assert!(s.get(&StatField::Attr("k299".into())).is_none());
@@ -957,7 +969,10 @@ mod tests {
         let good = stats(&evs).to_extension().data;
         assert!(StatsSet::decode(&good).is_ok());
         for cut in 0..good.len() {
-            assert!(StatsSet::decode(&good[..cut]).is_err(), "truncated at {cut}");
+            assert!(
+                StatsSet::decode(&good[..cut]).is_err(),
+                "truncated at {cut}"
+            );
         }
         let mut v = good.clone();
         v[0] = 9;

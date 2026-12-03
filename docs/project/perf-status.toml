@@ -260,9 +260,9 @@ evidence = "engine write stall on frozen-memtable backlog (crates/stratadb-stora
 note = "a hard stall with timeout, not a smooth per-insert delay"
 
 [req."STRATA-SYS-14-003"]
-status = "PARTIAL"
-evidence = "bounded selection per partial plus a query-wide k-th row bound shared by all scan workers (SharedBudget::offer_bound, versioned, refreshed per morsel): rows sorting after it are skipped before their outputs are built (QueryStats.topk_rows_skipped); tests/sort.rs on/off equivalence + proptest; top-k queries 2.2-2.6x (report 2026-11-28-normalized-sort, ADR-0043)"
-note = "the bound filters rows, not granules: zone maps are compared to it only for event_time (scan_ordered); a selection instead of a heap"
+status = "IMPLEMENTED"
+evidence = "bounded selection per partial; a query-wide k-th row bound shared by all scan workers (SharedBudget::offer_bound, refreshed per morsel) filters rows before outputs are built (topk_rows_skipped, ADR-0043) and skips whole segments whose best first key from metadata (ScanSource::best_key: footer event_time, column statistics for other columns) sorts after it (sources_skipped_by_bound, ADR-0048); tests/sort.rs, tests/column_stats.rs on/off equivalence incl. pagination"
+note = "segments are the granule; memtable windows are bounded only by event_time; a selection instead of a heap"
 
 [req."STRATA-SYS-17-004"]
 status = "IMPLEMENTED"
@@ -824,3 +824,9 @@ note = "unpaginated results only; any write or flush to the tenant misses (conse
 status = "PARTIAL"
 evidence = "HTTP results stream with \"stream\": true: unsorted row queries hand 4096-row blocks to QueryOptions::stream during the scan; blocks are encoded on the blocking pool into a 16-block bounded queue (max_result_queue_blocks), forwarded into a pulled response body (backpressure pauses the query; a disconnect cancels it); errors before the first block keep status codes, later ones end the body with partial/error; crates/stratadb-query/tests/stream.rs, apps/stratadb-server/tests/stream.rs (disconnect test fails without cancellation); ADR-0047"
 note = "result direction only and opt-in; ingest bodies are not streamed; no native protocol; pagination not streamed"
+
+# ------------------------------------------------- column statistics --
+[req."STRATA-ARCH-08-007"]
+status = "IMPLEMENTED"
+evidence = "segment footer extension tag 4 (stratadb_segment::stats): per-field presence, nulls, types and min/max (numbers rounded to f64, exact timestamps, 64-byte string/bytes prefixes) for every top-level field and up to 256 attribute/resource keys; comparisons and IN lists prune segments (Pruned::Stats, segments_pruned_stats); soundness proptests vs the engine's comparison semantics plus exhaustive prefix-boundary cases (7 mutations caught); tests/column_stats.rs on/off equivalence; golden fixture tests/fixtures/column-stats-v1; ADR-0048"
+note = "segments are the partitions; older segments get statistics through `strata index rebuild`"

@@ -233,9 +233,11 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
      with `"stream": true` (ADR-0047). Ingest streaming and the native
      protocol are open.
    - ☐ A columnar native protocol (06-001, 06-004, 06-005).
-   - ☐ A cost model (12-003: NDV sketches, histograms).
-   - ☐ Granule skipping against the top-k bound for keys other than
-     `event_time`.
+   - ☐ A cost model (12-003: NDV sketches, histograms) on top of the
+     column statistics.
+   - ✅ Per-segment column statistics: pruning on every column
+     (ARCH-08-007) and segment skipping against the top-k bound for any
+     column key (14-003 IMPLEMENTED, ADR-0048).
 10. ✅ **ARCH-09-002/003** Per-segment partial aggregate cache: repeated
     dashboards rescan only new and edge segments (ADR-0045).
 11. ✅ **ARCH-09-001** Whole-query result cache: opt-in per query with a

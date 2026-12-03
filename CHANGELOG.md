@@ -18,6 +18,16 @@
   queries) and `GET /api/v1/admin/backup` (backup list). A `page_size` on
   aggregate or EXPLAIN queries is now ignored (`"paginated": false`)
   instead of rejected.
+- **Column statistics (ADR-0048).** New segments record per-column
+  min/max and presence (footer extension 4, optional for older readers).
+  - **Pruning:** comparisons and `IN` lists on any column (service,
+    attributes, ingest time, body, ids) skip segments that cannot match.
+  - **Ordered `LIMIT`:** `ORDER BY column ... LIMIT k` skips segments that
+    cannot reach the top k.
+  - **Older segments:** `strata index rebuild` adds statistics to them.
+- **Fixed: plaintext left after an encryption upgrade.** Once encryption is
+  enabled, replaced plaintext segments are deleted as soon as no reader
+  holds them, instead of being kept for `old_segments_lifetime` (8 min).
 - **Streamed query results (ADR-0047).** With `"stream": true`, a query
   whose result exceeds 4096 rows starts its 200 response while it runs.
   - **Bounded:** at most 16 blocks are queued per query. A slow client

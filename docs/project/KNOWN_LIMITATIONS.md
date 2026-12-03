@@ -87,6 +87,13 @@
   - **Q-error:** it is per query, not per operator.
   - **Wire protocol:** there is no native or columnar protocol.
 
+- Column statistics (ADR-0048):
+  - **Granule:** the segment; there are no per-block zone maps inside a
+    segment.
+  - **Numbers:** strict comparisons are never pruned at the exact bound,
+    because rounding to `f64` makes that unsound.
+  - **Older segments:** they need `strata index rebuild` to get statistics.
+  - **Memtable windows:** only `event_time` bounds them.
 - Streamed results (ADR-0047):
   - **Opt-in:** it needs `"stream": true` per request.
   - **Late errors:** an error after rows were sent cannot change the 200

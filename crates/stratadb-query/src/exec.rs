@@ -2588,27 +2588,26 @@ fn query_class(opts: &QueryOptions) -> Arc<stratadb_common::workload::ClassCell>
     })
 }
 
-/// The k-th kept row's `event_time` once `k` rows are kept (rows sorted).
-fn kth_event_time(ctx: &mut Ctx<'_>, k: usize) -> Option<i64> {
+/// The k-th kept row's first sort key once `k` rows are kept (rows sorted).
+fn kth_key(ctx: &mut Ctx<'_>, k: usize) -> Option<Datum> {
     if ctx.rows.len() < k || k == 0 {
         return None;
     }
     ctx.sort_keep();
     ctx.mem = ctx.rows.iter().map(row_size).sum();
-    match ctx.rows.get(k - 1).and_then(|r| r.keys.first()) {
-        Some(Some(Value::Timestamp(t))) => Some(*t),
-        _ => None,
-    }
+    ctx.rows.get(k - 1).and_then(|r| r.keys.first()).cloned()
 }
 
-/// `ORDER BY event_time [ASC|DESC] ... LIMIT k` (STRATA-SYS-14-003/004):
+/// `ORDER BY key [ASC|DESC] ... LIMIT k` for any key sources can bound from
+/// metadata (`event_time` from footers and memtable windows, other columns
+/// from column statistics; STRATA-SYS-14-003/004, ADR-0040, ADR-0048):
 /// visit sources (segments, then memtable windows, in the default scan
-/// order numbered as positions) best-first by their time range, newest
-/// maximum first for `DESC`, oldest minimum first for `ASC`. Segments are
-/// read in waves of 1, 2, 4, ... up to `workers` on the pool. Before each source, once
-/// `k` rows are kept, a source whose best possible `event_time` is strictly
-/// worse than the k-th kept row cannot contribute, and neither can any
-/// later one: the scan stops. Rows carry their default-order position, so
+/// order numbered as positions) best-first by their best possible key
+/// (`ScanSource::best_key`), sources without one first. Segments are read
+/// in waves of 1, 2, 4, ... up to `workers` on the pool. Before each
+/// source, once `k` rows are kept, a source whose best key sorts strictly
+/// after the k-th kept row's cannot contribute, and neither can any later
+/// one: the scan stops. Rows carry their default-order position, so
 /// ties break exactly as in the default scan, and the result is identical.
 #[allow(clippy::too_many_arguments)]
 fn scan_ordered(
@@ -2622,7 +2621,9 @@ fn scan_ordered(
 ) -> Result<()> {
     let plan = ctx.plan;
     let opts = ctx.opts;
-    let desc = plan.order.first().is_some_and(|(_, d)| *d);
+    let Some((field, desc)) = first_sort_field(plan) else {
+        return Err(Error::internal("ordered scan without a bounded sort key"));
+    };
     let k = ctx.keep.unwrap_or(usize::MAX);
     let mut chunks = Vec::new();
     for chunk in snapshot.memory_chunks(4096) {
@@ -2635,34 +2636,45 @@ fn scan_ordered(
         }
         chunks.push(chunk);
     }
-    // (position, time range, segment index or memtable chunk index)
+    // (position, best first key, segment index or memtable chunk index)
     enum Src {
         Seg(usize),
         Mem(usize),
     }
     let n = to_scan.len();
-    let mut order: Vec<(u64, (i64, i64), Src)> = to_scan
+    let mut order: Vec<(u64, Option<Datum>, Src)> = to_scan
         .iter()
         .enumerate()
-        .map(|(i, s)| (i as u64, s.event_time_range(), Src::Seg(i)))
+        .map(|(i, s)| (i as u64, s.best_key(&field, desc), Src::Seg(i)))
         .chain(
             chunks
                 .iter()
                 .enumerate()
-                .map(|(j, c)| ((n + j) as u64, c.event_time_range(), Src::Mem(j))),
+                .map(|(j, c)| ((n + j) as u64, c.best_key(&field, desc), Src::Mem(j))),
         )
         .collect();
-    if desc {
-        order.sort_by(|a, b| b.1 .1.cmp(&a.1 .1).then(a.0.cmp(&b.0)));
-    } else {
-        order.sort_by(|a, b| a.1 .0.cmp(&b.1 .0).then(a.0.cmp(&b.0)));
-    }
-    let hopeless = |range: (i64, i64), kth: i64| {
+    // Sources without a bound first (never skipped), then best-first; ties
+    // by position. Positions become row identities, so ties between rows
+    // resolve as in the default order whatever order sources are read in.
+    let dir = |a: &Datum, b: &Datum| {
+        let o = eval::sort_cmp(a, b);
         if desc {
-            range.1 < kth
+            o.reverse()
         } else {
-            range.0 > kth
+            o
         }
+    };
+    order.sort_by(|a, b| match (&a.1, &b.1) {
+        (None, None) => a.0.cmp(&b.0),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => dir(x, y).then(a.0.cmp(&b.0)),
+    });
+    // Every row of a source whose best key sorts after the k-th row's key
+    // sorts after the k-th row; later sources are no better.
+    let hopeless = |best: &Option<Datum>, kth: &Datum| {
+        best.as_ref()
+            .is_some_and(|b| dir(b, kth) == std::cmp::Ordering::Greater)
     };
     let mut kth = None;
     let mut i = 0;
@@ -2672,7 +2684,7 @@ fn scan_ordered(
     let mut wave_cap = 1usize;
     while i < order.len() {
         ctx.check_budget()?;
-        if kth.is_some_and(|t| hopeless(order[i].1, t)) {
+        if kth.as_ref().is_some_and(|t| hopeless(&order[i].1, t)) {
             ctx.stats.sources_skipped_by_order += (order.len() - i) as u64;
             ctx.stats.early_stop = true;
             break;
@@ -2694,7 +2706,7 @@ fn scan_ordered(
                 let mut pos: Vec<u64> = Vec::new();
                 while i < order.len() && wave.len() < wave_cap.min(workers.max(1)) {
                     let Src::Seg(si) = order[i].2 else { break };
-                    if kth.is_some_and(|t| hopeless(order[i].1, t)) {
+                    if kth.as_ref().is_some_and(|t| hopeless(&order[i].1, t)) {
                         break;
                     }
                     wave.push(to_scan[si]);
@@ -2717,7 +2729,7 @@ fn scan_ordered(
                 wave_cap = wave_cap.saturating_mul(2);
             }
         }
-        kth = kth_event_time(ctx, k).or(kth);
+        kth = kth_key(ctx, k).or(kth);
     }
     ctx.stats.scan_workers = used_workers;
     Ok(())
@@ -3054,7 +3066,7 @@ fn run(
         && !plan.aggregate
         && ctx.page.is_none()
         && ctx.keep.is_some()
-        && first_key_is_event_time(plan);
+        && first_sort_field(plan).is_some();
     if ordered {
         scan_ordered(&mut ctx, snapshot, &to_scan, &needed, tenant, workers, pool)?;
     } else if (workers > 1 && (plan.aggregate || ctx.sorted()))

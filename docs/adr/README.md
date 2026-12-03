@@ -47,6 +47,7 @@ its decision; it is superseded by a new ADR. Status meanings:
 | [0033](0033-columnar-memtable.md) | Columnar memtable: column chunks, published row counts, zone maps, O(1) freeze, replay into columns | Accepted |
 | [0034](0034-typed-string-columns-and-selections.md) | Typed string columns (plain/dictionary), dictionary filter and group-key kernels, selection vectors, count fast path | Accepted |
 | [0035](0035-state-machine-metrics.md) | Spec IX.22 state machines: generic tracker, `strata_state_*` metrics, spec-conformance test, device health monitor | Accepted |
+| [0048](0048-segment-column-statistics.md) | Per-segment column statistics (footer tag 4): pruning on every column, top-k segment skipping, sound under f64 and prefix truncation | Accepted |
 | [0047](0047-streamed-query-results.md) | Streamed query results: 4096-row blocks, 16-block bounded queue with backpressure, status kept until the first block, partial/error tail, disconnect cancels | Accepted |
 | [0046](0046-query-result-cache.md) | Whole-query result cache: plan text + snapshot identity key, default off, per-query opt-in with TTL | Accepted |
 | [0045](0045-partial-aggregate-cache.md) | Per-segment partial aggregate cache keyed by query shape, covered time window and segment identity; exact merge on hit | Accepted |
