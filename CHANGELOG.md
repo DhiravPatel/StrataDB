@@ -25,6 +25,41 @@
   - **Ordered `LIMIT`:** `ORDER BY column ... LIMIT k` skips segments that
     cannot reach the top k.
   - **Older segments:** `strata index rebuild` adds statistics to them.
+- **Cardinality estimates (ADR-0049).** New segments record value
+  distributions per column (footer extension 5, optional for older
+  readers): HyperLogLog distinct counts, the 64 most common values and
+  equi-depth histograms.
+  - **Estimates:** rows passing `WHERE` and aggregation groups, with
+    dampened `AND` for correlated predicates. They are shown in EXPLAIN
+    and EXPLAIN ANALYZE (with q-errors), in query stats, and in
+    `system.query_log`.
+  - **Metrics:** `strata_query_operator_q_error{operator}`.
+  - **Filter order:** the estimates seed the vectorized filter's
+    conjunct order.
+  - **Configuration:** `[storage] column_sketches` (default on) and
+    `[storage] column_stats` are now configurable.
+  - **Older segments:** `strata index rebuild` adds distributions to them.
+- **`approx_count_distinct(x)` (ADR-0050).** A new aggregate, usable with
+  `GROUP BY`, `ORDER BY` and `LIMIT`.
+  - **Accuracy:** exact up to 256 distinct values, then a HyperLogLog
+    estimate with ≈ 1.6% standard error.
+  - **Memory:** at most 4 KiB per group, charged to the query's memory
+    limit.
+  - **Determinism:** results are identical whatever the parallelism,
+    caches or compaction.
+  - **Reporting:** `stats.distinct_estimated` reports how many results are
+    estimates, and EXPLAIN names the algorithm and its error.
+  - **Cost:** about +6% to +13% over `count(x)` on the same column, and
+    3000× less memory than an exact `GROUP BY x`.
+- **Faster `count(x)` and `approx_count_distinct(x)` (ADR-0051).** Column
+  arguments are read in place instead of being copied per row, and
+  dictionary entries are hashed once per batch: 1.6–3.7× faster, with
+  identical results. `stats.args_in_place` shows when it applies;
+  `QueryOptions::enable_arg_refs` turns it off.
+- **Fixed: aggregates over many segments ran out of query memory.** Each
+  per-segment partial waiting for the merge kept a 1 MiB reservation
+  batch, so an aggregate over about 256 small segments hit the default
+  256 MiB query limit. Partials now keep only what they use.
 - **Fixed: plaintext left after an encryption upgrade.** Once encryption is
   enabled, replaced plaintext segments are deleted as soon as no reader
   holds them, instead of being kept for `old_segments_lifetime` (8 min).

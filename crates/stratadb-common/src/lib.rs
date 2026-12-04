@@ -11,6 +11,7 @@ pub mod cpu;
 pub mod error;
 pub mod failpoint;
 pub mod fsutil;
+pub mod hll;
 pub mod ids;
 pub mod io;
 pub mod memory;

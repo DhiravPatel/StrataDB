@@ -17,9 +17,11 @@ use stratadb_schema::column::{ColumnData, ColumnId, RawValues, Scope, StrBuilder
 use stratadb_schema::Value;
 use stratadb_segment::bloom::BloomField;
 use stratadb_segment::ngram::NgramField;
+/// Value distribution vocabulary for cardinality estimates (ADR-0049).
+pub use stratadb_segment::sketch::{str_hash, value_hash, DistSet, FieldDist, Hist, HistKind, Hll};
 /// Column statistics vocabulary, re-exported for the planner (which must not
 /// depend on the segment crate; ADR-0028).
-pub use stratadb_segment::stats::{Cmp as StatCmp, StatField};
+pub use stratadb_segment::stats::{Cmp as StatCmp, FieldStats, StatField, StatsSet};
 
 use crate::engine::SegmentHandle;
 use crate::memtable::Chunk;
@@ -263,6 +265,18 @@ pub trait ScanSource: Send + Sync + std::fmt::Debug {
         let _ = (field, descending);
         None
     }
+
+    /// Per-field statistics (presence, nulls, bounds) when the source
+    /// records them (ADR-0048). Used by estimates as well as pruning.
+    fn column_stats(&self) -> Option<&StatsSet> {
+        None
+    }
+
+    /// Value distributions (NDV, most common values, histograms) when the
+    /// source records them (ADR-0049). Estimates only, never pruning.
+    fn distributions(&self) -> Option<&DistSet> {
+        None
+    }
 }
 
 /// Per-row size of a decoded column slot (the vector element itself).
@@ -304,6 +318,14 @@ fn foreign() -> Error {
 impl ScanSource for SegmentHandle {
     fn identity(&self) -> Option<u64> {
         Some(self.uid())
+    }
+
+    fn column_stats(&self) -> Option<&StatsSet> {
+        SegmentHandle::column_stats(self)
+    }
+
+    fn distributions(&self) -> Option<&DistSet> {
+        SegmentHandle::distributions(self)
     }
 
     fn best_key(&self, field: &SortField, descending: bool) -> Option<Option<Value>> {

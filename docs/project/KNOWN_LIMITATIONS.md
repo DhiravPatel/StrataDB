@@ -84,7 +84,8 @@
     a LIMIT without pagination.
   - **Plan cache:** it keys on exact text, so queries differing only in a
     literal plan separately.
-  - **Q-error:** it is per query, not per operator.
+  - **Q-error:** per query for the scan; per operator only for the filter
+    and the aggregation (ADR-0049).
   - **Wire protocol:** there is no native or columnar protocol.
 
 - Column statistics (ADR-0048):
@@ -94,6 +95,40 @@
     because rounding to `f64` makes that unsound.
   - **Older segments:** they need `strata index rebuild` to get statistics.
   - **Memtable windows:** only `event_time` bounds them.
+- `approx_count_distinct` (ADR-0050):
+  - **Exactness:** exact only up to 256 distinct values per group. Above
+    that, the error is ≈ 1.6% standard and up to about 3% in tests.
+    `stats.distinct_estimated` tells which case applies.
+  - **Speed:** arguments are read in place and dictionary entries are
+    hashed once per batch (ADR-0051), but updates still run per row, not
+    over a selection vector.
+  - **Other aggregates:** `sum`/`avg`/`min`/`max` still evaluate their
+    argument per row; only `count(x)` and `approx_count_distinct(x)` read
+    it in place.
+  - **Missing alternatives:**
+    - no exact `count(DISTINCT x)`;
+    - no quantile or heavy-hitter sketches;
+    - no `uniq`/`uniqHLL12`/`uniqTheta` spellings.
+  - **Not from metadata:** never answered from segment metadata.
+- Cardinality estimation (ADR-0049):
+  - **Consumers:** estimates are reported (EXPLAIN, stats, query log,
+    metrics) and seed the filter's initial conjunct order. Nothing else
+    uses them yet: no hash-table presizing, no memory admission by
+    `est_groups`, and no joins to order.
+  - **Not estimated:** `LIKE` (fixed 0.1), comparisons between two
+    columns, string ranges, and keys beyond the 64 most frequent attribute
+    and resource keys per segment. Group keys other than columns,
+    `severity` and `time_bucket(event_time)` give no group estimate.
+  - **Correlation:** dampened (`s1 · s2^½ · …`), not measured; no
+    correlated-column hints can be declared.
+  - **Cost:** sketches add a median ≈ 15% of flush wall time (+4% to +32%
+    over six runs on a loaded laptop on battery). Turn them off with
+    `[storage] column_sketches = false`. Estimation costs about 0.5–0.8 µs
+    per scanned segment per query (warm).
+  - **Memory:** decoded distributions (≈ 11 KB per 20,000-row segment in
+    the A/B) stay with the open segment, charged to the cache region.
+  - **Older segments:** they need `strata index rebuild`; until then their
+    rows use table-wide averages (`est_coverage` < 1).
 - Streamed results (ADR-0047):
   - **Opt-in:** it needs `"stream": true` per request.
   - **Late errors:** an error after rows were sent cannot change the 200

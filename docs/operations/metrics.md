@@ -155,6 +155,7 @@ number of concurrent writers (ADR-0032).
 | `strata_result_cache_{hits,misses,insertions,evictions}_total`, `strata_result_cache_{bytes,entries}` | whole-query result cache (only when `[limits] result_cache_bytes` > 0; misses count opted-in queries that executed) |
 | `strata_partial_cache_{hits,misses,insertions,evictions}_total`, `strata_partial_cache_{bytes,entries}`, `strata_partial_cache_hit_seconds` | per-segment partial aggregate cache (only when `[limits] partial_cache_bytes` > 0) |
 | `strata_query_estimate_q_error` | histogram of max(estimated/actual, actual/estimated) rows per query; high values also come from early stops and metadata answers (work avoided) |
+| `strata_query_operator_q_error{operator}` | q-error of cardinality estimates (ADR-0049): `filter` = rows passing `WHERE`, `aggregate` = groups. Queries cut short by `LIMIT` or served from a cache are not counted. A rising median means stale or missing value distributions (`strata index check`) |
 
 ## Snapshots and retained segments (spec VIII.17, ADR-0039)
 | Series | Meaning |

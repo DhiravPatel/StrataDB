@@ -209,6 +209,8 @@ struct Conj {
     evaluated: u64,
     /// Rows it did not reject (true or unknown).
     kept: u64,
+    /// Estimated kept fraction before any measurement (ADR-0049).
+    prior: Option<f64>,
 }
 
 /// A flattened `AND` (spec STRATA-SYS-08-019): conjuncts run in order of
@@ -257,6 +259,7 @@ impl Conjunction {
                 node,
                 evaluated: 0,
                 kept: 0,
+                prior: None,
             })
             .collect();
         let mut c = Self {
@@ -275,7 +278,7 @@ impl Conjunction {
     fn rank(&mut self) {
         let key = |c: &Conj| {
             let kept = if c.evaluated == 0 {
-                0.5
+                c.prior.unwrap_or(0.5)
             } else {
                 c.kept as f64 / c.evaluated as f64
             };
@@ -572,6 +575,32 @@ pub(crate) struct Filter {
 impl Filter {
     pub(crate) fn new(e: &Expr) -> Self {
         Self { root: compile(e) }
+    }
+
+    /// Seed the top-level conjunction's initial order with estimated kept
+    /// fractions, one per conjunct in written order (ADR-0049). Ignored
+    /// unless the filter is a conjunction of exactly that many parts; does
+    /// not count as an adaptive reorder.
+    pub(crate) fn set_priors(&mut self, kept: &[f64]) {
+        if let Node::And(c) = &mut self.root {
+            if c.conj.len() == kept.len() && c.adaptive {
+                for (x, &k) in c.conj.iter_mut().zip(kept) {
+                    x.prior = k.is_finite().then_some(k.clamp(0.0, 1.0));
+                }
+                let before = c.reorders;
+                c.rank();
+                c.reorders = before;
+            }
+        }
+    }
+
+    /// The top-level conjunction's current evaluation order (tests).
+    #[cfg(test)]
+    pub(crate) fn order(&self) -> Vec<usize> {
+        match &self.root {
+            Node::And(c) => c.order.clone(),
+            _ => vec![0],
+        }
     }
 
     /// Times a conjunction's order changed (adaptive ordering).
@@ -1184,6 +1213,34 @@ mod tests {
         assert!(c.reorders >= 1);
         assert_eq!(f.reorders(), c.reorders);
         assert_eq!(c.order[0], 1, "the selective conjunct runs first: {c:?}");
+
+        // Estimated priors (ADR-0049) fix the same misleading guess before
+        // anything is measured, without counting as an adaptive reorder;
+        // measurement then still has the last word.
+        let mut f = Filter::new(&e);
+        assert_eq!(f.order(), vec![0, 1]);
+        f.set_priors(&[1.0, 1.0 / n as f64]);
+        assert_eq!(f.order(), vec![1, 0]);
+        assert_eq!(f.reorders(), 0);
+        f.set_priors(&[0.5]); // wrong arity: ignored
+        assert_eq!(f.order(), vec![1, 0]);
+        for _ in 0..(2 * REORDER_EVERY) {
+            let got = f.eval(&b, 0, n).unwrap();
+            assert_eq!(got.iter().filter(|x| **x == Some(true)).count(), 1);
+        }
+        assert_eq!(f.order(), vec![1, 0]);
+        let Node::And(c) = &f.root else {
+            panic!("not a conjunction")
+        };
+        assert_eq!(
+            c.conj[0].evaluated,
+            u64::from(2 * REORDER_EVERY),
+            "the unselective conjunct only ever saw the rows the first kept"
+        );
+        // Written order (measurements) ignores priors.
+        let mut fixed = Filter::new(&e).fixed_order();
+        fixed.set_priors(&[1.0, 0.0]);
+        assert_eq!(fixed.order(), vec![0, 1]);
     }
 
     fn arb_group_expr() -> impl Strategy<Value = Expr> {

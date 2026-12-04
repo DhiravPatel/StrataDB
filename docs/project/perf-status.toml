@@ -373,6 +373,11 @@ status = "PARTIAL"
 evidence = "parallel_equals_sequential exercises merge for every aggregate (crates/stratadb-query/tests/parallel.rs)"
 note = "no per-function associativity/commutativity property tests"
 
+[req."STRATA-ARCH-06-012"]
+status = "PARTIAL"
+evidence = "ADR-0050: approx_count_distinct state (crates/stratadb-query/src/distinct.rs) is an exact list of at most 256 hashes (2 KiB) then a precision-12 HyperLogLog (4096 bytes), independent of input cardinality, documented per function in docs/query-language/semantics.md; growth charged to the query limit and partial cache (tests/approx_distinct.rs sketches_are_charged_to_the_memory_limit); segment HLL p=10 (ADR-0049)"
+note = "only HyperLogLog exists; t-digest, KLL and Count-Min sketch functions are not implemented"
+
 # ---------------------------------------------------------------- P1-3 --
 [req."STRATA-SYS-04-001"]
 status = "IMPLEMENTED"
@@ -666,7 +671,7 @@ note = "only event_time has exact per-source min/max statistics"
 
 [req."STRATA-SYS-09-008"]
 status = "IMPLEMENTED"
-evidence = "Ctx::process: dense per-batch code->group array when all keys are dictionary/byte code columns (code space <= 65,536), per-code counting for count(*)-only; keys decoded once at output; tests/aggregation.rs (dense == hashed rows and order, 48 cases, mutation-checked; reference check); ledger group_by_low_cardinality 14.2 -> 2.56 ns/row, q12 3.4-3.8x"
+evidence = "Ctx::process: dense per-batch code->group array when all keys are dictionary/byte code columns (code space <= 65,536), per-code counting for count(*)-only; keys decoded once at output; tests/aggregation.rs (dense == hashed rows and order, 48 cases, mutation-checked; reference check); ledger group_by_low_cardinality 14.2 -> 2.56 ns/row, q12 3.4-3.8x; aggregate arguments on dictionary codes too: count(x)/approx_count_distinct(x) test codes and hash each dictionary entry once per batch (crates/stratadb-query/src/args.rs, tests/arg_refs.rs, ADR-0051, 3.5-3.7x)"
 note = "memtable string columns are plain (not dictionary), so memtable GROUP BY service still hashes"
 
 [req."STRATA-SYS-09-009"]
@@ -772,10 +777,15 @@ note = "responses are written whole by hyper; no application-level frame batchin
 status = "IMPLEMENTED"
 evidence = "server::net::tune: TCP keepalive idle 60 s, interval 10 s, 6 probes on accepted connections (socket2); net::tests verifies the values on macOS/Linux"
 
+[req."STRATA-SYS-12-003"]
+status = "PARTIAL"
+evidence = "ADR-0049: per-segment footer extension 5 (stratadb_segment::sketch) with HyperLogLog p=10 NDV (merged across segments), most common values (top 64, exact or Misra-Gries), equi-depth histograms (64 buckets); stratadb_query::estimate with exponential-backoff AND (s1 * s2^1/2 * s3^1/4 ...); tests/estimates.rs q-error bounds on skewed/correlated synthetic data, golden fixture tests/fixtures/column-dist-v1; report 2026-12-03-cardinality-estimation"
+note = "no syntax to declare correlated-column hints; estimates feed reporting and the filter's initial conjunct order only (no joins exist to order)"
+
 [req."STRATA-SYS-12-004"]
 status = "PARTIAL"
-evidence = "per query: est_rows (metadata estimate of rows to scan) vs rows_scanned, q_error in the response stats and system.query_log attributes (est_rows, est_cpu_ms, q_error); histogram strata_query_estimate_q_error"
-note = "one estimate per query (the scan), not per operator; early stop and metadata answers inflate it by design"
+evidence = "per query: est_rows (scan) vs rows_scanned, and per operator est_rows_matched (filter) vs rows_matched and est_groups (aggregate) vs groups (ADR-0049): response stats, system.query_log attributes (est_rows, est_rows_matched, est_groups, q_error, q_error_matched, q_error_groups), EXPLAIN ANALYZE; histograms strata_query_estimate_q_error and strata_query_operator_q_error{operator}"
+note = "scan, filter and aggregate operators only (no joins); sort/limit outputs are not estimated; queries cut short by LIMIT or served from caches are not counted"
 
 # ------------------------------------------------------------- P3-5 --
 [req."STRATA-SYS-16-002"]

@@ -247,7 +247,15 @@ The plan cache:
   `normalized` text, hits, misses and `hit_ratio`.
 
 Query responses report `stats.plan_cache` (`hit`/`miss`), `est_rows`,
-`q_error`, `sources_skipped_by_order`, `column_cache_hits`,
+`q_error`, cardinality estimates per operator (ADR-0049: `est_rows_matched`
+and `est_groups` with their `q_error_matched` / `q_error_groups`, null when a
+`LIMIT` or a cache cut the actual count short; `est_coverage`, the share of
+rows estimated from their segment's own value distributions; `estimate_us`),
+`distinct_estimated` (how many `approx_count_distinct` results are
+HyperLogLog estimates rather than exact; 0 means all exact; ADR-0050),
+`args_in_place` (`count(x)` / `approx_count_distinct(x)` argument sources
+read without per-row evaluation, one per batch and aggregate; ADR-0051),
+`sources_skipped_by_order`, `column_cache_hits`,
 `segments_pruned_stats` (segments ruled out by column statistics) and
 `sources_skipped_by_bound` (segments not read because they cannot beat the
 top-k bound; ADR-0048), `result_from_cache` / `result_cache_age_ms` (the whole result came from

@@ -1877,6 +1877,8 @@ impl QueryDone {
         if let Some(q) = q_error {
             self.st.metrics.estimate(q);
         }
+        let (q_matched, q_groups) = s.estimate_q_errors();
+        self.st.metrics.operator_estimates(q_matched, q_groups);
         let us = |d: Duration| d.as_secs_f64() * 1e6;
         json!({
             // From arrival: parse, plan and admission happen before the
@@ -1898,6 +1900,18 @@ impl QueryDone {
             // Plan-time estimate vs actual (STRATA-SYS-12-004).
             "est_rows": self.estimate.map(|e| e.0),
             "q_error": q_error,
+            // Cardinality estimates of the filter and the aggregation
+            // (STRATA-SYS-12-003/004, ADR-0049) and their q-errors (null
+            // when a LIMIT or a cache cut the actual count short).
+            "est_rows_matched": s.est_rows_matched, "est_groups": s.est_groups,
+            "est_coverage": s.est_rows_matched.map(|_| s.est_coverage),
+            "q_error_matched": q_matched, "q_error_groups": q_groups,
+            "estimate_us": us(s.estimate_time),
+            // approx_count_distinct values that are estimates (ADR-0050):
+            // relative standard error ≈ 1.6%; 0 means all exact.
+            "distinct_estimated": s.distinct_estimated,
+            // Aggregate arguments read in place, per batch (ADR-0051).
+            "args_in_place": s.args_in_place,
             // Sources skipped by an ordered ORDER BY event_time LIMIT scan.
             "sources_skipped_by_order": s.sources_skipped_by_order,
             // Sorting (STRATA-SYS-14-001/003): segment runs merged, rows

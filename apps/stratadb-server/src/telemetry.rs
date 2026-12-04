@@ -69,6 +69,8 @@ pub struct ServerMetrics {
     query_stages: [Histogram; 5],
     /// Q-error of the scan's row estimate (STRATA-SYS-12-004).
     q_error: Histogram,
+    /// Q-errors of the filter and aggregation estimates (ADR-0049).
+    operator_q_error: [Histogram; 2],
 }
 
 /// Buckets of the estimate Q-error (1 = exact).
@@ -97,6 +99,7 @@ impl Default for ServerMetrics {
             segments_scanned: AtomicU64::new(0),
             segments_pruned: AtomicU64::new(0),
             q_error: Histogram::with_bounds(Q_ERROR_BUCKETS),
+            operator_q_error: std::array::from_fn(|_| Histogram::with_bounds(Q_ERROR_BUCKETS)),
         }
     }
 }
@@ -113,6 +116,15 @@ impl ServerMetrics {
     /// Record a finished query's estimate Q-error.
     pub fn estimate(&self, q: f64) {
         self.q_error.observe(q);
+    }
+
+    /// Record the filter and aggregation estimate Q-errors, when known.
+    pub fn operator_estimates(&self, filter: Option<f64>, groups: Option<f64>) {
+        for (h, q) in self.operator_q_error.iter().zip([filter, groups]) {
+            if let Some(q) = q {
+                h.observe(q);
+            }
+        }
     }
 
     /// Append `strata_insert_stage_seconds` (server stages around the
@@ -212,6 +224,15 @@ impl ServerMetrics {
             "",
             true,
         );
+        for (i, op) in ["filter", "aggregate"].iter().enumerate() {
+            self.operator_q_error[i].snapshot().render(
+                out,
+                "strata_query_operator_q_error",
+                "Q-error of cardinality estimates per operator: rows the filter passes, aggregation groups (STRATA-SYS-12-003/004). Queries cut short by LIMIT or served from a cache are not counted.",
+                &format!("operator=\"{op}\""),
+                i == 0,
+            );
+        }
         self.query_seconds.snapshot().render(
             out,
             "stratadb_query_seconds",

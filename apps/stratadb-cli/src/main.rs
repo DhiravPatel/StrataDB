@@ -975,7 +975,9 @@ fn indexes(cmd: IndexCmd) -> Result<bool> {
     let row = |s: &stratadb_storage::SegmentIndexes| {
         let mut j = json!({"segment": s.segment_id, "tenant": s.tenant.as_str(), "rows": s.rows,
                            "bloom": s.bloom_fields, "bloom_bytes": s.bloom_bytes,
-                           "ngram": s.ngram_fields, "ngram_bytes": s.ngram_bytes});
+                           "ngram": s.ngram_fields, "ngram_bytes": s.ngram_bytes,
+                           "stats_fields": s.stats_fields, "stats_bytes": s.stats_bytes,
+                           "sketch_fields": s.sketch_fields, "sketch_bytes": s.sketch_bytes});
         if let Some(c) = &s.check {
             j["current"] = json!(c.current);
             j["false_negatives"] = json!(c.false_negatives);

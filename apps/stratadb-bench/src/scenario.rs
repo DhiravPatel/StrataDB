@@ -556,6 +556,12 @@ struct QueryResult {
     /// Workers that scanned segments in the last repetition.
     scan_workers: usize,
     est_cpu_ms: f64,
+    /// Cardinality estimates and their q-errors (ADR-0049; `None` when the
+    /// actual count was cut short by a LIMIT or a cache).
+    est_rows_matched: Option<u64>,
+    est_groups: Option<u64>,
+    q_error_matched: Option<f64>,
+    q_error_groups: Option<f64>,
     expectations: BTreeMap<String, String>,
     expectation_failures: Vec<String>,
 }
@@ -722,6 +728,10 @@ pub fn run(text: &str, out_dir: &Path, hw_profile: &str, data_dir: Option<PathBu
             plan_us_median: summarize(&plan).median,
             scan_workers: s.scan_workers,
             est_cpu_ms: s.est_cpu_ms,
+            est_rows_matched: s.est_rows_matched,
+            est_groups: s.est_groups,
+            q_error_matched: s.estimate_q_errors().0,
+            q_error_groups: s.estimate_q_errors().1,
             expectations: q.expect.clone(),
             expectation_failures: check_expectations(&q.expect, s, out.rows.len()),
         });

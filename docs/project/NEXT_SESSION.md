@@ -210,6 +210,64 @@ P3-1..4 are **done** (ADR-0040).
 `strata-studio serve`, see `docs/studio/README.md`). Its server requests are
 done (ADR-0042).
 
+Aggregate arguments read in place are **done** (ADR-0051).
+- **Code:** `stratadb_query::args::ArgSrc`, resolved per batch by
+  `Batch::arg_source(e, hashing)`, with `present` and `hash`. Dictionary
+  hashes are cached per code and charged while the batch runs.
+- **Executor:** `Ctx::process` builds `arg_srcs` for `count(x)` /
+  `approx_count_distinct(x)`; `process_rows` uses them before the eval
+  path.
+- **Switch and stats:** `QueryOptions::enable_arg_refs`;
+  `QueryStats::args_in_place`, also in the server stats.
+- **Tests:** `args` unit and property tests (every source against
+  `eval_expr`); `query/tests/arg_refs.rs` (whole-result differential,
+  generator counts, in-place detection, cache charge; the A/B is
+  ignored).
+- **Report:** `2026-12-04-aggregate-arguments-in-place`, 1.6–3.7×.
+- **Next:**
+  - a typed numeric argument source for `sum`/`avg`/`min`/`max`;
+  - or feed `est_groups` into hash-table presizing (ADR-0049 follow-up).
+
+`approx_count_distinct(x)` is **done** (ADR-0050, IV.66; ARCH-06-012 PARTIAL).
+- **Shared HyperLogLog:** `stratadb_common::hll` (`add`, `merge`,
+  `estimate`, Ertl's estimator). The segment sketches delegate to it, with
+  their fixture unchanged.
+- **State:** `stratadb_query::distinct::DistinctSketch`, an exact sorted
+  list of at most 256 hashes, then 4096 registers. `insert` returns heap
+  growth.
+- **Executor:**
+  - `AggFunc::ApproxCountDistinct`; `AggState::Distinct`;
+  - `AggState::update` now returns growth bytes, added to `Ctx::mem`;
+  - parallel merges charge their growth;
+  - the partial cache sizes each state by `AggState::heap_bytes`;
+  - `QueryStats::distinct_estimated` and an EXPLAIN `Approximate:` line;
+  - the server stat `distinct_estimated`.
+- **Tests:** `query/tests/approx_distinct.rs`, distinct unit, property and
+  multi-seed tests, and server `tests/snapshots.rs`.
+- **Report:** `2026-12-03-approx-count-distinct`.
+- **Next:** quantile sketches (t-digest or KLL) with the same deterministic
+  merge contract. (Dictionary-code updates are done, ADR-0051.)
+
+Cardinality estimation is **done as PARTIAL 12-003** (ADR-0049).
+- **Format:** `stratadb_segment::sketch` (`DistSet`, `FieldDist`, `Hll`,
+  `Hist`), footer tag 5 (optional), fixture `tests/fixtures/column-dist-v1`.
+  Value hash v1 is persistent: changing it needs a new extension version.
+- **Storage:** `SegmentHandle::distributions`, `ScanSource::column_stats`
+  / `distributions`, `EngineOptions::column_sketches` and `[storage]
+  column_sketches` / `column_stats`. The index report has `sketch_fields` /
+  `sketch_bytes`.
+- **Estimator:** `stratadb_query::estimate` (`estimate`, `dampened_and`,
+  `distinct_after_filter`), called in `exec::run` after pruning.
+  - Stats: `est_rows_matched`, `est_groups`, `est_coverage`,
+    `estimate_time`, `QueryStats::estimate_q_errors`, `exec::q_error`.
+  - `vector::Filter::set_priors`.
+  - Switches: `enable_estimates` and `enable_filter_priors`.
+- **Server:** stats fields, query-log attributes and
+  `strata_query_operator_q_error{operator}`.
+- **Next:** feed `est_groups` into hash-table presizing and memory
+  admission (with an A/B); correlated-column hints. (`approx_count_distinct`
+  is done, with its own state; see above.)
+
 Per-segment column statistics are **done** (ADR-0048).
 - **Format:** `stratadb_segment::stats`, footer tag 4 (optional), with the
   fixture `tests/fixtures/column-stats-v1`.
@@ -222,7 +280,7 @@ Per-segment column statistics are **done** (ADR-0048).
 - **Switches:** `EngineOptions::column_stats`, default on.
 - **Encryption fix:** under encryption, replaced plaintext segments are now
   reclaimed at once rather than kept for `old_segments_lifetime`.
-- **Next:** NDV sketches and estimates (12-003) on these statistics.
+- **Next:** done, see cardinality estimation above.
 
 Streamed results (06-002) are **done for HTTP results** (ADR-0047).
 - **Executor:** `QueryOptions::stream` / `StreamSink`, `Ctx::emit_ready`

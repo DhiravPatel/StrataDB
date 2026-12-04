@@ -526,6 +526,7 @@ impl Parser {
             "MAX" => Some(AggFunc::Max),
             "SUM" => Some(AggFunc::Sum),
             "AVG" => Some(AggFunc::Avg),
+            "APPROX_COUNT_DISTINCT" => Some(AggFunc::ApproxCountDistinct),
             _ => None,
         };
         if let Some(func) = agg {

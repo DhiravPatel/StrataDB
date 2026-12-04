@@ -173,6 +173,18 @@ async fn repeated_queries_are_served_from_the_plan_cache() {
     assert_eq!(first["stats"]["est_rows"], 3);
     assert_eq!(first["stats"]["q_error"], 1.0);
     assert!(text.contains("strata_query_estimate_q_error_count 3"));
+    // Per-operator cardinality estimates (STRATA-SYS-12-003/004,
+    // ADR-0049): no filter, so the filter estimate is the row count; one
+    // group without GROUP BY.
+    assert_eq!(first["stats"]["est_rows_matched"], 3);
+    assert_eq!(first["stats"]["est_groups"], 1);
+    assert_eq!(first["stats"]["q_error_matched"], 1.0);
+    assert_eq!(first["stats"]["q_error_groups"], 1.0);
+    assert!(
+        text.contains("strata_query_operator_q_error_count{operator=\"filter\"} 3"),
+        "{text}"
+    );
+    assert!(text.contains("strata_query_operator_q_error_count{operator=\"aggregate\"} 3"));
 }
 
 /// `[limits] partial_cache_bytes` (ADR-0045): a repeated aggregate is
@@ -313,4 +325,57 @@ async fn opted_in_queries_reuse_cached_results() {
     assert_eq!(cs["result_cache"]["hits"], 1, "{cs}");
     let (_, _, text) = req(addr, "GET", "/api/v1/metrics", &ops, "").await;
     assert!(text.contains("strata_result_cache_hits_total 1"), "metrics");
+}
+
+/// `approx_count_distinct` over HTTP (ADR-0050): `stats.distinct_estimated`
+/// tells which results are estimates; values within the exact range are
+/// exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn approximate_distinct_counts_are_flagged_in_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TokenStore::load(dir.path()).unwrap();
+    let a = store
+        .create(
+            TenantId::new("a").unwrap(),
+            [Permission::Ingest, Permission::Query]
+                .into_iter()
+                .collect(),
+            None,
+            None,
+        )
+        .unwrap()
+        .1;
+    let mut o = EngineOptions::new(dir.path().join("data"));
+    o.wal.durability = Durability::Async;
+    o.background = false;
+    let app = router(AppState::new(
+        Arc::new(Engine::open(o).unwrap()),
+        TokenStore::load(dir.path()).unwrap(),
+        ServerConfig::default(),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let batch: Vec<String> = (0..400)
+        .map(|i| format!(r#"{{"body":"m{i}","service":"s{}"}}"#, i % 3))
+        .collect();
+    let (st, _, body) = req(
+        addr,
+        "POST",
+        "/api/v1/ingest",
+        &a,
+        &format!("[{}]", batch.join(",")),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    let q = r#"{"query":"SELECT approx_count_distinct(body) AS b, approx_count_distinct(service) AS s FROM logs"}"#;
+    let (st, _, body) = req(addr, "POST", "/api/v1/query", &a, q).await;
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["rows"][0]["s"], 3, "{body}");
+    let b = v["rows"][0]["b"].as_i64().unwrap();
+    assert!((b - 400).abs() <= 26, "{b}");
+    assert_eq!(v["stats"]["distinct_estimated"], 1, "{body}");
+    // Both arguments are columns, read in place (ADR-0051).
+    assert!(v["stats"]["args_in_place"].as_u64().unwrap() >= 2, "{body}");
 }

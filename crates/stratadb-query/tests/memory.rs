@@ -158,3 +158,46 @@ fn pool_limits_above_the_query_apply_and_name_the_pool() {
     releaser.join().unwrap();
     assert_eq!(root.used(), 0);
 }
+
+/// Per-segment partial results parked for the merge hold what they use,
+/// not a reservation batch each: an aggregate over many small segments
+/// stays far below the query limit (it needed ≥ 1 MiB per segment before).
+#[test]
+fn parked_partials_do_not_hold_a_batch_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = EngineOptions::new(dir.path());
+    o.background = false;
+    o.wal.durability = Durability::Async;
+    let e = Engine::open(o).unwrap();
+    for s in 0..300i64 {
+        let evs: Vec<Event> = (0..20i64)
+            .map(|j| {
+                let mut ev = Event::new(tenant(), 1_795_170_600_000_000_000 + s * 20 + j, 1);
+                ev.service = Some(format!("svc{}", j % 3));
+                ev
+            })
+            .collect();
+        e.write_batch(&tenant(), evs).unwrap();
+        e.flush().unwrap();
+    }
+    let opts = QueryOptions {
+        max_memory_bytes: 64 << 20,
+        parallelism: 4,
+        target_ms_per_worker: 0.0, // always fan out: partials are parked
+        enable_metadata_aggregates: false,
+        ..QueryOptions::default()
+    };
+    let out = execute(
+        &e.snapshot(&tenant()),
+        "SELECT service, count(*) FROM logs GROUP BY service ORDER BY service",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(out.rows.len(), 3);
+    assert!(out.stats.scan_workers > 1, "{:?}", out.stats.scan_workers);
+    assert!(
+        out.stats.memory_reserved_peak < 32 << 20,
+        "peak reservation {}",
+        out.stats.memory_reserved_peak
+    );
+}

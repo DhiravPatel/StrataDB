@@ -139,6 +139,9 @@ pub enum AggFunc {
     Max,
     Sum,
     Avg,
+    /// `approx_count_distinct(x)`: distinct non-null values, exact up to
+    /// 256 and then estimated (ADR-0050).
+    ApproxCountDistinct,
 }
 
 impl AggFunc {
@@ -149,6 +152,7 @@ impl AggFunc {
             AggFunc::Max => "max",
             AggFunc::Sum => "sum",
             AggFunc::Avg => "avg",
+            AggFunc::ApproxCountDistinct => "approx_count_distinct",
         }
     }
 }

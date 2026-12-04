@@ -90,6 +90,18 @@ pub struct QueryOptions {
     /// their time ranges and stop when the k-th row beats every remaining
     /// source (STRATA-SYS-14-004). Disabling it must never change results.
     pub enable_ordered_scan: bool,
+    /// Estimate the filter's output rows and the aggregation groups from
+    /// statistics and value distributions (STRATA-SYS-12-003, ADR-0049),
+    /// reported in [`QueryStats`] and EXPLAIN. Never changes results.
+    pub enable_estimates: bool,
+    /// Seed the vectorized filter's initial conjunct order with the
+    /// estimated selectivities (otherwise each unmeasured conjunct is
+    /// assumed to keep half its rows). Never changes results.
+    pub enable_filter_priors: bool,
+    /// Read `count(x)` and `approx_count_distinct(x)` arguments in place
+    /// (hashing dictionary entries once per batch) instead of evaluating
+    /// each row into an owned value (ADR-0051). Never changes results.
+    pub enable_arg_refs: bool,
     pub parse_limits: crate::parser::ParseLimits,
     /// Worker threads for scanning segments (sorted and aggregate queries;
     /// spec §13.5). 1 = sequential. Results are merged in segment order, so
@@ -130,6 +142,9 @@ impl Default for QueryOptions {
             result_cache_ttl: None,
             stream: None,
             enable_ordered_scan: true,
+            enable_estimates: true,
+            enable_filter_priors: true,
+            enable_arg_refs: true,
             parse_limits: Default::default(),
             parallelism: std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
@@ -257,9 +272,51 @@ pub struct QueryStats {
     /// Peak memory reserved by the query on its tracker (operator state and
     /// column batches, in reservation batches).
     pub memory_reserved_peak: u64,
+    /// Estimated rows the filter passes, over the sources scanned
+    /// (STRATA-SYS-12-003/004; compare with `rows_matched`). `None` when
+    /// estimates are off or the query was not run.
+    pub est_rows_matched: Option<u64>,
+    /// Estimated aggregation groups (compare with `group_table.groups`).
+    /// `None` for row queries and keys that cannot be estimated.
+    pub est_groups: Option<u64>,
+    /// Share of the scanned rows whose estimate came from their source's
+    /// own statistics; the rest used table-wide averages or defaults.
+    pub est_coverage: f64,
+    /// Time spent estimating (part of `elapsed`).
+    pub estimate_time: Duration,
+    /// `approx_count_distinct` results that are estimates: groups whose
+    /// distinct values exceeded the exact range (ADR-0050). 0 means every
+    /// value returned is exact.
+    pub distinct_estimated: u64,
+    /// Aggregate arguments read in place, per batch (ADR-0051): `count(x)`
+    /// and `approx_count_distinct(x)` over columns, without evaluating
+    /// each row into an owned value.
+    pub args_in_place: u64,
 }
 
 impl QueryStats {
+    /// Q-errors of the filter (`rows_matched`) and group estimates against
+    /// the actual counts (STRATA-SYS-12-004). `None` when not estimated, or
+    /// when the actual count is incomplete by design: a `LIMIT` stopped the
+    /// scan or skipped rows, or rows came from a cache instead of a scan.
+    pub fn estimate_q_errors(&self) -> (Option<f64>, Option<f64>) {
+        let cut = self.early_stop
+            || self.sources_skipped_by_order > 0
+            || self.sources_skipped_by_bound > 0
+            || self.topk_rows_skipped > 0
+            || self.partials_from_cache > 0
+            || self.result_from_cache;
+        if cut {
+            return (None, None);
+        }
+        let filter = self.est_rows_matched.map(|e| q_error(e, self.rows_matched));
+        let groups = self
+            .est_groups
+            .zip(self.group_table.as_ref())
+            .map(|(e, h)| q_error(e, h.groups as u64));
+        (filter, groups)
+    }
+
     /// Segments skipped from metadata before reading, for any reason.
     pub fn segments_pruned(&self) -> usize {
         self.segments_pruned_time
@@ -1185,9 +1242,24 @@ pub(crate) enum AggState {
     },
     Min(Datum),
     Max(Datum),
+    Distinct(crate::distinct::DistinctSketch),
 }
 
 impl AggState {
+    /// Heap bytes beyond the inline state that grow with the data (distinct
+    /// sketches; min/max values are covered by a fixed allowance).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            AggState::Distinct(s) => s.heap_bytes(),
+            _ => 0,
+        }
+    }
+
+    /// The final value will be an estimate, not an exact count.
+    fn is_estimate(&self) -> bool {
+        matches!(self, AggState::Distinct(s) if s.is_estimate())
+    }
+
     fn new(f: AggFunc) -> Self {
         match f {
             AggFunc::Count => AggState::Count(0),
@@ -1200,10 +1272,12 @@ impl AggState {
             AggFunc::Avg => AggState::Avg { sum: 0.0, n: 0 },
             AggFunc::Min => AggState::Min(None),
             AggFunc::Max => AggState::Max(None),
+            AggFunc::ApproxCountDistinct => AggState::Distinct(Default::default()),
         }
     }
 
-    fn update(&mut self, star: bool, d: Datum) -> Result<()> {
+    /// Fold one value in; returns the heap growth in bytes (to account).
+    fn update(&mut self, star: bool, d: Datum) -> Result<usize> {
         let present = !matches!(d, None | Some(Value::Null));
         match self {
             AggState::Count(n) => {
@@ -1242,8 +1316,22 @@ impl AggState {
             }
             AggState::Min(cur) => min_max(cur, d, true)?,
             AggState::Max(cur) => min_max(cur, d, false)?,
+            AggState::Distinct(_) => {
+                // Null, NaN, lists and maps have no hash: not counted.
+                if let Some(h) = d.as_ref().and_then(stratadb_storage::scan::value_hash) {
+                    return Ok(self.insert_hash(h));
+                }
+            }
         }
-        Ok(())
+        Ok(0)
+    }
+
+    /// Insert a value hash into a distinct sketch; returns the heap growth.
+    fn insert_hash(&mut self, h: u64) -> usize {
+        match self {
+            AggState::Distinct(s) => s.insert(h),
+            _ => 0,
+        }
     }
 
     /// Add `n` to a count.
@@ -1290,6 +1378,7 @@ impl AggState {
                     min_max(cur, d.clone(), false)?;
                 }
             }
+            (AggState::Distinct(a), AggState::Distinct(b)) => a.merge(b),
             _ => return Err(Error::internal("merging different aggregate states")),
         }
         Ok(())
@@ -1318,6 +1407,7 @@ impl AggState {
             AggState::Avg { n: 0, .. } => Value::Null,
             AggState::Avg { sum, n } => Value::Float(sum / *n as f64),
             AggState::Min(d) | AggState::Max(d) => return d.clone().or(Some(Value::Null)),
+            AggState::Distinct(s) => Value::Int(i64::try_from(s.count()).unwrap_or(i64::MAX)),
         })
     }
 }
@@ -1637,8 +1727,12 @@ impl Ctx<'_> {
         for (st, a) in self.groups.states_mut(idx).iter_mut().zip(aggs) {
             match a {
                 MetaAgg::Count => st.update_count(n),
-                MetaAgg::MinTime => st.update(false, Some(Value::Timestamp(range.0)))?,
-                MetaAgg::MaxTime => st.update(false, Some(Value::Timestamp(range.1)))?,
+                MetaAgg::MinTime => {
+                    st.update(false, Some(Value::Timestamp(range.0)))?;
+                }
+                MetaAgg::MaxTime => {
+                    st.update(false, Some(Value::Timestamp(range.1)))?;
+                }
             }
         }
         Ok(true)
@@ -2011,13 +2105,34 @@ impl Ctx<'_> {
         if space > 0 {
             self.stats.dense_group_batches += 1;
         }
+        // Arguments read in place (ADR-0051); `None` = evaluate per row.
+        let mut arg_srcs: Vec<Option<crate::args::ArgSrc<'_>>> =
+            if plan.aggregate && self.opts.enable_arg_refs {
+                plan.aggregates
+                    .iter()
+                    .map(|(f, a)| match (f, a) {
+                        (AggFunc::Count, Some(a)) => b.arg_source(a, false).map(Some),
+                        (AggFunc::ApproxCountDistinct, Some(a)) => b.arg_source(a, true).map(Some),
+                        _ => Ok(None),
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+        self.stats.args_in_place +=
+            arg_srcs.iter().flatten().filter(|a| a.in_place()).count() as u64;
+        // The hash caches live for this batch: charged while it runs.
+        let arg_bytes: usize = arg_srcs.iter().flatten().map(|a| a.heap_bytes()).sum();
+        self.mem += arg_bytes;
         let r = self.process_rows(
             b,
             &key_srcs,
+            &mut arg_srcs,
             domains.as_deref(),
             &mut dense_group,
             &mut dense_count,
         );
+        self.mem = self.mem.saturating_sub(arg_bytes);
         // Counts per code into their groups.
         for (c, n) in dense_count.iter().enumerate() {
             if *n > 0 {
@@ -2035,6 +2150,7 @@ impl Ctx<'_> {
         &mut self,
         b: &Batch<'_>,
         key_srcs: &[KeySrc<'_>],
+        arg_srcs: &mut [Option<crate::args::ArgSrc<'_>>],
         domains: Option<&[usize]>,
         dense_group: &mut [u32],
         dense_count: &mut [u64],
@@ -2130,12 +2246,24 @@ impl Ctx<'_> {
                         dense_count[c] += 1;
                         continue;
                     }
-                    for (j, (_, arg)) in self.plan.aggregates.iter().enumerate() {
+                    for (j, (f, arg)) in self.plan.aggregates.iter().enumerate() {
+                        if let Some(Some(src)) = arg_srcs.get_mut(j) {
+                            let st = &mut self.groups.states_mut(idx)[j];
+                            if *f == AggFunc::Count {
+                                if src.present(b, i)? {
+                                    st.update_count(1);
+                                }
+                            } else if let Some(h) = src.hash(b, i)? {
+                                let grown = st.insert_hash(h);
+                                self.mem += grown;
+                            }
+                            continue;
+                        }
                         let d = match arg {
                             Some(a) => eval_expr(a, b, i)?,
                             None => None,
                         };
-                        self.groups.states_mut(idx)[j].update(arg.is_none(), d)?;
+                        self.mem += self.groups.states_mut(idx)[j].update(arg.is_none(), d)?;
                     }
                 } else {
                     if let Some(bound) = &self.bound {
@@ -2500,6 +2628,11 @@ impl ScanShared {
             p.sort_keep();
             p.mem = p.rows.iter().map(row_size).sum();
         }
+        // The batch is gone; the partial waits for its merge holding only
+        // what it uses (1 MiB of slack per parked partial would exhaust the
+        // query limit over ~256 segments).
+        p.batch_mem = 0;
+        p.acct.trim(p.mem as u64);
         let empty = crate::groups::GroupTable::new(0);
         if let Some((cache, key, time, uid)) = cacheable {
             // Partials answered from metadata are cheaper than a cache hit.
@@ -2913,6 +3046,7 @@ fn scan_parallel(
         s.topk_rows_skipped += p.stats.topk_rows_skipped;
         s.sources_skipped_by_bound += p.stats.sources_skipped_by_bound;
         s.partials_from_cache += p.stats.partials_from_cache;
+        s.args_in_place += p.stats.args_in_place;
         s.rows_from_cache += p.stats.rows_from_cache;
         s.rows_scanned += p.stats.rows_scanned;
         s.rows_matched += p.stats.rows_matched;
@@ -2931,10 +3065,22 @@ fn scan_parallel(
             ctx.maybe_compact();
         }
         // Partial groups in their first-seen order → global first-seen order.
+        // A merged distinct sketch can outgrow both inputs (two exact lists
+        // becoming a HyperLogLog): account the growth.
+        let mut grown = 0usize;
+        let mut merge_state = |a: &mut AggState, b: &AggState| -> Result<()> {
+            let before = a.heap_bytes();
+            a.merge(b)?;
+            grown += a.heap_bytes().saturating_sub(before);
+            Ok(())
+        };
         match &p.cached {
-            Some(c) => c.groups.merge_into(&mut ctx.groups, |a, b| a.merge(b))?,
-            None => p.groups.merge_into(&mut ctx.groups, |a, b| a.merge(&b))?,
+            Some(c) => c.groups.merge_into(&mut ctx.groups, merge_state)?,
+            None => p
+                .groups
+                .merge_into(&mut ctx.groups, |a, b| merge_state(a, &b))?,
         }
+        ctx.mem += grown;
     }
     if merge && !runs.is_empty() {
         // Row queries only (aggregates hold groups, not rows).
@@ -3031,6 +3177,25 @@ fn run(
             }
         }
         to_scan = rest;
+    }
+    if opts.enable_estimates {
+        let t = Instant::now();
+        let chunks: Vec<_> = snapshot
+            .memory_chunks(4096)
+            .filter(|c| !(opts.enable_pruning && c.prune(&plan.pruning).is_some()))
+            .collect();
+        let srcs: Vec<&dyn ScanSource> = to_scan.iter().map(|s| &***s).collect();
+        let mem: Vec<&dyn ScanSource> = chunks.iter().map(|c| c as &dyn ScanSource).collect();
+        let est = crate::estimate::estimate(plan, &srcs, &mem);
+        ctx.stats.est_rows_matched = Some(est.rows_matched.round() as u64);
+        ctx.stats.est_groups = est.groups.map(|g| g.round() as u64);
+        ctx.stats.est_coverage = est.coverage;
+        if opts.enable_filter_priors {
+            if let Some(f) = ctx.vfilter.as_mut() {
+                f.set_priors(&est.conjuncts);
+            }
+        }
+        ctx.stats.estimate_time = t.elapsed();
     }
     if plan.explain == ExplainMode::Plan {
         ctx.stats.elapsed = started.elapsed();
@@ -3132,6 +3297,16 @@ fn run(
             dense_batches: ctx.stats.dense_group_batches,
         });
         let groups = std::mem::replace(&mut ctx.groups, crate::groups::GroupTable::new(0));
+        if plan
+            .aggregates
+            .iter()
+            .any(|(f, _)| *f == AggFunc::ApproxCountDistinct)
+        {
+            ctx.stats.distinct_estimated = (0..groups.len())
+                .flat_map(|g| groups.group(g).1)
+                .filter(|s| s.is_estimate())
+                .count() as u64;
+        }
         let sort_keys = |out: &[Datum]| -> Vec<Datum> {
             plan.order
                 .iter()
@@ -3216,6 +3391,12 @@ fn run(
         },
         rows: ctx.rows,
     })
+}
+
+/// `max(est/act, act/est)` with both floored at 1 (STRATA-SYS-12-004).
+pub fn q_error(estimated: u64, actual: u64) -> f64 {
+    let (e, a) = (estimated.max(1) as f64, actual.max(1) as f64);
+    (e / a).max(a / e)
 }
 
 fn explain_text(
@@ -3343,6 +3524,55 @@ fn explain_text(
             s.indexes_used.join(", ")
         }
     );
+    if plan
+        .aggregates
+        .iter()
+        .any(|(f, _)| *f == AggFunc::ApproxCountDistinct)
+    {
+        let _ = write!(
+            t,
+            "Approximate: approx_count_distinct exact up to {} distinct values, then \
+             HyperLogLog (precision {}, standard error {:.2}%, {} bytes per state)",
+            crate::distinct::EXACT_MAX,
+            crate::distinct::PRECISION,
+            crate::distinct::RSE * 100.0,
+            1usize << crate::distinct::PRECISION,
+        );
+        if analyzed {
+            let _ = write!(t, "; {} results estimated", s.distinct_estimated);
+        }
+        t.push('\n');
+    }
+    if let Some(m) = s.est_rows_matched {
+        let groups = s
+            .est_groups
+            .map_or(String::new(), |g| format!(", groups {g}"));
+        let _ = writeln!(
+            t,
+            "Estimate: rows matched {m}{groups} ({:.0}% of rows from their own statistics, {:?})",
+            s.est_coverage * 100.0,
+            s.estimate_time
+        );
+        if analyzed {
+            let actual_groups = s
+                .group_table
+                .as_ref()
+                .map(|h| h.groups as u64)
+                .filter(|_| s.est_groups.is_some());
+            let mut line = format!(
+                "Estimate vs actual: rows matched {m} vs {} (q-error {:.2})",
+                s.rows_matched,
+                q_error(m, s.rows_matched)
+            );
+            if let (Some(e), Some(a)) = (s.est_groups, actual_groups) {
+                let _ = write!(line, ", groups {e} vs {a} (q-error {:.2})", q_error(e, a));
+            }
+            if s.early_stop || s.sources_skipped_by_order > 0 || s.topk_rows_skipped > 0 {
+                line.push_str(" [actual cut short by LIMIT]");
+            }
+            let _ = writeln!(t, "{line}");
+        }
+    }
     if analyzed {
         let _ = writeln!(
             t,

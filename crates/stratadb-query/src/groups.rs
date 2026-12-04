@@ -253,11 +253,11 @@ impl<S: Clone> FrozenGroups<S> {
         self.spans.len()
     }
 
-    /// Heap bytes, with `state_bytes` per aggregate state.
-    pub(crate) fn heap_bytes(&self, state_bytes: usize) -> usize {
+    /// Heap bytes, with `state_bytes(s)` per aggregate state.
+    pub(crate) fn heap_bytes(&self, state_bytes: impl Fn(&S) -> usize) -> usize {
         self.arena.len()
             + self.spans.len() * std::mem::size_of::<(u32, u32)>()
-            + self.states.len() * state_bytes
+            + self.states.iter().map(state_bytes).sum::<usize>()
     }
 
     /// Fold these groups into `dst` in first-seen order, exactly as merging

@@ -40,6 +40,8 @@
 //! bloom_attribute_keys = ["request_id", "user_id", "session_id", "correlation_id"]
 //! ngram_index = true                   # trigram filters on body for LIKE/ILIKE
 //! ngram_attribute_keys = []            # string attributes to index the same way
+//! column_stats = true                  # per-segment min/max/presence: pruning, top-k (ADR-0048)
+//! column_sketches = true               # per-segment NDV/common values/histograms: estimates (ADR-0049)
 //!
 //! [workload]                           # query classes and admission (spec VIII.11)
 //! interactive_slots = 16    # default: limits.max_concurrent_queries
@@ -256,6 +258,11 @@ pub struct StorageSection {
     pub bloom_attribute_keys: Option<Vec<String>>,
     pub ngram_index: Option<bool>,
     pub ngram_attribute_keys: Option<Vec<String>>,
+    /// Per-segment column statistics (ADR-0048; default true).
+    pub column_stats: Option<bool>,
+    /// Per-segment value distributions for estimates (ADR-0049; default
+    /// true).
+    pub column_sketches: Option<bool>,
     /// Open segment file budget (LRU; default 50% of the soft RLIMIT_NOFILE).
     pub max_open_files: Option<usize>,
     /// I/O calls in flight per device (1..=4096; default 128;
@@ -684,6 +691,12 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
     if let Some(b) = s.ngram_index {
         engine.ngram_enabled = b;
     }
+    if let Some(b) = s.column_stats {
+        engine.column_stats = b;
+    }
+    if let Some(b) = s.column_sketches {
+        engine.column_sketches = b;
+    }
     if let Some(k) = &s.ngram_attribute_keys {
         if k.iter().any(String::is_empty) {
             return Err(Error::invalid_input(
@@ -806,6 +819,8 @@ impl Resolved {
                 "bloom_attribute_keys": self.engine.bloom_attribute_keys,
                 "ngram_index": self.engine.ngram_enabled,
                 "ngram_attribute_keys": self.engine.ngram_attribute_keys,
+                "column_stats": self.engine.column_stats,
+                "column_sketches": self.engine.column_sketches,
             },
             "memory": {
                 "max_server_memory_bytes": self.memory.max_server_memory_bytes,
@@ -866,7 +881,7 @@ mod tests {
     fn full_file_and_precedence() {
         let f = parse(
             "config_version = 1\ndata_dir = \"/d\"\nlisten = \"127.0.0.1:9000\"\ndurability = \"sync\"\n\
-             [limits]\nmax_query_rows = 5\n[storage]\ndefault_retention_days = 7\nbloom_attribute_keys = [\"k\"]\nngram_index = false\nngram_attribute_keys = [\"msg\"]\n",
+             [limits]\nmax_query_rows = 5\n[storage]\ndefault_retention_days = 7\nbloom_attribute_keys = [\"k\"]\nngram_index = false\nngram_attribute_keys = [\"msg\"]\ncolumn_sketches = false\n",
         )
         .unwrap();
         let r = resolve(&f, &Overrides::default()).unwrap();
@@ -880,6 +895,8 @@ mod tests {
         assert_eq!(r.engine.bloom_attribute_keys, vec!["k"]);
         assert!(!r.engine.ngram_enabled);
         assert_eq!(r.engine.ngram_attribute_keys, vec!["msg"]);
+        assert!(!r.engine.column_sketches);
+        assert!(r.engine.column_stats, "default kept");
         // Flags beat the file.
         let o = Overrides {
             listen: Some("127.0.0.1:1".parse().unwrap()),

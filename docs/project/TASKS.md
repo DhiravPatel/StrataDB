@@ -233,8 +233,23 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
      with `"stream": true` (ADR-0047). Ingest streaming and the native
      protocol are open.
    - ☐ A columnar native protocol (06-001, 06-004, 06-005).
-   - ☐ A cost model (12-003: NDV sketches, histograms) on top of the
-     column statistics.
+   - ◐ Cardinality estimation (12-003 PARTIAL, ADR-0049): per-segment
+     HyperLogLog NDV, most common values and histograms (footer tag 5); a
+     dampened estimator for filters and groups; per-operator q-errors
+     (12-004); filter priors. Open: correlated-column hints, using
+     `est_groups` for hash-table presizing and memory admission.
+   - ◐ Approximate sketches (IV.66; ARCH-06-012 PARTIAL, ADR-0050):
+     `approx_count_distinct(x)`, exact to 256 values, then HyperLogLog p=12
+     (1.6%). Merges are deterministic, the memory is charged, and
+     `distinct_estimated` is reported.
+     - ✅ Arguments read in place, with dictionary hashes per code
+       (ADR-0051, 1.6–3.7×).
+
+     Open:
+     - a typed numeric argument source for `sum`/`avg`/`min`/`max`;
+     - quantile sketches (t-digest/KLL) and `topK`;
+     - `uniq*` spellings;
+     - exact `count(DISTINCT x)` with spilling (Q-WEB-004).
    - ✅ Per-segment column statistics: pruning on every column
      (ARCH-08-007) and segment skipping against the top-k bound for any
      column key (14-003 IMPLEMENTED, ADR-0048).

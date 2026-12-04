@@ -48,6 +48,9 @@ its decision; it is superseded by a new ADR. Status meanings:
 | [0034](0034-typed-string-columns-and-selections.md) | Typed string columns (plain/dictionary), dictionary filter and group-key kernels, selection vectors, count fast path | Accepted |
 | [0035](0035-state-machine-metrics.md) | Spec IX.22 state machines: generic tracker, `strata_state_*` metrics, spec-conformance test, device health monitor | Accepted |
 | [0048](0048-segment-column-statistics.md) | Per-segment column statistics (footer tag 4): pruning on every column, top-k segment skipping, sound under f64 and prefix truncation | Accepted |
+| [0051](0051-aggregate-arguments-in-place.md) | `count(x)` / `approx_count_distinct(x)` arguments read in place per batch (dictionary hashes cached per code); 1.6–3.7× faster, identical results, `enable_arg_refs` switch | Accepted |
+| [0050](0050-approx-count-distinct.md) | `approx_count_distinct(x)`: exact up to 256 values, then HyperLogLog p=12 (1.6%); deterministic merges, sketch memory charged, `distinct_estimated` metadata | Accepted |
+| [0049](0049-cardinality-estimation.md) | Cardinality estimation (footer tag 5): HyperLogLog NDV, most common values, equi-depth histograms per segment; dampened estimator, per-operator q-errors, filter priors | Accepted |
 | [0047](0047-streamed-query-results.md) | Streamed query results: 4096-row blocks, 16-block bounded queue with backpressure, status kept until the first block, partial/error tail, disconnect cancels | Accepted |
 | [0046](0046-query-result-cache.md) | Whole-query result cache: plan text + snapshot identity key, default off, per-query opt-in with TTL | Accepted |
 | [0045](0045-partial-aggregate-cache.md) | Per-segment partial aggregate cache keyed by query shape, covered time window and segment identity; exact merge on hit | Accepted |

@@ -148,6 +148,22 @@ impl Entry<'_> {
             a.insert("est_rows".into(), int(rows));
             a.insert("est_cpu_ms".into(), Value::Float(ms));
         }
+        if let Some(s) = self.stats {
+            // Per-operator estimates vs actual (STRATA-SYS-12-004).
+            if let Some(m) = s.est_rows_matched {
+                a.insert("est_rows_matched".into(), int(m));
+            }
+            if let Some(g) = s.est_groups {
+                a.insert("est_groups".into(), int(g));
+            }
+            let (qm, qg) = s.estimate_q_errors();
+            if let Some(q) = qm {
+                a.insert("q_error_matched".into(), Value::Float(q));
+            }
+            if let Some(q) = qg {
+                a.insert("q_error_groups".into(), Value::Float(q));
+            }
+        }
         e.attributes = a;
         e
     }

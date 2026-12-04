@@ -51,7 +51,21 @@ some comparison was unknown, false otherwise.
 `count(*)` counts rows; `count(e)` non-null present values; `sum`/`avg` accept
 only numbers (other types → error), `sum` of ints is exact (i128) and returns
 int when it fits; `min`/`max` over incomparable values → error. Over zero rows,
-`count` = 0 and the others are null. Every non-aggregate output must appear in
+`count` = 0 and the others are null.
+
+`approx_count_distinct(e)` (ADR-0050) counts distinct values that `=` can
+tell apart: `5` and `5.0` are one value; null, missing, NaN, lists and maps
+are not counted; over zero rows it is 0. It is **exact up to 256 distinct
+values**. Beyond that it is a HyperLogLog estimate (precision 12, relative
+standard error ≈ 1.6%, never below 257). State: at most 2 KiB exact or 4 KiB
+of registers per group, charged to the query's memory limit. Results do not
+depend on parallelism, caches or compaction. `stats.distinct_estimated`
+counts the results that are estimates, and EXPLAIN states the algorithm.
+Column arguments of `count` and `approx_count_distinct` are read in place
+(ADR-0051): faster, and never different in result. No
+exact aggregate is ever replaced by it; there is no `count(DISTINCT e)`.
+
+Every non-aggregate output must appear in
 `GROUP BY`. `time_bucket(INTERVAL 'w', ts)` floors to a multiple of `w` since
 the Unix epoch.
 

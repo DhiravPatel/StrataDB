@@ -45,10 +45,10 @@ use crate::groups::FrozenGroups;
 /// bound).
 const ASSUMED_ENTRY_BYTES: usize = 8 * 1024;
 
-/// Bytes accounted per cached aggregate state (inline size plus a min/max
-/// value's typical heap).
-fn state_bytes() -> usize {
-    std::mem::size_of::<AggState>() + 16
+/// Bytes accounted per cached aggregate state: its inline size, a min/max
+/// value's typical heap, and a distinct sketch's actual heap.
+fn state_bytes(s: &AggState) -> usize {
+    std::mem::size_of::<AggState>() + 16 + s.heap_bytes()
 }
 
 /// Time part of a key: `None` when the segment is covered by the time
@@ -115,7 +115,7 @@ impl PartialCache {
         groups: FrozenGroups<AggState>,
         rows_scanned: u64,
     ) {
-        let bytes = groups.heap_bytes(state_bytes()) + key.len() + 64;
+        let bytes = groups.heap_bytes(state_bytes) + key.len() + 64;
         if bytes > self.max_entry_bytes {
             return;
         }

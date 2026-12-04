@@ -126,6 +126,10 @@ pub struct EngineOptions {
     /// pruning on every column and skipping segments against a top-k bound
     /// (spec STRATA-ARCH-08-007, STRATA-SYS-14-003; ADR-0048).
     pub column_stats: bool,
+    /// Build per-segment value distributions (NDV sketches, most common
+    /// values, equi-depth histograms) for cardinality estimates (spec
+    /// STRATA-SYS-12-003; ADR-0049). Estimates only: never used to prune.
+    pub column_sketches: bool,
     /// LZ4-compress segment chunks (segment format v2, RFC-0001).
     pub segment_compression: bool,
     /// Store hot attribute keys as separate columns (segment v3, RFC-0002).
@@ -190,6 +194,7 @@ impl EngineOptions {
             ngram_enabled: true,
             ngram_attribute_keys: Vec::new(),
             column_stats: true,
+            column_sketches: true,
             segment_compression: true,
             segment_shredding: true,
             encryption: None,
@@ -274,6 +279,7 @@ pub struct SegmentHandle {
     bloom: std::sync::OnceLock<Option<Charged<stratadb_segment::bloom::BloomSet>>>,
     ngram: std::sync::OnceLock<Option<Charged<stratadb_segment::ngram::NgramSet>>>,
     stats: std::sync::OnceLock<Option<Charged<stratadb_segment::stats::StatsSet>>>,
+    sketch: std::sync::OnceLock<Option<Charged<stratadb_segment::sketch::DistSet>>>,
     /// Where decoded filters are accounted.
     cache: Option<Arc<stratadb_common::memory::MemoryTracker>>,
     /// Decoded column cache shared by the engine's segments (opt-in).
@@ -371,6 +377,32 @@ impl SegmentHandle {
                     }
                     Err(e) => {
                         tracing::warn!(segment = self.entry.id, error = %e, "ignoring undecodable column statistics");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+            .map(|c| &c.value)
+    }
+
+    /// The segment's value distributions (ADR-0049), decoded on first use;
+    /// `None` when absent or unusable (estimates then fall back to
+    /// heuristics).
+    pub fn distributions(&self) -> Option<&stratadb_segment::sketch::DistSet> {
+        self.sketch
+            .get_or_init(|| {
+                let x = self.reader.footer().extension(stratadb_segment::sketch::EXT_SKETCH)?;
+                match stratadb_segment::sketch::DistSet::decode(&x.data) {
+                    Ok(s) if s.rows == self.reader.footer().row_count => {
+                        let bytes = s.size_bytes();
+                        Some(Charged::new(s, bytes, self.cache.as_ref()))
+                    }
+                    Ok(_) => {
+                        tracing::warn!(segment = self.entry.id, "ignoring value distributions of another row count");
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(segment = self.entry.id, error = %e, "ignoring undecodable value distributions");
                         None
                     }
                 }
@@ -963,6 +995,7 @@ fn open_segment(
         bloom: std::sync::OnceLock::new(),
         ngram: std::sync::OnceLock::new(),
         stats: std::sync::OnceLock::new(),
+        sketch: std::sync::OnceLock::new(),
         cache: None,
         column_cache: None,
         uid: NEXT_SEGMENT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1580,6 +1613,9 @@ impl Shared {
         }
         if self.opts.column_stats {
             x.push(stratadb_segment::stats::StatsSet::build(rows).to_extension());
+        }
+        if self.opts.column_sketches {
+            x.push(stratadb_segment::sketch::DistSet::build(rows).to_extension());
         }
         x
     }

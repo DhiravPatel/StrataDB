@@ -247,6 +247,8 @@ async fn queries_are_logged_per_tenant_with_fingerprints_and_timings() {
             "elapsed_us",
             "rows_scanned",
             "result_rows",
+            // Per-operator estimate (STRATA-SYS-12-004, ADR-0049).
+            "est_rows_matched",
         ] {
             assert!(a[k].is_i64(), "{k} missing: {r}");
         }

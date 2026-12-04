@@ -87,6 +87,9 @@ pub struct SegmentIndexes {
     /// Fields with column statistics (ADR-0048), and their decoded size.
     pub stats_fields: usize,
     pub stats_bytes: usize,
+    /// Fields with value distributions (ADR-0049), and their decoded size.
+    pub sketch_fields: usize,
+    pub sketch_bytes: usize,
     /// Present when verified.
     pub check: Option<IndexCheck>,
 }
@@ -602,6 +605,7 @@ impl Shared {
             let bloom = h.bloom();
             let ngram = h.ngram();
             let stats = h.column_stats();
+            let sketch = h.distributions();
             let check = if verify {
                 let rows = h.reader.read_rows()?;
                 let refs: Vec<RowRef<'_>> = rows
@@ -622,6 +626,7 @@ impl Shared {
                     stratadb_segment::bloom::EXT_BLOOM,
                     stratadb_segment::ngram::EXT_NGRAM,
                     stratadb_segment::stats::EXT_STATS,
+                    stratadb_segment::sketch::EXT_SKETCH,
                 ]
                 .iter()
                 .all(|tag| {
@@ -649,6 +654,8 @@ impl Shared {
                 ngram_bytes: ngram.map_or(0, |n| n.size_bytes()),
                 stats_fields: stats.map_or(0, |s| s.fields.len()),
                 stats_bytes: stats.map_or(0, |s| s.size_bytes()),
+                sketch_fields: sketch.map_or(0, |s| s.fields.len()),
+                sketch_bytes: sketch.map_or(0, |s| s.size_bytes()),
                 check,
             });
         }

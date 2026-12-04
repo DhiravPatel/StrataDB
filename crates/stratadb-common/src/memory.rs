@@ -441,6 +441,18 @@ impl Accountant {
         Ok(())
     }
 
+    /// Release everything reserved above `usage`, keeping no slack: for a
+    /// result parked until a later merge, so that many parked results hold
+    /// what they use rather than a batch each.
+    pub fn trim(&mut self, usage: u64) {
+        if let Some(t) = &self.tracker {
+            if self.reserved > usage {
+                t.release(self.reserved - usage);
+                self.reserved = usage;
+            }
+        }
+    }
+
     /// Take over `other`'s reservation (merging a worker's partial result)
     /// without touching shared counters. Both must use the same tracker.
     pub fn absorb(&mut self, mut other: Accountant) {
@@ -685,6 +697,11 @@ mod tests {
         other.set_usage(5).unwrap();
         acc.absorb(other);
         assert_eq!(acc.reserved(), 2 * DEFAULT_BATCH_BYTES);
+        // Trimming keeps exactly the usage, no slack.
+        acc.trim(7);
+        assert_eq!((acc.reserved(), root.used()), (7, 7));
+        acc.trim(100); // never reserves
+        assert_eq!(root.used(), 7);
         drop(acc);
         assert_eq!(root.used(), 0);
         // Disabled accounting always succeeds.

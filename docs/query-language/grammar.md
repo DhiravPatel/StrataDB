@@ -31,7 +31,8 @@ canonical   = "event_time" | "ingest_time" | "service" | "severity"
             | "severity_number" | "severity_text" | "body" | "trace_id"
             | "span_id" | "event_id" | "tenant_id" | "schema_version"
             | "attributes" | "resource_attributes" ;
-aggregate   = "COUNT" "(" ( "*" | expr ) ")" | ( "MIN" | "MAX" | "SUM" | "AVG" ) "(" expr ")" ;
+aggregate   = "COUNT" "(" ( "*" | expr ) ")"
+            | ( "MIN" | "MAX" | "SUM" | "AVG" | "APPROX_COUNT_DISTINCT" ) "(" expr ")" ;
 bucket      = "time_bucket" "(" "INTERVAL" string "," expr ")" ;
 string      = "'" { char | "''" } "'" ;
 ```

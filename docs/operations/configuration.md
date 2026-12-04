@@ -49,6 +49,8 @@ threads are listed at `GET /api/v1/admin/threads`.
 | `[storage] bloom_attribute_keys` | — | request_id, user_id, session_id, correlation_id | new segments; `strata indexes rebuild` applies it to existing ones |
 | `[storage] ngram_index` | — | true | trigram filters on `body` prune `LIKE`/`ILIKE` scans; new segments only |
 | `[storage] ngram_attribute_keys` | — | none | string attributes indexed the same way; new segments only |
+| `[storage] column_stats` | — | true | per-segment min/max, presence and null counts per column: pruning and top-k skipping (ADR-0048); new segments, `strata index rebuild` for existing ones |
+| `[storage] column_sketches` | — | true | per-segment NDV sketches, most common values and histograms for cardinality estimates (ADR-0049); never used to prune; costs a median ≈ 15% of flush time (report 2026-12-03-cardinality-estimation); new segments, `strata index rebuild` for existing ones |
 | `[encryption] key_file` | `STRATADB_KEY_FILE`, `--key-file` | none | enables encryption at rest (ADR-0024, runbooks/encryption.md); restart required |
 | `[backup] dir` | `STRATADB_BACKUP_DIR` | none | enables HTTP backups |
 | `[security] insecure_allow_remote_without_tls` | flag | false | dev only |

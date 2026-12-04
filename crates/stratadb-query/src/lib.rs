@@ -4,7 +4,10 @@
 //! over a tenant-scoped [`stratadb_storage::Snapshot`]. The language reference
 //! is in `docs/query-language/`.
 
+mod args;
 pub mod ast;
+mod distinct;
+pub mod estimate;
 pub mod eval;
 pub mod exec;
 pub mod fingerprint;
@@ -20,6 +23,7 @@ mod sort;
 mod vector;
 
 pub use ast::Table;
+pub use distinct::{EXACT_MAX as APPROX_DISTINCT_EXACT_MAX, RSE as APPROX_DISTINCT_RSE};
 pub use eval::Datum;
 pub use exec::{
     execute, execute_page, execute_page_prepared, execute_prepared, parse, Catalog, Estimate,
