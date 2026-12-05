@@ -113,10 +113,19 @@ fn explain_analyze_reports_the_hash_table() {
         text.contains("Hash table: dense codes over serialized-key SwissTable, 5 group(s)"),
         "{text}"
     );
-    let out = run(
+    // Sequential: the table is sized from the estimate (ADR-0055), never
+    // grows, and EXPLAIN says so.
+    let (_, e, _) = fixture();
+    let seq = QueryOptions {
+        parallelism: 1,
+        ..QueryOptions::default()
+    };
+    let out = execute(
+        &e.snapshot(&tenant()),
         "EXPLAIN ANALYZE SELECT event_time, count(*) FROM logs GROUP BY event_time",
-        true,
-    );
+        &seq,
+    )
+    .unwrap();
     let text = out.explain.unwrap();
     assert!(
         text.contains("Hash table: serialized-key SwissTable, 21000 group(s)"),
@@ -124,9 +133,24 @@ fn explain_analyze_reports_the_hash_table() {
     );
     let h = out.stats.group_table.unwrap();
     assert!(
-        h.resizes >= 5 && h.capacity >= 21_000 && h.bytes > 21_000 * 8,
+        h.resizes == 0 && h.capacity >= 21_000 && h.bytes > 21_000 * 8,
         "{h:?}"
     );
+    assert!(text.contains("Presized: "), "{text}");
+    // Without presizing the table grows by doubling, and EXPLAIN reports it.
+    let o = QueryOptions {
+        enable_group_presize: false,
+        ..seq
+    };
+    let out = execute(
+        &e.snapshot(&tenant()),
+        "EXPLAIN ANALYZE SELECT event_time, count(*) FROM logs GROUP BY event_time",
+        &o,
+    )
+    .unwrap();
+    let h = out.stats.group_table.unwrap();
+    assert!(h.resizes >= 5 && h.capacity >= 21_000, "{h:?}");
+    assert!(!out.explain.unwrap().contains("Presized: "));
     assert!(run("SELECT service FROM logs LIMIT 1", true)
         .stats
         .group_table

@@ -225,7 +225,7 @@ export function createDashboard(conn) {
     const pools = t.pools || {};
     return section('Threads',
       h('p', { class: 'muted small' },
-        `${fmt.num(t.registered)} registered of a budget of ${fmt.num(t.budget)} (${fmt.num(t.logical_cpus)} logical CPUs)`,
+        `${fmt.num(t.registered)} registered of a budget of ${fmt.num(t.budget)} (${fmt.num(t.effective_cpus ?? t.logical_cpus)} effective of ${fmt.num(t.logical_cpus)} logical CPUs${t.cpu && t.cpu.source ? ', from ' + t.cpu.source : ''})`,
         t.os_threads !== null && t.os_threads !== undefined ? ` · ${fmt.num(t.os_threads)} OS threads, ${fmt.num(t.untracked)} untracked` : '',
         ' ', t.within_budget === false ? badge('over budget', 'bad') : badge('within budget', 'ok')),
       h('div', { class: 'chips' }, roles.map(([r, n]) => badge(`${r}: ${n}`))),

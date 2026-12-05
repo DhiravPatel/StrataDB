@@ -131,6 +131,25 @@ fn the_topk_bound_skips_rows_before_building_them() {
     // 10,500 matched rows; all but the first rows of each segment lose to
     // the bound.
     assert!(fast.stats.topk_rows_skipped > 8_000, "{:?}", fast.stats);
+    // Every key tied (a missing attribute) in a page: rows then lose to the
+    // bound on their row id alone, and are still skipped (ADR-0054).
+    let tied = "SELECT event_id FROM logs ORDER BY attributes['absent']";
+    let page = |fast: bool| {
+        execute_page(
+            &engine().1.snapshot(&tenant()),
+            tied,
+            &opts(fast, 1),
+            &PageRequest {
+                page_size: 20,
+                cursor: None,
+            },
+        )
+        .unwrap()
+        .output
+    };
+    let fast = page(true);
+    assert_eq!(fast.rows, page(false).rows);
+    assert!(fast.stats.topk_rows_skipped > 8_000, "{:?}", fast.stats);
     // No bound without a LIMIT, or for aggregates.
     let all = run("SELECT event_id FROM logs ORDER BY body", true, 4);
     assert_eq!(all.stats.topk_rows_skipped, 0);

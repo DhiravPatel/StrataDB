@@ -349,17 +349,27 @@ impl AppState {
         if self.cfg.partial_cache_bytes > 0 {
             // Charged to the cache region and no larger than it.
             let bytes = (self.cfg.partial_cache_bytes as u64).min(m.plan.cache);
-            self.partial_cache = Some(Arc::new(stratadb_query::PartialCache::new(
+            let c = Arc::new(stratadb_query::PartialCache::new(
                 usize::try_from(bytes).unwrap_or(usize::MAX),
                 Some(Arc::clone(&m.cache)),
-            )));
+            ));
+            m.register_cache(
+                "partial",
+                &(Arc::clone(&c) as Arc<dyn stratadb_common::cachepool::Reclaimable>),
+            );
+            self.partial_cache = Some(c);
         }
         if self.cfg.result_cache_bytes > 0 {
             let bytes = (self.cfg.result_cache_bytes as u64).min(m.plan.cache);
-            self.result_cache = Some(Arc::new(stratadb_query::ResultCache::new(
+            let c = Arc::new(stratadb_query::ResultCache::new(
                 usize::try_from(bytes).unwrap_or(usize::MAX),
                 Some(Arc::clone(&m.cache)),
-            )));
+            ));
+            m.register_cache(
+                "result",
+                &(Arc::clone(&c) as Arc<dyn stratadb_common::cachepool::Reclaimable>),
+            );
+            self.result_cache = Some(c);
         }
         self.memory = Some(m);
         self
@@ -698,10 +708,13 @@ fn authenticate_with(
 }
 
 /// The engine threads a server runs, checked against the budget
-/// `2 × logical_cpus + 32` (spec STRATA-SYS-03-014).
+/// `2 × cpus + 32` (spec STRATA-SYS-03-014), where `cpus` is the effective
+/// CPU count: the host's, limited by the cgroup cpuset and
+/// `floor(cpu.max)` (STRATA-SYS-02-027/028).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadPlan {
-    pub logical_cpus: usize,
+    /// Effective CPUs the defaults were sized from.
+    pub cpus: usize,
     pub budget: usize,
     /// Async runtime threads (`sx-net-NN`).
     pub net: usize,
@@ -727,8 +740,8 @@ impl ThreadPlan {
         FIXED_THREADS + self.net + self.scan + self.blocking
     }
 
-    /// Plan for this host. Defaults: one net and one scan thread per logical
-    /// CPU; blocking threads fill the rest of the budget, up to one per
+    /// Plan for this process. Defaults: one net and one scan thread per
+    /// effective CPU; blocking threads fill the rest of the budget, up to one per
     /// admitted ingest + query request. Fails if the result exceeds the
     /// budget or leaves fewer than 2 blocking threads.
     pub fn new(
@@ -739,7 +752,7 @@ impl ThreadPlan {
         max_queries: usize,
     ) -> stratadb_common::Result<Self> {
         Self::for_cpus(
-            stratadb_common::threads::logical_cpus(),
+            stratadb_common::threads::effective_cpus(),
             net,
             scan,
             blocking,
@@ -762,7 +775,7 @@ impl ThreadPlan {
         let room = budget.saturating_sub(FIXED_THREADS + net + scan);
         let blocking = blocking.unwrap_or_else(|| room.min(max_ingest + max_queries).max(2));
         let plan = Self {
-            logical_cpus: cpus,
+            cpus,
             budget,
             net,
             scan,
@@ -770,7 +783,7 @@ impl ThreadPlan {
         };
         if blocking < 2 || plan.total() > budget {
             return Err(Error::invalid_input(format!(
-                "thread plan exceeds the budget of {budget} threads for {cpus} logical CPUs \
+                "thread plan exceeds the budget of {budget} threads for {cpus} effective CPUs \
                  (2 x cpus + 32): {} total = {FIXED_THREADS} fixed + {net} net + {scan} scan + \
                  {blocking} blocking (at least 2); lower limits.net_threads, \
                  limits.scan_threads or limits.blocking_threads",
@@ -784,9 +797,9 @@ impl ThreadPlan {
     /// budget is already exhausted (only possible with explicit settings).
     pub fn default_for(max_ingest: usize, max_queries: usize) -> Self {
         Self::new(None, None, None, max_ingest, max_queries).unwrap_or(Self {
-            logical_cpus: stratadb_common::threads::logical_cpus(),
+            cpus: stratadb_common::threads::effective_cpus(),
             budget: stratadb_common::threads::thread_budget(
-                stratadb_common::threads::logical_cpus(),
+                stratadb_common::threads::effective_cpus(),
             ),
             net: 1,
             scan: 1,
@@ -1880,7 +1893,7 @@ impl QueryDone {
         let (q_matched, q_groups) = s.estimate_q_errors();
         self.st.metrics.operator_estimates(q_matched, q_groups);
         let us = |d: Duration| d.as_secs_f64() * 1e6;
-        json!({
+        let mut v = json!({
             // From arrival: parse, plan and admission happen before the
             // worker starts, so queue + parse + plan + exec <= elapsed holds.
             "elapsed_ms": self.arrived.elapsed().as_secs_f64() * 1000.0,
@@ -1910,8 +1923,11 @@ impl QueryDone {
             // approx_count_distinct values that are estimates (ADR-0050):
             // relative standard error ≈ 1.6%; 0 means all exact.
             "distinct_estimated": s.distinct_estimated,
-            // Aggregate arguments read in place, per batch (ADR-0051).
+            // Aggregate arguments read in place, per batch (ADR-0051/0052).
             "args_in_place": s.args_in_place,
+            // Groups the aggregation tables were sized for from est_groups
+            // before the scan, summed over tables (ADR-0055); 0 = none.
+            "groups_presized": s.groups_presized,
             // Sources skipped by an ordered ORDER BY event_time LIMIT scan.
             "sources_skipped_by_order": s.sources_skipped_by_order,
             // Sorting (STRATA-SYS-14-001/003): segment runs merged, rows
@@ -1937,7 +1953,14 @@ impl QueryDone {
             // lowers it; spec VIII.11.1).
             "class": self.class.name(), "final_class": ran_class.name(),
             "cpu_us": us(s.cpu),
-        })
+        });
+        // Added outside the `json!` literal, which is at the macro's
+        // recursion limit. approx_quantile values that are estimates
+        // (ADR-0056): within 1% relative error unless their bins folded;
+        // 0 means every value is exact.
+        v["quantile_estimated"] = json!(s.quantile_estimated);
+        v["quantile_folded"] = json!(s.quantile_folded);
+        v
     }
 
     /// Stage metrics, the query log line and record, then FINISHED.
@@ -2382,10 +2405,10 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
         use stratadb_common::threads::{self, Role};
         let inv = threads::inventory();
         out.push_str(&format!(
-            "# HELP strata_thread_budget Engine thread budget (2 x logical CPUs + 32).\n\
+            "# HELP strata_thread_budget Engine thread budget (2 x effective CPUs + 32).\n\
              # TYPE strata_thread_budget gauge\nstrata_thread_budget {}\n\
              # HELP strata_threads Registered engine threads by role.\n# TYPE strata_threads gauge\n",
-            threads::thread_budget(threads::logical_cpus())
+            threads::thread_budget(threads::effective_cpus())
         ));
         for r in Role::ALL {
             out.push_str(&format!(
@@ -2394,6 +2417,11 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
                 inv.iter().filter(|t| t.role == r).count()
             ));
         }
+        render_cpu_limits(
+            &mut out,
+            stratadb_common::cgroup::cpu_plan(),
+            stratadb_common::cgroup::cpu_stat().as_ref(),
+        );
         out.push_str("# HELP strata_thread_cpu_seconds CPU time of live registered threads by role, as last recorded by each thread.\n# TYPE strata_thread_cpu_seconds gauge\n");
         for r in Role::ALL {
             out.push_str(&format!(
@@ -2990,28 +3018,123 @@ async fn admin_memory(State(st): State<AppState>, headers: HeaderMap) -> Respons
     let Some(m) = &st.memory else {
         return error_response(&Error::unsupported("memory accounting is not enabled"));
     };
+    let (pool, caches) = m.cache_pool();
     Json(json!({
         "plan": m.plan,
         "tracked_bytes": m.tracked(),
         "tree": m.snapshot(),
+        "cache_pool": {"stats": pool, "caches": caches},
+        "pressure": m.pressure(),
     }))
     .into_response()
+}
+
+/// Prometheus lines for the CPU plan and cgroup CPU throttling
+/// (STRATA-SYS-02-027/028). The quota and throttling series appear only
+/// when the process runs under a cgroup v2 quota / cpu controller.
+pub fn render_cpu_limits(
+    out: &mut String,
+    plan: &stratadb_common::cgroup::CpuPlan,
+    stat: Option<&stratadb_common::cgroup::CpuStat>,
+) {
+    out.push_str(&format!(
+        "# HELP strata_cpu_logical CPUs the OS reports for this process.\n\
+         # TYPE strata_cpu_logical gauge\nstrata_cpu_logical {}\n\
+         # HELP strata_cpu_effective CPUs the engine sizes its thread pools from (host, cgroup cpuset, floor of cgroup cpu.max).\n\
+         # TYPE strata_cpu_effective gauge\nstrata_cpu_effective{{source=\"{}\"}} {}\n",
+        plan.host, plan.source, plan.effective
+    ));
+    if let Some(q) = plan.quota {
+        out.push_str(&format!(
+            "# HELP strata_cgroup_cpu_quota CPU quota from cgroup v2 cpu.max, in CPUs.\n\
+             # TYPE strata_cgroup_cpu_quota gauge\nstrata_cgroup_cpu_quota {q}\n"
+        ));
+    }
+    let Some(st) = stat else { return };
+    if let Some(t) = st.throttled_usec {
+        out.push_str(&format!(
+            "# HELP strata_cgroup_cpu_throttled_seconds_total Time this cgroup was throttled by its CPU quota (cpu.stat throttled_usec).\n\
+             # TYPE strata_cgroup_cpu_throttled_seconds_total counter\n\
+             strata_cgroup_cpu_throttled_seconds_total {}\n",
+            t as f64 / 1e6
+        ));
+    }
+    if let Some(n) = st.nr_throttled {
+        out.push_str(&format!(
+            "# HELP strata_cgroup_cpu_throttled_periods_total Quota periods in which this cgroup was throttled (cpu.stat nr_throttled).\n\
+             # TYPE strata_cgroup_cpu_throttled_periods_total counter\n\
+             strata_cgroup_cpu_throttled_periods_total {n}\n"
+        ));
+    }
+    if let Some(n) = st.nr_periods {
+        out.push_str(&format!(
+            "# HELP strata_cgroup_cpu_periods_total Quota periods with runnable work (cpu.stat nr_periods).\n\
+             # TYPE strata_cgroup_cpu_periods_total counter\n\
+             strata_cgroup_cpu_periods_total {n}\n"
+        ));
+    }
+}
+
+/// The `cpu` object of `GET /api/v1/admin/threads`.
+pub fn cpu_limits_json(
+    plan: &stratadb_common::cgroup::CpuPlan,
+    limits: &stratadb_common::cgroup::Limits,
+    stat: Option<&stratadb_common::cgroup::CpuStat>,
+) -> serde_json::Value {
+    let io: Vec<_> = limits
+        .io_max
+        .iter()
+        .map(|l| {
+            json!({"device": l.device, "rbps": l.rbps, "wbps": l.wbps,
+                   "riops": l.riops, "wiops": l.wiops})
+        })
+        .collect();
+    let cgroup = json!({
+        "dir": limits.dir,
+        "cpu_quota": plan.quota,
+        "cpuset_cpus": plan.cpuset,
+        "memory_max": limits.memory_max,
+        "memory_high": limits.memory_high,
+        "io_max": io,
+    });
+    let throttling = stat.map(|s| {
+        json!({
+            "nr_periods": s.nr_periods,
+            "nr_throttled": s.nr_throttled,
+            "throttled_seconds": s.throttled_usec.map(|t| t as f64 / 1e6),
+        })
+    });
+    json!({
+        "host": plan.host,
+        "effective": plan.effective,
+        "capacity": plan.capacity(),
+        "source": plan.source,
+        "cgroup": cgroup,
+        "throttling": throttling,
+    })
 }
 
 /// `GET /api/v1/admin/threads` (cluster.read): the thread inventory, the
 /// spec's `system.threads` (STRATA-SYS-03-014). It lists every registered
 /// engine thread with role, name, CPU time (as last recorded by the thread
-/// itself) and affinity, the budget `2 × logical_cpus + 32`, and on Linux
-/// the OS thread count, so untracked threads are visible.
+/// itself) and affinity, the budget `2 × effective_cpus + 32`, and on Linux
+/// the OS thread count, so untracked threads are visible. `cpu` says where
+/// the effective CPU count came from and reports the cgroup v2 limits and
+/// CPU throttling (STRATA-SYS-02-027/028).
 async fn admin_threads(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = authenticate(&st, &headers, Permission::ClusterRead) {
         return r;
     }
     use stratadb_common::threads::{self, Role};
     let inv = threads::inventory();
-    let cpus = threads::logical_cpus();
+    let cpus = threads::effective_cpus();
     let budget = threads::thread_budget(cpus);
     let os = threads::os_thread_count();
+    let cpu = cpu_limits_json(
+        stratadb_common::cgroup::cpu_plan(),
+        stratadb_common::cgroup::limits(),
+        stratadb_common::cgroup::cpu_stat().as_ref(),
+    );
     let mut by_role = serde_json::Map::new();
     for r in Role::ALL {
         let n = inv.iter().filter(|t| t.role == r).count();
@@ -3020,7 +3143,9 @@ async fn admin_threads(State(st): State<AppState>, headers: HeaderMap) -> Respon
     let scan = stratadb_query::scan_pool().stats();
     let blk = st.blk.stats();
     Json(json!({
-        "logical_cpus": cpus,
+        "logical_cpus": threads::logical_cpus(),
+        "effective_cpus": cpus,
+        "cpu": cpu,
         "budget": budget,
         "registered": inv.len(),
         "os_threads": os,

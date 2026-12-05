@@ -543,7 +543,7 @@ fn leaf_eval(
             }
         }
         Access::Attr(scope, key) => {
-            if let Some(col) = b.shredded.get(&(*scope, key.clone())) {
+            if let Some(col) = b.shredded.get(*scope, key) {
                 for &i in rows {
                     let r = col[i].as_ref().map_or(VRef::Missing, VRef::V);
                     out[i - base] = pred.eval(r, buf);
@@ -804,16 +804,16 @@ mod tests {
             ColumnId::ResourceAttributes,
             ColumnData::Maps(std::sync::Arc::new(r.res.clone())),
         );
-        let mut shredded = HashMap::new();
+        let mut shredded = crate::exec::ByScope::default();
         if let Some(s) = &r.shredded {
-            shredded.insert((Scope::Attributes, "s".to_owned()), s.clone());
+            shredded.insert(Scope::Attributes, "s".to_owned(), s.clone());
         }
         Batch {
             len: r.ints.len(),
             tenant: t,
             cols,
             shredded,
-            raw: HashMap::new(),
+            raw: Default::default(),
         }
     }
 
@@ -1066,8 +1066,8 @@ mod tests {
             len: n,
             tenant: &t,
             cols,
-            shredded: HashMap::new(),
-            raw: HashMap::new(),
+            shredded: Default::default(),
+            raw: Default::default(),
         };
         let e = Expr::And(
             Box::new(Expr::Like {
@@ -1131,8 +1131,8 @@ mod tests {
             len: n,
             tenant: &t,
             cols,
-            shredded: HashMap::new(),
-            raw: HashMap::new(),
+            shredded: Default::default(),
+            raw: Default::default(),
         };
         let e = Expr::And(
             Box::new(Expr::Like {
@@ -1183,8 +1183,8 @@ mod tests {
             len: n,
             tenant: &t,
             cols,
-            shredded: HashMap::new(),
-            raw: HashMap::new(),
+            shredded: Default::default(),
+            raw: Default::default(),
         };
         let e = Expr::And(
             Box::new(Expr::Cmp(

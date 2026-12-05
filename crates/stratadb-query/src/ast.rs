@@ -142,6 +142,31 @@ pub enum AggFunc {
     /// `approx_count_distinct(x)`: distinct non-null values, exact up to
     /// 256 and then estimated (ADR-0050).
     ApproxCountDistinct,
+    /// `approx_quantile(x, q)`: the `q` quantile of the numeric values,
+    /// exact up to 256 values and then within 1% relative error (ADR-0056).
+    ApproxQuantile(Quantile),
+}
+
+/// A quantile in `[0, 1]`, held by its bits so that aggregate functions
+/// stay `Eq` (plan and partial-cache keys).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Quantile(u64);
+
+impl Quantile {
+    /// `None` unless `0 ≤ q ≤ 1`. `-0.0` is held as `0.0`.
+    pub fn new(q: f64) -> Option<Self> {
+        (q.is_finite() && (0.0..=1.0).contains(&q)).then(|| Quantile((q + 0.0).to_bits()))
+    }
+
+    pub fn get(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+impl fmt::Debug for Quantile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.get())
+    }
 }
 
 impl AggFunc {
@@ -153,6 +178,7 @@ impl AggFunc {
             AggFunc::Sum => "sum",
             AggFunc::Avg => "avg",
             AggFunc::ApproxCountDistinct => "approx_count_distinct",
+            AggFunc::ApproxQuantile(_) => "approx_quantile",
         }
     }
 }
@@ -288,9 +314,12 @@ impl fmt::Display for Expr {
             Expr::TimeBucket { width_ns, expr } => {
                 write!(f, "time_bucket(INTERVAL '{width_ns} ns', {expr})")
             }
-            Expr::Agg { func, arg } => match arg {
-                None => write!(f, "{}(*)", func.as_str()),
-                Some(a) => write!(f, "{}({a})", func.as_str()),
+            Expr::Agg { func, arg } => match (arg, func) {
+                (None, _) => write!(f, "{}(*)", func.as_str()),
+                (Some(a), AggFunc::ApproxQuantile(q)) => {
+                    write!(f, "{}({a}, {})", func.as_str(), q.get())
+                }
+                (Some(a), _) => write!(f, "{}({a})", func.as_str()),
             },
         }
     }

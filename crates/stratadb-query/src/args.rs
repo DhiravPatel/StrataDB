@@ -1,4 +1,11 @@
-//! Aggregate arguments read in place (ADR-0051).
+//! Aggregate arguments read in place (ADR-0051, extended to value
+//! aggregates by ADR-0052).
+//!
+//! [`ArgSrc::get`] returns an [`ArgRef`]: the row's value borrowed from
+//! the batch (`&Value`, or `&str` for string columns), or owned when it
+//! had to be evaluated. `AggState::update_ref` is the one definition of
+//! every aggregate's semantics; the reference path wraps its evaluated
+//! value in `ArgRef::Owned`.
 //!
 //! **What it replaces:** the reference path evaluates an aggregate's
 //! argument per row into an owned [`Datum`]. For a string column that is
@@ -30,6 +37,97 @@ use crate::ast::{ColumnRef, Expr};
 use crate::eval::Datum;
 use crate::exec::{eval_expr, Batch};
 
+/// One row's argument value, borrowed when the source allows.
+#[derive(Debug)]
+pub(crate) enum ArgRef<'a> {
+    Missing,
+    Val(&'a Value),
+    /// A string column's value (no `Value` built for it).
+    Str(&'a str),
+    /// Evaluated (the reference path).
+    Owned(Value),
+}
+
+impl ArgRef<'_> {
+    /// From an evaluated datum.
+    pub(crate) fn from_datum(d: Datum) -> Self {
+        d.map_or(ArgRef::Missing, ArgRef::Owned)
+    }
+
+    /// A present, non-null value.
+    pub(crate) fn present(&self) -> bool {
+        match self {
+            ArgRef::Missing => false,
+            ArgRef::Val(v) => !matches!(v, Value::Null),
+            ArgRef::Owned(v) => !matches!(v, Value::Null),
+            ArgRef::Str(_) => true,
+        }
+    }
+
+    /// The value, when it is one (a `Str` is not).
+    pub(crate) fn value(&self) -> Option<&Value> {
+        match self {
+            ArgRef::Val(v) => Some(v),
+            ArgRef::Owned(v) => Some(v),
+            ArgRef::Missing | ArgRef::Str(_) => None,
+        }
+    }
+
+    /// The string, when this is a string (column value or `Value::String`).
+    pub(crate) fn str_value(&self) -> Option<&str> {
+        match self {
+            ArgRef::Str(s) => Some(s),
+            other => match other.value() {
+                Some(Value::String(s)) => Some(s),
+                _ => None,
+            },
+        }
+    }
+
+    /// The value's type name (as `Value::type_name`).
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            ArgRef::Missing => "missing",
+            ArgRef::Str(_) => "string",
+            other => other.value().map_or("missing", Value::type_name),
+        }
+    }
+
+    /// An owned copy (cloned only when borrowed).
+    pub(crate) fn into_value(self) -> Datum {
+        match self {
+            ArgRef::Missing => None,
+            ArgRef::Val(v) => Some(v.clone()),
+            ArgRef::Str(s) => Some(Value::String(s.to_owned())),
+            ArgRef::Owned(v) => Some(v),
+        }
+    }
+}
+
+/// ORDER BY's total order ([`crate::eval::sort_cmp`]) between a borrowed
+/// value and an owned one: the top-k bound test reads each row's sort keys
+/// in place and copies them only for rows that are kept (ADR-0054).
+pub(crate) fn sort_cmp(a: &ArgRef<'_>, b: &Datum) -> std::cmp::Ordering {
+    match a {
+        ArgRef::Str(s) => crate::eval::sort_cmp_str(s, b.as_ref()),
+        ArgRef::Missing => crate::eval::sort_cmp_vals(None, b.as_ref()),
+        ArgRef::Val(v) => crate::eval::sort_cmp_vals(Some(v), b.as_ref()),
+        ArgRef::Owned(v) => crate::eval::sort_cmp_vals(Some(v), b.as_ref()),
+    }
+}
+
+/// `eval::compare_ref` over borrowed arguments: a `Str` compares only
+/// with strings (as `Value::String` does), everything else as values.
+pub(crate) fn compare(a: &ArgRef<'_>, b: &ArgRef<'_>) -> Option<std::cmp::Ordering> {
+    if matches!(a, ArgRef::Str(_)) || matches!(b, ArgRef::Str(_)) {
+        return match (a.str_value(), b.str_value()) {
+            (Some(x), Some(y)) => Some(x.cmp(y)),
+            _ => None,
+        };
+    }
+    crate::eval::compare_ref(a.value(), b.value())
+}
+
 /// Where one aggregate argument's values come from in a batch.
 pub(crate) enum ArgSrc<'b> {
     /// A dictionary-encoded string column (code 0 = missing, `k` =
@@ -52,7 +150,27 @@ fn countable(v: Option<&Value>) -> bool {
     !matches!(v, None | Some(Value::Null))
 }
 
-impl ArgSrc<'_> {
+impl<'b> ArgSrc<'b> {
+    /// Row `i`'s value, borrowed from the batch where possible.
+    pub(crate) fn get(&self, b: &Batch<'_>, i: usize) -> Result<ArgRef<'b>> {
+        Ok(match self {
+            ArgSrc::Dict { dict, codes, .. } => match codes[i] {
+                0 => ArgRef::Missing,
+                c => ArgRef::Str(
+                    dict.get(c as usize - 1)
+                        .ok_or_else(|| Error::internal("dictionary code out of range"))?,
+                ),
+            },
+            ArgSrc::Strs(v) => v.get(i).map_or(ArgRef::Missing, ArgRef::Str),
+            ArgSrc::Severity(v) => {
+                ArgRef::Str(Severity::from_u8(v[i]).unwrap_or_default().as_str())
+            }
+            ArgSrc::Values(v) => v[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
+            ArgSrc::Map(m, k) => m[i].get(*k).map_or(ArgRef::Missing, ArgRef::Val),
+            ArgSrc::Eval(e) => ArgRef::from_datum(eval_expr(e, b, i)?),
+        })
+    }
+
     /// Heap held by the per-code hash cache (charged to the query while
     /// its batch is processed).
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -157,10 +275,9 @@ impl<'a> Batch<'a> {
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
                 };
-                let key = (scope, k.clone());
-                if let Some(col) = self.shredded.get(&key) {
+                if let Some(col) = self.shredded.get(scope, k) {
                     ArgSrc::Values(col)
-                } else if self.raw.contains_key(&key) {
+                } else if self.raw.get(scope, k).is_some() {
                     // Encoded values: decoding is what evaluation does.
                     ArgSrc::Eval(e)
                 } else {
@@ -248,9 +365,10 @@ mod tests {
                     .collect(),
             )),
         );
-        let mut shredded = HashMap::new();
+        let mut shredded = crate::exec::ByScope::default();
         shredded.insert(
-            (Scope::Attributes, "s".to_owned()),
+            Scope::Attributes,
+            "s".to_owned(),
             vals.iter().map(|v| value(v.wrapping_add(3))).collect(),
         );
         Batch {
@@ -258,7 +376,7 @@ mod tests {
             tenant: t,
             cols,
             shredded,
-            raw: HashMap::new(),
+            raw: Default::default(),
         }
     }
 
@@ -270,11 +388,14 @@ mod tests {
             rows in proptest::collection::vec((any::<u32>(), any::<u8>(), any::<bool>()), 1..80),
         ) {
             let t = TenantId::new("t").unwrap();
-            let dict: Vec<String> = (0..dict_len).map(|k| format!("d{k}")).collect();
+            // Entry 0 is the empty string: present, not missing.
+            let dict: Vec<String> = (0..dict_len)
+                .map(|k| if k == 0 { String::new() } else { format!("d{k}") })
+                .collect();
             let codes: Vec<u32> = rows.iter().map(|r| r.0 % (dict_len as u32 + 1)).collect();
             let plain: Vec<Option<String>> = rows
                 .iter()
-                .map(|r| r.2.then(|| format!("p{}", r.1 % 9)))
+                .map(|r| r.2.then(|| if r.1 % 9 == 0 { String::new() } else { format!("p{}", r.1 % 9) }))
                 .collect();
             let vals: Vec<u8> = rows.iter().map(|r| r.1).collect();
             let b = batch(&t, dict, codes, plain, vals);
@@ -298,6 +419,11 @@ mod tests {
                     prop_assert_eq!(src.present(&b, i).unwrap(), want_present, "{:?} row {}", e, i);
                     prop_assert_eq!(plain_src.present(&b, i).unwrap(), want_present);
                     prop_assert_eq!(src.hash(&b, i).unwrap(), want_hash, "{:?} row {}", e, i);
+                    let got = src.get(&b, i).unwrap();
+                    prop_assert_eq!(got.present(), want_present);
+                    prop_assert_eq!(got.type_name(), d.as_ref().map_or("missing", Value::type_name));
+                    // `{:?}` so NaN equals NaN.
+                    prop_assert_eq!(format!("{:?}", got.into_value()), format!("{d:?}"));
                 }
             }
         }
@@ -322,5 +448,69 @@ mod tests {
         assert_eq!(hashes[1], Some(str_hash("d0")));
         // Presence tests need no cache.
         assert_eq!(b.arg_source(&e, false).unwrap().heap_bytes(), 0);
+    }
+
+    /// Values for the order test: every sort rank, ties within a rank,
+    /// numbers that only exact comparison orders (`2^53 + 1` against
+    /// `2^53`), NaN, empty and case-differing strings, lists and maps.
+    fn sort_value(k: u8) -> Option<Value> {
+        const BIG: i64 = 1 << 53;
+        Some(match k % 24 {
+            0 => return None,
+            1 => Value::Null,
+            2 => Value::Int(BIG + 1),
+            3 => Value::Float(BIG as f64),
+            4 => Value::UInt(BIG as u64),
+            5 => Value::Int(-1),
+            6 => Value::Float(-0.5),
+            7 => Value::Float(f64::NAN),
+            8 => Value::Bool(false),
+            9 => Value::Bool(true),
+            10 => Value::Timestamp(-3),
+            11 => Value::Timestamp(7),
+            12 => Value::String(String::new()),
+            13 => Value::String("B".into()),
+            14 => Value::String("a".into()),
+            15 => Value::String("ab".into()),
+            16 => Value::Bytes(vec![1]),
+            17 => Value::Bytes(Vec::new()),
+            18 => Value::List(vec![Value::Int(1)]),
+            19 => Value::List(Vec::new()),
+            20 => Value::Map(BTreeMap::from([("k".to_owned(), Value::Int(1))])),
+            21 => Value::Map(BTreeMap::new()),
+            22 => Value::UInt(u64::MAX),
+            _ => Value::Float(f64::INFINITY),
+        })
+    }
+
+    /// Every borrowed form of `d` that an evaluation can produce.
+    fn forms(d: &Option<Value>) -> Vec<ArgRef<'_>> {
+        match d {
+            None => vec![ArgRef::Missing],
+            Some(v) => {
+                let mut f = vec![ArgRef::Val(v), ArgRef::Owned(v.clone())];
+                if let Value::String(s) = v {
+                    f.push(ArgRef::Str(s));
+                }
+                f
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_sort_order_equals_sort_cmp() {
+        // Exhaustive over the value table: every pair, every form.
+        let vals: Vec<Option<Value>> = (0..24).map(sort_value).collect();
+        let mut pairs = 0;
+        for a in &vals {
+            for b in &vals {
+                let want = crate::eval::sort_cmp(a, b);
+                for f in forms(a) {
+                    assert_eq!(sort_cmp(&f, b), want, "{a:?} vs {b:?} as {f:?}");
+                    pairs += 1;
+                }
+            }
+        }
+        assert!(pairs > 24 * 24 * 2);
     }
 }

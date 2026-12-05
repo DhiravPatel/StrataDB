@@ -202,10 +202,20 @@ headers, bodies or credentials).
 
 ### `GET /api/v1/admin/memory` (cluster.read)
 The memory budget and its regions, plus the live accounting tree (ADR-0030):
-- `plan`: the byte limits: `budget`, `source` (`cgroup`, `physical` or
+- `plan`: the byte limits: `budget`, `source` (`cgroup memory.max`,
+  `cgroup memory.high`, `cgroup v1 memory.limit_in_bytes`, `physical` or
   `max_server_memory_bytes`), `control`, `ingest`, `cache`, `background`,
-  `query`, `per_query`;
+  `query`, `cache_min`, `query_elastic` (the query pool's limit: `query`
+  plus the cache region above `cache_min`), `per_query`,
+  `pressure_watermark`;
 - `tracked_bytes`: the total held;
+- `cache_pool` (ADR-0058): `stats` (`caches`, `min_bytes`,
+  `capacity_bytes`, `budget_bytes`, `held_bytes`, `reclaims` and
+  `reclaimed_bytes` on demand, `pressure_shrinks` and `pressure_bytes`) and
+  `caches`, a list of `{name, held_bytes, budget_bytes, capacity_bytes}`
+  (`column`, `query_log_column`, `partial`, `result` when enabled);
+- `pressure`: the last 1 s reading: `under_pressure`, `cgroup_current`,
+  `cgroup_limit`, `psi_some_avg10`, `calm_ticks`;
 - `tree`: `{name, used, peak, limit, children}` from `process` down to
   `query/tenant:<id>/query:<id>/exec`.
 
@@ -253,8 +263,15 @@ and `est_groups` with their `q_error_matched` / `q_error_groups`, null when a
 rows estimated from their segment's own value distributions; `estimate_us`),
 `distinct_estimated` (how many `approx_count_distinct` results are
 HyperLogLog estimates rather than exact; 0 means all exact; ADR-0050),
-`args_in_place` (`count(x)` / `approx_count_distinct(x)` argument sources
-read without per-row evaluation, one per batch and aggregate; ADR-0051),
+`args_in_place` (aggregate argument sources read without per-row
+evaluation, one per batch and aggregate; ADR-0051/0052),
+`quantile_estimated` / `quantile_folded` (how many `approx_quantile`
+results are estimates within 1% relative error, and how many of those had
+folded bins, which voids the bound for the smallest magnitudes; 0 means
+exact; ADR-0056),
+`groups_presized` (groups the aggregation tables were sized for from
+`est_groups` before the scan, summed over the final table and per-segment
+partials; 0 when none was; ADR-0055),
 `sources_skipped_by_order`, `column_cache_hits`,
 `segments_pruned_stats` (segments ruled out by column statistics) and
 `sources_skipped_by_bound` (segments not read because they cannot beat the
@@ -285,7 +302,9 @@ Tenants appear by name, which is why it needs an operator token.
 ### `GET /api/v1/admin/workload` (cluster.read)
 Workload classes and admission (spec VIII.11.4, STRATA-SYS-11-010):
 - totals: `max_concurrent_queries`, `running`, `queued`, `queue_max`,
-  `cpu_utilization`, `batch_adjustments_total` (AIMD steps), and the PSI
+  `cpu_utilization` (process CPU over the effective capacity, a fractional
+  cgroup quota included; 1 in an interval the quota throttled the process),
+  `cpu_throttled_intervals_total`, `batch_adjustments_total` (AIMD steps), and the PSI
   readings `pressure_cpu_some_avg10` and `pressure_memory_full_avg10`
   (`null` without PSI);
 - per class (`interactive`, `normal`, `batch`): `slots` (batch adapts),
@@ -300,7 +319,15 @@ Raise its slots or reduce service time.
 ### `GET /api/v1/admin/threads` (cluster.read)
 The thread inventory, StrataDB's equivalent of the spec's `system.threads`
 (STRATA-SYS-03-014). Response fields:
-- `logical_cpus` and `budget` (`2 × logical_cpus + 32`);
+- `logical_cpus` (what the OS reports), `effective_cpus` (what pools are
+  sized from) and `budget` (`2 × effective_cpus + 32`);
+- `cpu` (STRATA-SYS-02-027/028, ADR-0057): `host` (affinity CPUs),
+  `effective`, `capacity` (fractional quota included), `source`
+  (`host`, `cgroup cpu.max` or `cgroup cpuset`), `cgroup`
+  (`dir`, `cpu_quota`, `cpuset_cpus`, `memory_max`, `memory_high`,
+  `io_max` as `{device, rbps, wbps, riops, wiops}`; `null` fields are
+  unlimited) and `throttling` (`nr_periods`, `nr_throttled`,
+  `throttled_seconds` from `cpu.stat`; `null` without cgroup v2);
 - `registered`;
 - `os_threads` and `untracked` (Linux only, otherwise `null`);
 - `within_budget` and `by_role`;

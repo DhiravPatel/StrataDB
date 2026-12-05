@@ -116,6 +116,47 @@ impl<S> GroupTable<S> {
             )
     }
 
+    /// Upper bound of the bytes [`GroupTable::reserve`] allocates for
+    /// `groups` more groups (key bytes excluded: their length is unknown
+    /// until the keys arrive, and the arena grows by doubling as before).
+    pub(crate) fn reserve_bytes(&self, groups: usize) -> usize {
+        let n = self.len().saturating_add(groups);
+        // hashbrown: buckets = next power of two of 8/7 · n (at least 4),
+        // plus one group of trailing control bytes. The arrays are
+        // reserved to the next power of two of `n`.
+        let buckets = (n.saturating_mul(8) / 7 + 1).next_power_of_two().max(4);
+        let room = n.next_power_of_two().saturating_sub(self.len()).max(4);
+        (buckets + 16) * BUCKET_BYTES
+            + room * (std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<u64>())
+            + n.saturating_mul(self.n_aggs)
+                .next_power_of_two()
+                .saturating_sub(self.states.len())
+                .max(4)
+                * std::mem::size_of::<S>()
+    }
+
+    /// Make room for `groups` more groups without growing (ADR-0055).
+    ///
+    /// The hash index gets the bucket count it would grow to for that many
+    /// groups. The per-group arrays are reserved to the next power of two,
+    /// which is what doubling from empty reaches for them. So an estimate
+    /// that is low never costs more memory than no estimate: the arrays
+    /// fill the slack, or double to the size growing would have reached
+    /// anyway. Only an estimate that is high wastes memory, and the caller
+    /// caps it.
+    pub(crate) fn reserve(&mut self, groups: usize) {
+        let hashes = &self.hashes;
+        self.table.reserve(groups, |&x| hashes[x as usize]);
+        let n = self.len().saturating_add(groups);
+        let target = n.next_power_of_two();
+        self.spans.reserve_exact(target - self.spans.len());
+        self.hashes.reserve_exact(target - self.hashes.len());
+        // `n_aggs` states a group: their own power of two.
+        let states = n.saturating_mul(self.n_aggs).next_power_of_two();
+        self.states
+            .reserve_exact(states.saturating_sub(self.states.len()));
+    }
+
     pub(crate) fn stats(&self) -> TableStats {
         TableStats {
             groups: self.len(),
@@ -372,6 +413,110 @@ mod tests {
         assert_eq!(e.find(h, &[]), Some(g));
         assert_eq!(e.group(g).1, &[1, 2]);
         assert_eq!(decode_keys(&[], 0).unwrap(), Vec::<Datum>::new());
+    }
+
+    #[test]
+    fn a_reserved_table_does_not_grow() {
+        for (pre, n) in [(0u64, 1usize), (0, 1000), (37, 5000), (0, 70_000)] {
+            let mut t: GroupTable<u64> = GroupTable::new(3);
+            let put = |t: &mut GroupTable<u64>, i: u64| {
+                let kb = key_bytes(&[Some(Value::UInt(i))]);
+                let h = t.hash(&kb);
+                t.insert(h, &kb, [i, i, i]);
+            };
+            for i in 0..pre {
+                put(&mut t, i);
+            }
+            let before = t.heap_bytes();
+            let bound = t.reserve_bytes(n);
+            t.reserve(n);
+            let grew = t.heap_bytes() - before;
+            assert!(grew <= bound, "{pre}+{n}: reserved {grew} > bound {bound}");
+            // Everything but the key arena, which is not reserved.
+            let fixed = |t: &GroupTable<u64>| t.heap_bytes() - t.arena.capacity();
+            let (resizes, reserved) = (t.stats().resizes, fixed(&t));
+            // A low estimate is `a_low_estimate_never_costs_more_than_none`.
+            for i in pre..pre + n as u64 {
+                put(&mut t, i);
+            }
+            // No rehash, and no per-group array reallocated.
+            assert_eq!(t.stats().resizes, resizes, "{pre}+{n}");
+            assert_eq!(fixed(&t), reserved, "{pre}+{n}");
+        }
+    }
+
+    #[test]
+    fn a_low_estimate_never_costs_more_than_none() {
+        // Actual groups from the estimate to twice it, for several
+        // estimates and aggregate counts: the presized table never holds
+        // more than the table grown from empty.
+        let fill = |t: &mut GroupTable<u64>, n: u64| {
+            for i in 0..n {
+                let kb = key_bytes(&[Some(Value::UInt(i))]);
+                let h = t.hash(&kb);
+                let states = vec![i; t.n_aggs];
+                t.insert(h, &kb, states);
+            }
+        };
+        for n_aggs in [1usize, 2, 3] {
+            for est in [1024usize, 3000, 14_103, 20_000] {
+                for f in [1.0f64, 1.01, 1.1, 1.14, 1.3, 1.6, 1.99] {
+                    let actual = (est as f64 * f) as u64;
+                    let mut a: GroupTable<u64> = GroupTable::new(n_aggs);
+                    a.reserve(est);
+                    fill(&mut a, actual);
+                    let mut b: GroupTable<u64> = GroupTable::new(n_aggs);
+                    fill(&mut b, actual);
+                    assert!(
+                        a.heap_bytes() <= b.heap_bytes(),
+                        "aggs {n_aggs}, est {est}, actual {actual}: {} > {}",
+                        a.heap_bytes(),
+                        b.heap_bytes()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The ceiling of presizing (ADR-0055): building a table of `n`
+    /// distinct groups, reserved or grown from empty, alternating, 15
+    /// rounds. `cargo test --release -p stratadb-query --lib
+    /// presize_ceiling -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark; run in release"]
+    fn presize_ceiling() {
+        let keys: Vec<Vec<u8>> = (0..1_000_000u64)
+            .map(|i| key_bytes(&[Some(Value::String(format!("u{i}")))]))
+            .collect();
+        for n in [10_000usize, 100_000, 1_000_000] {
+            let mut t = [Vec::new(), Vec::new()];
+            for _ in 0..15 {
+                for (k, reserve) in [(0usize, true), (1, false)] {
+                    let start = std::time::Instant::now();
+                    let mut g: GroupTable<u64> = GroupTable::new(2);
+                    if reserve {
+                        g.reserve(n);
+                    }
+                    for kb in &keys[..n] {
+                        let h = g.hash(kb);
+                        if g.find(h, kb).is_none() {
+                            g.insert(h, kb, [0, 0]);
+                        }
+                    }
+                    assert_eq!(g.len(), n);
+                    t[k].push(start.elapsed().as_secs_f64() * 1e9 / n as f64);
+                }
+            }
+            let mut pairs: Vec<f64> = t[1].iter().zip(&t[0]).map(|(g, r)| g / r).collect();
+            pairs.sort_by(f64::total_cmp);
+            for v in &mut t {
+                v.sort_by(f64::total_cmp);
+            }
+            println!(
+                "RESULT n={n} reserved={:.1} ns/group grown={:.1} ns/group pairs={:.2} [{:.2}-{:.2}]",
+                t[0][7], t[1][7], pairs[7], pairs[0], pairs[14]
+            );
+        }
     }
 
     #[test]

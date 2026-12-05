@@ -14,7 +14,7 @@ Legend: ✅ done (tested) · ▶ next · ☐ pending. IDs follow spec §35.
    (spec §27.3 profiles; seeded) shared by tests and benchmarks.
 4. ✅ **BENCH-1** `apps/stratadb-bench`: ingest + query-suite (§27.4) harness
    emitting raw JSON results with hardware/version metadata.
-5. ☐ **A-003** tracing subscriber + structured JSON logs in the CLI/server.
+5. ✅ **A-003** tracing subscriber + structured JSON logs in the server (`x-request-id`, access log).
 6. ✅ **H-001/H-002 + G-001..G-003** HTTP server (axum or hyper) **with**
    API-token auth, tenant-from-principal, batch endpoint, partial-batch
    errors, bounded request bodies, query endpoint. ADR for HTTP framework.
@@ -23,11 +23,11 @@ Legend: ✅ done (tested) · ▶ next · ☐ pending. IDs follow spec §35.
    after commit and when no snapshot holds them).
 9. ✅ **H-005** retention; **H-006/H-007** backup/restore + drills.
 10. ✅ F-003 bloom filters (A/B evidence). ✅ F-005 trigram filters for LIKE (A/B evidence). ⏸ F-004 postings deferred (ADR-0005: needs row groups).
-11. ✅ **G-007** OTLP/HTTP JSON. ✅ **G-008** Rust, Python, Go SDKs; ☐ OTLP protobuf; ☐ real-Collector interop test.
+11. ✅ **G-007** OTLP/HTTP JSON. ✅ **G-008** Rust, Python, Go SDKs; ✅ OTLP protobuf; ✅ OTel exporter interop (`otlp_interop`).
 12. ✅ **H-011** fuzz targets (WAL parser, segment reader, manifest, query parser).
 13. ✅ Disk high-watermark admission control (spec §28.4).
 14. ☐ Parquet evaluation per ADR-0001.
-15. ✅ **H-003** TLS. ☐ token hot-reload; per-tenant quotas.
+15. ✅ **H-003** TLS. ✅ token hot-reload; ✅ per-tenant ingest rate + storage quotas (☐ CPU/memory/I/O quotas, SYS-01-023).
 16. ✅ **H-004** audit log.
 17. ✅ OpenAPI document; ☐ SDK generation from it.
 
@@ -70,6 +70,14 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
    ☐ in-flight bounds (SYS-04-008); io_uring backend (Linux).
 4. ✅ **P1-4** `strata doctor host` VIII.2 checklist (SYS-02-*), including
    raising RLIMIT_NOFILE (SYS-02-036).
+   ✅ **P1-4b** Effective cgroup v2 limits (SYS-02-027/028, ADR-0057):
+   pools, thread budget and default parallelism from
+   `min(affinity, cpuset, floor(cpu.max))` over the cgroup and its
+   ancestors; memory budget from `min(memory.max, memory.high)`;
+   `strata_cgroup_cpu_throttled_seconds_total`; throttled intervals count
+   as saturated in admission. Live Linux container evidence (report
+   2026-12-04-cgroup-cpu-limits). ☐ `io.max` sizing; PSI `poll()`
+   triggers (SYS-02-030); resize on a live limit change.
 5. ✅ **P1-5** Adaptive group-commit delay (SYS-07-004) and `strata doctor
    storage` (SYS-07-008); report 2026-11-26-adaptive-group-commit.
 6. ✅ **A0-1** Layer check `scripts/check_layers.py` + `docs/architecture/layers.toml`
@@ -236,8 +244,12 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
    - ◐ Cardinality estimation (12-003 PARTIAL, ADR-0049): per-segment
      HyperLogLog NDV, most common values and histograms (footer tag 5); a
      dampened estimator for filters and groups; per-operator q-errors
-     (12-004); filter priors. Open: correlated-column hints, using
-     `est_groups` for hash-table presizing and memory admission.
+     (12-004); filter priors.
+     - ✅ Group tables sized from `est_groups` (ADR-0055): no rehash; peak
+       memory equal to growing; query CPU 0.93–1.20× (within noise),
+       table build 1.8×.
+
+     Open: correlated-column hints; memory admission from `est_groups`.
    - ◐ Approximate sketches (IV.66; ARCH-06-012 PARTIAL, ADR-0050):
      `approx_count_distinct(x)`, exact to 256 values, then HyperLogLog p=12
      (1.6%). Merges are deterministic, the memory is charged, and
@@ -245,9 +257,25 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
      - ✅ Arguments read in place, with dictionary hashes per code
        (ADR-0051, 1.6–3.7×).
 
+     - ✅ `sum`/`avg`/`min`/`max` arguments in place, with one
+       `update_ref` holding all aggregate semantics (ADR-0052, 1.7–3.9×).
+
+     - ✅ Borrowed per-row evaluation: no attribute key per row, and
+       predicates on borrowed operands (ADR-0053; evaluator 1.2–3.3×,
+       computed keys and arguments 1.10–1.38×, other queries ≈ noise).
+
+     - ✅ Top-k bound test on borrowed sort keys; only kept rows copy
+       their keys (ADR-0054; top-k queries 1.6–2.1×).
+
+     - ✅ `approx_quantile(x, q)`: exact to 256 values, then a DDSketch
+       within 1% relative error; deterministic merges; estimates flagged
+       (ADR-0056).
+
      Open:
-     - a typed numeric argument source for `sum`/`avg`/`min`/`max`;
-     - quantile sketches (t-digest/KLL) and `topK`;
+     - recheck the 0.91–0.99× on the vectorized filter query (ADR-0053) on
+       an idle machine;
+     - `topK` / heavy hitters; one shared state for several quantiles of
+       one column;
      - `uniq*` spellings;
      - exact `count(DISTINCT x)` with spilling (Q-WEB-004).
    - ✅ Per-segment column statistics: pruning on every column

@@ -171,7 +171,8 @@ Report `benchmarks/reports/2026-12-03-cardinality-estimation.md`:
   - **correlated-column hints:** there is no syntax to declare them;
   - **per-operator estimates beyond filter and aggregation:** there are no
     joins;
-  - **plan choices beyond the conjunct order:** no hash-table presizing or
+  - **plan choices beyond the conjunct order:** hash-table presizing has
+    since been added (ADR-0055); no
     memory admission from `est_groups` yet;
   - **`approx_count_distinct`:** since added by ADR-0050, with its own
     precision-12 state; it does not read these segment sketches.

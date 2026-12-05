@@ -1545,6 +1545,9 @@ async fn metrics_histograms_and_query_outcomes() {
     get("strata_io_reads_total", "");
     // Thread inventory (STRATA-SYS-03-014): budget and per-role gauges.
     assert!(get("strata_thread_budget", "") >= 34.0);
+    // CPU plan (STRATA-SYS-02-027/028): effective CPUs and their source.
+    assert!(get("strata_cpu_logical", "") >= 1.0);
+    assert!(text.contains("strata_cpu_effective{source=\""));
     assert!(
         get("strata_threads", "role=\"blk\"") >= 1.0,
         "sx-blk threads registered"
@@ -1612,8 +1615,19 @@ async fn thread_inventory_lists_named_engine_threads() {
     .await;
     assert_eq!(st, 200, "{body}");
     let v = j(&body);
-    let cpus = v["logical_cpus"].as_u64().unwrap();
+    let cpus = v["effective_cpus"].as_u64().unwrap();
     assert_eq!(v["budget"].as_u64().unwrap(), 2 * cpus + 32);
+    assert!(cpus >= 1 && cpus <= v["logical_cpus"].as_u64().unwrap());
+    assert_eq!(v["cpu"]["host"], v["logical_cpus"]);
+    assert_eq!(v["cpu"]["effective"].as_u64(), Some(cpus));
+    assert!(
+        ["host", "cgroup cpu.max", "cgroup cpuset"].contains(&v["cpu"]["source"].as_str().unwrap())
+    );
+    assert!(v["cpu"]["capacity"].as_f64().unwrap() > 0.0);
+    if !cfg!(target_os = "linux") {
+        assert!(v["cpu"]["cgroup"]["dir"].is_null());
+        assert!(v["cpu"]["throttling"].is_null());
+    }
     let threads = v["threads"].as_array().unwrap();
     assert_eq!(threads.len() as u64, v["registered"].as_u64().unwrap());
     for t in threads {

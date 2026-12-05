@@ -197,6 +197,24 @@ fn the_cache_is_bounded_and_charges_its_memory_region() {
             .stats
             .result_from_cache
     );
+    // Elastic budget (ADR-0058): a cut releases what left; restoring the
+    // budget lets the cache refill.
+    use stratadb_common::cachepool::Reclaimable;
+    let held = cache.held_bytes();
+    assert!(held > 0);
+    assert_eq!(cache.set_budget(0), held);
+    assert_eq!(region.used(), 0);
+    assert!(
+        !run(&e, "a", "SELECT count(*) FROM logs", &opts(&cache, HOUR))
+            .stats
+            .result_from_cache
+    );
+    assert_eq!(cache.budget_bytes(), 0);
+    cache.set_budget(u64::MAX);
+    assert_eq!(cache.budget_bytes(), cache.capacity_bytes());
+    run(&e, "a", "SELECT count(*) FROM logs", &opts(&cache, HOUR));
+    assert_eq!(region.used(), cache.held_bytes());
+    assert!(region.used() > 0);
     drop(cache);
     assert_eq!(region.used(), 0);
 }

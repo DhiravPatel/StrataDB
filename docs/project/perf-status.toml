@@ -261,7 +261,7 @@ note = "a hard stall with timeout, not a smooth per-insert delay"
 
 [req."STRATA-SYS-14-003"]
 status = "IMPLEMENTED"
-evidence = "bounded selection per partial; a query-wide k-th row bound shared by all scan workers (SharedBudget::offer_bound, refreshed per morsel) filters rows before outputs are built (topk_rows_skipped, ADR-0043) and skips whole segments whose best first key from metadata (ScanSource::best_key: footer event_time, column statistics for other columns) sorts after it (sources_skipped_by_bound, ADR-0048); tests/sort.rs, tests/column_stats.rs on/off equivalence incl. pagination"
+evidence = "bounded selection per partial; a query-wide k-th row bound shared by all scan workers (SharedBudget::offer_bound, refreshed per morsel) filters rows before outputs are built (topk_rows_skipped, ADR-0043) and skips whole segments whose best first key from metadata (ScanSource::best_key: footer event_time, column statistics for other columns) sorts after it (sources_skipped_by_bound, ADR-0048); the per-row test reads sort keys in place, copying only kept rows (args::sort_cmp, ADR-0054, 1.6-2.1x on top-k queries); tests/sort.rs, tests/column_stats.rs on/off equivalence incl. pagination"
 note = "segments are the granule; memtable windows are bounded only by event_time; a selection instead of a heap"
 
 [req."STRATA-SYS-17-004"]
@@ -375,8 +375,8 @@ note = "no per-function associativity/commutativity property tests"
 
 [req."STRATA-ARCH-06-012"]
 status = "PARTIAL"
-evidence = "ADR-0050: approx_count_distinct state (crates/stratadb-query/src/distinct.rs) is an exact list of at most 256 hashes (2 KiB) then a precision-12 HyperLogLog (4096 bytes), independent of input cardinality, documented per function in docs/query-language/semantics.md; growth charged to the query limit and partial cache (tests/approx_distinct.rs sketches_are_charged_to_the_memory_limit); segment HLL p=10 (ADR-0049)"
-note = "only HyperLogLog exists; t-digest, KLL and Count-Min sketch functions are not implemented"
+evidence = "ADR-0050: approx_count_distinct state (crates/stratadb-query/src/distinct.rs) is an exact list of at most 256 hashes (2 KiB) then a precision-12 HyperLogLog (4096 bytes), independent of input cardinality, documented per function in docs/query-language/semantics.md; growth charged to the query limit and partial cache (tests/approx_distinct.rs sketches_are_charged_to_the_memory_limit); segment HLL p=10 (ADR-0049). approx_quantile (ADR-0056, crates/stratadb-query/src/quantile.rs): exact list of at most 256 f64 (2 KiB) then a DDSketch, alpha 1%, at most 2048 bins per sign (32 KiB) whatever the input, documented in docs/query-language/semantics.md; growth charged sequentially, on merge and in the partial cache (tests/approx_quantile.rs); bounds tested in quantile::tests memory_is_bounded_whatever_the_input"
+note = "HyperLogLog and DDSketch (in place of t-digest/KLL, ADR-0056) exist; Count-Min / heavy hitters are not implemented"
 
 # ---------------------------------------------------------------- P1-3 --
 [req."STRATA-SYS-04-001"]
@@ -461,8 +461,12 @@ note = "the server does not yet refuse to start on them (no production mode / al
 
 [req."STRATA-SYS-02-027"]
 status = "PARTIAL"
-evidence = "doctor host reports cgroup v2 cpu.max, memory.max, memory.high, cpuset"
-note = "thread pools and memory budgets are not yet sized from them automatically"
+evidence = "crates/stratadb-common/src/cgroup.rs (cpu.max, cpuset.cpus.effective, memory.max, memory.high, io.max over the cgroup and its ancestors; fixture tests; live container test); thread plan, scan pool and query parallelism sized from effective CPUs; memory budget from min(memory.max, memory.high); reported at startup, GET /api/v1/admin/threads, doctor host (ADR-0057, benchmarks/reports/2026-12-04-cgroup-cpu-limits.md)"
+note = "io.max is read and reported but no engine pool or budget is sized from it (no rate-based I/O component exists); limits are read once at startup"
+
+[req."STRATA-SYS-02-028"]
+status = "IMPLEMENTED"
+evidence = "cgroup::plan_cpus sizes pools to floor(cpu.max) (min cpuset, affinity); cpu.stat nr_throttled/throttled_usec exported as strata_cgroup_cpu_throttled_seconds_total and _periods_total; admission counts throttled intervals as saturated (tick_utilization) and uses the fractional capacity; tests cgroup unit, server tests/cpu_limits.rs, admission throttling_counts_as_saturation; live Linux containers at --cpus 0.5/1.5/2.5 (ADR-0057)"
 
 [req."STRATA-SYS-02-039"]
 status = "IMPLEMENTED"
@@ -499,7 +503,7 @@ evidence = "crates/stratadb-query/src/fingerprint.rs (token-normalized: literals
 # ---------------------------------------------------------------- P1-6 --
 [req."STRATA-SYS-02-029"]
 status = "IMPLEMENTED"
-evidence = "crates/stratadb-common/src/memory.rs detect_memory_limit (cgroup v2 memory.max / v1 limit_in_bytes, else physical memory); apps/stratadb-server/src/memory.rs MemorySettings::plan (budget = max_server_memory_ratio, default 0.80, or max_server_memory_bytes); startup log and GET /api/v1/admin/memory; unit tests"
+evidence = "crates/stratadb-common/src/memory.rs detect_memory_limit (cgroup v2 smallest memory.max / memory.high of the cgroup and its ancestors (ADR-0057) / v1 limit_in_bytes, else physical memory); apps/stratadb-server/src/memory.rs MemorySettings::plan (budget = max_server_memory_ratio, default 0.80, or max_server_memory_bytes); startup log and GET /api/v1/admin/memory; unit tests"
 
 [req."STRATA-SYS-05-005"]
 status = "PARTIAL"
@@ -648,7 +652,7 @@ note = "an HTTP endpoint and metrics, not a system.workload_stats SQL table"
 # ------------------------------------------------------------- P2-2 --
 [req."STRATA-SYS-09-002"]
 status = "PARTIAL"
-evidence = "hashbrown SwissTable (load factor 7/8, growth x2); GroupTable::growth_bytes upper-bounds the next insert's allocation and Ctx::group_index reserves it on the query accountant before inserting; memory charged by capacity; tests groups::tests growth_is_bounded_before_it_happens, tests/aggregation.rs group_growth_is_reserved_against_the_query_memory_limit; ADR-0037"
+evidence = "hashbrown SwissTable (load factor 7/8, growth x2); GroupTable::growth_bytes upper-bounds the next insert's allocation and Ctx::group_index reserves it on the query accountant before inserting; memory charged by capacity; tests groups::tests growth_is_bounded_before_it_happens, tests/aggregation.rs group_growth_is_reserved_against_the_query_memory_limit; ADR-0037. Tables are sized from est_groups before the scan (GroupTable::reserve to the power of two growth reaches, charged via Accountant::try_set_usage, capped at 1/8 of the query limit; sequential table and per-segment partials, not the merge destination): no rehash, peak memory equal to growing (tests/group_presize.rs, groups::tests a_low_estimate_never_costs_more_than_none; ADR-0055)"
 note = "rehash is hashbrown's all-at-once, not batched"
 
 [req."STRATA-SYS-09-003"]

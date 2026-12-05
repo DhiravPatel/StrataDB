@@ -32,8 +32,8 @@
 //! Trackers marked private (tenants) are named only to their own subtree, so
 //! an error never reveals another tenant.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
@@ -52,6 +52,13 @@ struct Waiters {
     cv: Condvar,
 }
 
+/// Something that can free tracked memory on demand: the elastic cache
+/// pool ([`crate::cachepool::CachePool`], STRATA-SYS-05-008).
+pub trait Reclaimer: Send + Sync + std::fmt::Debug {
+    /// Free about `bytes` (more or less); returns the bytes freed.
+    fn reclaim(&self, bytes: u64) -> u64;
+}
+
 /// One node of the accounting tree.
 #[derive(Debug)]
 pub struct MemoryTracker {
@@ -65,6 +72,11 @@ pub struct MemoryTracker {
     private: bool,
     children: Mutex<Vec<Weak<MemoryTracker>>>,
     waiters: Arc<Waiters>,
+    /// Asked to free memory when a reservation fails at this node.
+    reclaimer: OnceLock<Arc<dyn Reclaimer>>,
+    /// Reservations in this subtree never reclaim (the caches' own region:
+    /// a cache must not evict other caches to grow).
+    reclaim_exempt: AtomicBool,
 }
 
 /// A tracker and its subtree, for display.
@@ -90,6 +102,8 @@ impl MemoryTracker {
             private: false,
             children: Mutex::new(Vec::new()),
             waiters: Arc::default(),
+            reclaimer: OnceLock::new(),
+            reclaim_exempt: AtomicBool::new(false),
         })
     }
 
@@ -103,6 +117,8 @@ impl MemoryTracker {
             private,
             children: Mutex::new(Vec::new()),
             waiters: Arc::clone(&self.waiters),
+            reclaimer: OnceLock::new(),
+            reclaim_exempt: AtomicBool::new(false),
         });
         let mut ch = self.children.lock().unwrap_or_else(|e| e.into_inner());
         // Prune dropped children so the list stays bounded by live ones.
@@ -163,9 +179,48 @@ impl MemoryTracker {
         std::iter::successors(Some(self), |n| n.parent.as_deref())
     }
 
+    /// Ask `r` to free memory when a reservation fails at this node (set
+    /// once; returns false if one is already set).
+    pub fn set_reclaimer(&self, r: Arc<dyn Reclaimer>) -> bool {
+        self.reclaimer.set(r).is_ok()
+    }
+
+    /// Reservations in this subtree never trigger a reclaimer.
+    pub fn set_reclaim_exempt(&self) {
+        self.reclaim_exempt.store(true, Ordering::Relaxed);
+    }
+
     /// Reserve `bytes` on this tracker and every ancestor, or nothing. Fails
     /// with `MEMORY_LIMIT_EXCEEDED` when any node would exceed its limit.
+    ///
+    /// When the node that refuses has a reclaimer (the process root, with
+    /// the elastic cache pool) and this tracker is not in an exempt
+    /// subtree, the reclaimer is asked for the shortfall first and the
+    /// reservation is tried once more: caches give way before a query
+    /// fails (STRATA-SYS-05-008).
     pub fn try_reserve(&self, bytes: u64) -> Result<()> {
+        let (node, shortfall, err) = match self.reserve_once(bytes) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let Some(r) = node.reclaimer.get() else {
+            return Err(err);
+        };
+        if self
+            .chain()
+            .any(|n| n.reclaim_exempt.load(Ordering::Relaxed))
+        {
+            return Err(err);
+        }
+        if r.reclaim(shortfall) == 0 {
+            return Err(err);
+        }
+        self.reserve_once(bytes).map_err(|(_, _, e)| e)
+    }
+
+    /// One attempt: on failure, the refusing node, the shortfall and the
+    /// error.
+    fn reserve_once(&self, bytes: u64) -> std::result::Result<(), (&MemoryTracker, u64, Error)> {
         if bytes == 0 {
             return Ok(());
         }
@@ -178,7 +233,8 @@ impl MemoryTracker {
                 for d in &done {
                     d.used.fetch_sub(bytes, Ordering::AcqRel);
                 }
-                return Err(self.limit_error(n, bytes, now - bytes, limit));
+                let err = self.limit_error(n, bytes, now - bytes, limit);
+                return Err((n, now - limit, err));
             }
             n.peak.fetch_max(now, Ordering::Relaxed);
             done.push(n);
@@ -441,6 +497,25 @@ impl Accountant {
         Ok(())
     }
 
+    /// [`Accountant::set_usage`] for an optional allocation: never waits,
+    /// and reserves exactly what is missing. `false` (with nothing reserved)
+    /// when the usage does not fit now; the caller then does without the
+    /// allocation (a presized table, say).
+    pub fn try_set_usage(&mut self, usage: u64) -> bool {
+        let Some(t) = &self.tracker else {
+            return true;
+        };
+        if usage <= self.reserved {
+            return true;
+        }
+        let need = usage - self.reserved;
+        if t.try_reserve(need).is_err() {
+            return false;
+        }
+        self.reserved += need;
+        true
+    }
+
     /// Release everything reserved above `usage`, keeping no slack: for a
     /// result parked until a later merge, so that many parked results hold
     /// what they use rather than a batch each.
@@ -477,14 +552,26 @@ impl Drop for Accountant {
 }
 
 /// The memory available to this process and where the number came from:
-/// the cgroup limit (v2 `memory.max`, v1 `memory.limit_in_bytes`) when set
-/// and below physical memory, else physical memory (SYS-02-029).
+/// the cgroup limit when set and below physical memory, else physical
+/// memory (SYS-02-027/029). On cgroup v2 the limit is the smallest
+/// `memory.max` or `memory.high` of the cgroup and its ancestors
+/// ([`crate::cgroup::Limits::memory_limit`]); on v1 it is
+/// `memory.limit_in_bytes`.
 pub fn detect_memory_limit() -> Option<(u64, &'static str)> {
     let physical = physical_memory();
-    let cgroup = cgroup_memory_limit();
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|cg| cgroup_limit_with_source(&cg, |p| std::fs::read_to_string(p).ok()));
+    pick_memory_limit(cgroup, physical)
+}
+
+fn pick_memory_limit(
+    cgroup: Option<(u64, &'static str)>,
+    physical: Option<u64>,
+) -> Option<(u64, &'static str)> {
     match (cgroup, physical) {
-        (Some(c), Some(p)) if c < p => Some((c, "cgroup")),
-        (Some(c), None) => Some((c, "cgroup")),
+        (Some(c), Some(p)) if c.0 < p => Some(c),
+        (Some(c), None) => Some(c),
         (_, Some(p)) => Some((p, "physical")),
         (None, None) => None,
     }
@@ -517,19 +604,21 @@ fn parse_meminfo_total(s: &str) -> Option<u64> {
 /// The cgroup memory limit of this process, if any (Linux).
 pub fn cgroup_memory_limit() -> Option<u64> {
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    cgroup_limit_from(&cg, |p| std::fs::read_to_string(p).ok())
+    cgroup_limit_with_source(&cg, |p| std::fs::read_to_string(p).ok()).map(|l| l.0)
 }
 
+#[cfg(test)]
 fn cgroup_limit_from(cgroup: &str, read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    cgroup_limit_with_source(cgroup, read).map(|l| l.0)
+}
+
+fn cgroup_limit_with_source(
+    cgroup: &str,
+    read: impl Fn(&str) -> Option<String>,
+) -> Option<(u64, &'static str)> {
     // v2: "0::/path"
-    if let Some(path) = cgroup.lines().find_map(|l| l.strip_prefix("0::")) {
-        let v = read(&format!(
-            "/sys/fs/cgroup{}/memory.max",
-            path.trim_end_matches('/')
-        ))
-        .or_else(|| read("/sys/fs/cgroup/memory.max"))?;
-        let v = v.trim();
-        return if v == "max" { None } else { v.parse().ok() };
+    if cgroup.lines().any(|l| l.starts_with("0::")) {
+        return crate::cgroup::Limits::read_from(cgroup, read).memory_limit();
     }
     // v1: "N:memory:/path"
     let path = cgroup.lines().find_map(|l| {
@@ -543,7 +632,7 @@ fn cgroup_limit_from(cgroup: &str, read: impl Fn(&str) -> Option<String>) -> Opt
     ))?;
     let v: u64 = v.trim().parse().ok()?;
     // v1 reports "no limit" as a huge page-aligned number.
-    (v < 1 << 60).then_some(v)
+    (v < 1 << 60).then_some((v, "cgroup v1 memory.limit_in_bytes"))
 }
 
 /// Resident set size of this process (Linux `/proc/self/statm`; elsewhere
@@ -700,6 +789,15 @@ mod tests {
         // Trimming keeps exactly the usage, no slack.
         acc.trim(7);
         assert_eq!((acc.reserved(), root.used()), (7, 7));
+        // An optional reservation takes exactly what is missing, or nothing.
+        assert!(acc.try_set_usage(100));
+        assert_eq!((acc.reserved(), root.used()), (100, 100));
+        assert!(acc.try_set_usage(50), "within the reservation");
+        assert_eq!(acc.reserved(), 100);
+        assert!(!acc.try_set_usage(3 * DEFAULT_BATCH_BYTES + 11));
+        assert_eq!((acc.reserved(), root.used()), (100, 100));
+        assert!(Accountant::new(None, 1, Duration::ZERO).try_set_usage(u64::MAX));
+        acc.trim(7);
         acc.trim(100); // never reserves
         assert_eq!(root.used(), 7);
         drop(acc);
@@ -783,6 +881,34 @@ mod tests {
             Some(512 << 20)
         );
         assert_eq!(cgroup_limit_from("4:cpuacct,memory:/free\n", files), None);
+        // v2 sizes from memory.high when it is below memory.max, and names
+        // the file the number came from.
+        let high = |p: &str| match p {
+            "/sys/fs/cgroup/s/memory.max" => Some("1073741824\n".to_owned()),
+            "/sys/fs/cgroup/s/memory.high" => Some("805306368\n".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            cgroup_limit_with_source("0::/s\n", high),
+            Some((768 << 20, "cgroup memory.high"))
+        );
+        assert_eq!(
+            cgroup_limit_with_source("4:memory:/docker/x\n", files),
+            Some((512 << 20, "cgroup v1 memory.limit_in_bytes"))
+        );
+        assert_eq!(
+            pick_memory_limit(Some((1 << 30, "cgroup memory.max")), Some(16 << 30)),
+            Some((1 << 30, "cgroup memory.max"))
+        );
+        assert_eq!(
+            pick_memory_limit(Some((32 << 30, "cgroup memory.max")), Some(16 << 30)),
+            Some((16 << 30, "physical"))
+        );
+        assert_eq!(
+            pick_memory_limit(Some((1 << 30, "cgroup memory.high")), None),
+            Some((1 << 30, "cgroup memory.high"))
+        );
+        assert_eq!(pick_memory_limit(None, None), None);
         let (limit, _) = detect_memory_limit().unwrap();
         assert!(limit >= 256 << 20);
         let rss = resident_bytes().unwrap();

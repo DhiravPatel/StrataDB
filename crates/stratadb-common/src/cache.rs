@@ -16,12 +16,20 @@
 //!   takes the least recent probationary entry first, so one large scan of
 //!   one-time reads only evicts other one-time reads, never the working set.
 //!
+//! - **Elastic budget (STRATA-SYS-05-008).** The byte budget can be
+//!   lowered at run time ([`ShardedLru::set_byte_budget`]): every shard
+//!   evicts down to the new budget, least recent probationary entries
+//!   first. Raising it again (never above the capacity given to `new`)
+//!   lets the cache refill. The memory system uses this to make caches the
+//!   first victims under memory pressure.
+//!
 //! Recency is a per-shard logical clock: a hit stamps the entry, and
 //! eviction or demotion takes the oldest stamp of its segment (O(shard
 //! entries), which bounded shards keep small).
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -76,6 +84,9 @@ pub struct CacheStats {
     pub bytes: usize,
     pub capacity_entries: usize,
     pub capacity_bytes: usize,
+    /// The current byte budget: the capacity, or less while the cache is
+    /// shrunk under memory pressure.
+    pub budget_bytes: usize,
     /// Entries in the protected segment (hit at least twice).
     pub protected_entries: usize,
     /// Lookup latency of hits.
@@ -88,7 +99,10 @@ pub struct ShardedLru<K, V> {
     shards: Vec<Mutex<Shard<K, V>>>,
     hasher: std::collections::hash_map::RandomState,
     per_shard_entries: usize,
-    per_shard_bytes: usize,
+    /// The current per-shard byte budget (elastic; at most
+    /// `max_per_shard_bytes`).
+    per_shard_bytes: AtomicUsize,
+    max_per_shard_bytes: usize,
     /// One histogram per shard keeps hit timing off shared atomics.
     hit_seconds: Vec<Histogram>,
 }
@@ -106,7 +120,8 @@ impl<K: Hash + Eq + Clone, V: Clone> ShardedLru<K, V> {
             shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
             hasher: std::collections::hash_map::RandomState::new(),
             per_shard_entries: entries.div_ceil(shards),
-            per_shard_bytes: bytes / shards,
+            per_shard_bytes: AtomicUsize::new(bytes / shards),
+            max_per_shard_bytes: bytes / shards,
             hit_seconds: (0..shards).map(|_| Histogram::stage()).collect(),
         }
     }
@@ -115,8 +130,95 @@ impl<K: Hash + Eq + Clone, V: Clone> ShardedLru<K, V> {
         (self.hasher.hash_one(key) as usize) % self.shards.len()
     }
 
+    fn shard_budget(&self) -> usize {
+        self.per_shard_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn enabled(&self) -> bool {
-        self.per_shard_entries > 0 && self.per_shard_bytes > 0
+        self.per_shard_entries > 0 && self.shard_budget() > 0
+    }
+
+    /// The byte capacity given to [`new`](Self::new) (rounded to shards).
+    pub fn byte_capacity(&self) -> usize {
+        self.max_per_shard_bytes * self.shards.len()
+    }
+
+    /// The current byte budget.
+    pub fn byte_budget(&self) -> usize {
+        self.shard_budget() * self.shards.len()
+    }
+
+    /// Bytes held by the cache.
+    pub fn bytes(&self) -> usize {
+        self.shards.iter().map(|sh| lock(sh).bytes).sum()
+    }
+
+    /// Set the byte budget to `bytes`, at most the capacity. A lower budget
+    /// evicts until the cache fits it: one entry at a time from the shard
+    /// furthest over its share (least recent probationary entries first,
+    /// then protected), so about the excess leaves, not whole shards'
+    /// worth. Later inserts keep each shard within its share. A higher
+    /// budget lets the cache refill. Returns the bytes evicted.
+    pub fn set_byte_budget(&self, bytes: usize) -> usize {
+        let per = (bytes / self.shards.len()).min(self.max_per_shard_bytes);
+        self.per_shard_bytes.store(per, Ordering::Relaxed);
+        let target = per * self.shards.len();
+        // Every shard, locked in index order (other paths lock one).
+        let mut guards: Vec<_> = self.shards.iter().map(lock).collect();
+        let mut total: usize = guards.iter().map(|s| s.bytes).sum();
+        let mut freed = 0;
+        while total > target {
+            let Some(s) = guards
+                .iter_mut()
+                .filter(|s| !s.map.is_empty())
+                .max_by_key(|s| s.bytes)
+            else {
+                break;
+            };
+            let Some(victim) = s
+                .map
+                .iter()
+                .min_by_key(|(_, e)| (e.protected, e.stamp))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(e) = s.map.remove(&victim) {
+                s.bytes -= e.bytes;
+                s.evictions += 1;
+                if e.protected {
+                    s.protected -= 1;
+                }
+                total -= e.bytes;
+                freed += e.bytes;
+            }
+        }
+        freed
+    }
+
+    /// Evict least-recent entries until the shard fits both bounds.
+    fn evict_over(s: &mut Shard<K, V>, entries: usize, bytes: usize) -> usize {
+        let mut freed = 0;
+        while s.map.len() > entries || s.bytes > bytes {
+            // Least recent probationary entry first, then protected.
+            let Some(victim) = s
+                .map
+                .iter()
+                .min_by_key(|(_, e)| (e.protected, e.stamp))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(e) = s.map.remove(&victim) {
+                s.bytes -= e.bytes;
+                freed += e.bytes;
+                s.evictions += 1;
+                if e.protected {
+                    s.protected -= 1;
+                }
+            }
+        }
+        freed
     }
 
     /// The cached value for `key`, refreshing its recency.
@@ -171,7 +273,8 @@ impl<K: Hash + Eq + Clone, V: Clone> ShardedLru<K, V> {
     /// cache (evicted or replaced), or `None` if the value was not cached
     /// (disabled, or larger than a shard's byte budget).
     pub fn insert(&self, key: K, value: V, bytes: usize) -> Option<usize> {
-        if !self.enabled() || bytes > self.per_shard_bytes {
+        let budget = self.shard_budget();
+        if !self.enabled() || bytes > budget {
             return None;
         }
         let mut freed = 0usize;
@@ -196,25 +299,7 @@ impl<K: Hash + Eq + Clone, V: Clone> ShardedLru<K, V> {
         }
         s.bytes += bytes;
         s.insertions += 1;
-        while s.map.len() > self.per_shard_entries || s.bytes > self.per_shard_bytes {
-            // Least recent probationary entry first, then protected.
-            let Some(victim) = s
-                .map
-                .iter()
-                .min_by_key(|(_, e)| (e.protected, e.stamp))
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(e) = s.map.remove(&victim) {
-                s.bytes -= e.bytes;
-                freed += e.bytes;
-                s.evictions += 1;
-                if e.protected {
-                    s.protected -= 1;
-                }
-            }
-        }
+        freed += Self::evict_over(&mut s, self.per_shard_entries, budget);
         Some(freed)
     }
 
@@ -237,7 +322,8 @@ impl<K: Hash + Eq + Clone, V: Clone> ShardedLru<K, V> {
             entries: 0,
             bytes: 0,
             capacity_entries: self.per_shard_entries * self.shards.len(),
-            capacity_bytes: self.per_shard_bytes * self.shards.len(),
+            capacity_bytes: self.byte_capacity(),
+            budget_bytes: self.byte_budget(),
             protected_entries: 0,
             hit_seconds: Histogram::stage().snapshot(),
         };
@@ -266,6 +352,67 @@ impl<K: Hash + Eq + Clone, V: Clone> ShardedLru<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Entries large against a shard's share: a cut frees about the
+    /// excess, not a whole entry per shard.
+    #[test]
+    fn a_cut_frees_about_the_excess_with_large_entries() {
+        let c: ShardedLru<u32, u32> = ShardedLru::new(1 << 16, 64 * 4000);
+        for i in 0..300u32 {
+            c.insert(i, i, 1_500 + (i as usize * 37) % 1_000);
+        }
+        let held = c.bytes();
+        assert!(held > 150_000, "{held}");
+        let freed = c.set_byte_budget(held - 50_000);
+        assert!((50_000..50_000 + 2_500).contains(&freed), "{freed}");
+        assert_eq!(c.bytes(), held - freed);
+    }
+
+    #[test]
+    fn the_byte_budget_shrinks_and_regrows() {
+        let c: ShardedLru<u32, u32> = ShardedLru::new(64 * 100, 64 * 1000);
+        for i in 0..20_000u32 {
+            c.insert(i, i, 10);
+        }
+        // Some keys hit twice: protected, so they outlive the shrink.
+        let hot: Vec<u32> = (19_000..20_000).filter(|k| c.get(k).is_some()).collect();
+        for k in &hot {
+            c.get(k);
+        }
+        let before = c.stats();
+        assert_eq!(before.budget_bytes, 64_000);
+        assert_eq!(before.capacity_bytes, 64_000);
+        assert_eq!(before.bytes, c.bytes());
+        // Shrink to a quarter: exactly the bytes over the budget leave.
+        let freed = c.set_byte_budget(16_000);
+        let after = c.stats();
+        assert_eq!(after.budget_bytes, 16_000);
+        assert_eq!(before.bytes - after.bytes, freed);
+        assert!(after.bytes <= 16_000, "{after:?}");
+        assert_eq!(after.evictions - before.evictions, (freed / 10) as u64);
+        assert!(16_000 - after.bytes < 10, "no more than one entry beyond the excess");
+        // Probationary entries went first: the hot keys mostly survive.
+        let kept = hot.iter().filter(|k| c.get(k).is_some()).count();
+        assert!(kept * 2 >= hot.len().min(1_600), "{kept} of {}", hot.len());
+        // Inserts stay within the lowered budget.
+        for i in 0..5_000u32 {
+            c.insert(100_000 + i, i, 10);
+        }
+        assert!(c.bytes() <= 16_000);
+        // Zero disables; entries larger than a shard's share are refused.
+        let held = c.bytes();
+        assert_eq!(c.set_byte_budget(0), held);
+        assert_eq!(c.bytes(), 0);
+        assert!(!c.enabled());
+        assert_eq!(c.insert(1, 1, 1), None);
+        // Raising is capped at the capacity, and the cache refills.
+        assert_eq!(c.set_byte_budget(1 << 30), 0);
+        assert_eq!(c.byte_budget(), 64_000);
+        for i in 0..20_000u32 {
+            c.insert(i, i, 10);
+        }
+        assert!(c.bytes() > 32_000 && c.bytes() <= 64_000, "{}", c.bytes());
+    }
 
     #[test]
     fn hits_misses_and_lru_eviction_within_bounds() {

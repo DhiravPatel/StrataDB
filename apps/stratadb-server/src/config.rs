@@ -22,10 +22,10 @@
 //! max_concurrent_queries = 16
 //! max_query_timeout_ms = 60000
 //! max_query_rows = 100000
-//! scan_threads = 8          # shared scan worker pool (default: logical CPUs)
-//! net_threads = 8           # async network runtime (default: logical CPUs)
+//! scan_threads = 8          # shared scan worker pool (default: effective CPUs)
+//! net_threads = 8           # async network runtime (default: effective CPUs)
 //! blocking_threads = 24     # blocking request workers (default: rest of the budget)
-//! # net + scan + blocking + 4 must not exceed 2 x logical CPUs + 32
+//! # net + scan + blocking + 6 must not exceed 2 x effective CPUs + 32
 //!
 //! [storage]
 //! memtable_max_bytes = 67108864
@@ -159,6 +159,14 @@ pub struct MemorySection {
     /// Warn when untracked resident memory exceeds this share of RSS
     /// (0.01..=1; default 0.10).
     pub untracked_warn_ratio: Option<f64>,
+    /// Share of the cache region the evictable caches keep under memory
+    /// pressure (0..=1; default 0.25). The rest is lent to queries, ingest
+    /// and merges when they need it (ADR-0058).
+    pub cache_min_ratio: Option<f64>,
+    /// Shrink caches to their minimum when the cgroup's memory use reaches
+    /// this share of `memory.high` (or `memory.max`) (0.5..=0.99; default
+    /// 0.90).
+    pub memory_pressure_watermark: Option<f64>,
 }
 
 /// `[observability]` — `system.query_log` (spec `obs.query_log*`).
@@ -232,9 +240,10 @@ pub struct LimitsSection {
     pub result_cache_bytes: Option<usize>,
     pub max_query_timeout_ms: Option<u64>,
     pub max_query_rows: Option<usize>,
-    /// Threads of the shared scan worker pool (1..=256; default: logical CPUs).
+    /// Threads of the shared scan worker pool (1..=256; default: effective
+    /// CPUs, i.e. the cgroup quota rounded down and the cpuset applied).
     pub scan_threads: Option<usize>,
-    /// Async runtime threads (default: logical CPUs).
+    /// Async runtime threads (default: effective CPUs).
     pub net_threads: Option<usize>,
     /// Blocking request workers (default: the rest of the thread budget, up
     /// to one per admitted ingest + query request).
@@ -749,6 +758,10 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
             .memory_wait_timeout_ms
             .map_or(d.wait_timeout, Duration::from_millis),
         untracked_warn_ratio: m.untracked_warn_ratio.unwrap_or(d.untracked_warn_ratio),
+        cache_min_ratio: m.cache_min_ratio.unwrap_or(d.cache_min_ratio),
+        pressure_watermark: m
+            .memory_pressure_watermark
+            .unwrap_or(d.pressure_watermark),
     };
     memory.validate()?;
     Ok(Resolved {
@@ -831,6 +844,8 @@ impl Resolved {
                 "max_query_memory_bytes": self.memory.max_query_memory_bytes,
                 "memory_wait_timeout_ms": self.memory.wait_timeout.as_millis() as u64,
                 "untracked_warn_ratio": self.memory.untracked_warn_ratio,
+                "cache_min_ratio": self.memory.cache_min_ratio,
+                "memory_pressure_watermark": self.memory.pressure_watermark,
             },
             "observability": {
                 "query_log": self.query_log.enabled,
@@ -1045,12 +1060,15 @@ mod tests {
         let x = r(&format!(
             "{base}[memory]\nmax_server_memory_bytes = 2147483648\ningest_memory_ratio = 0.2\n\
              max_query_memory_bytes = 134217728\nmemory_wait_timeout_ms = 500\n\
+             cache_min_ratio = 0.5\nmemory_pressure_watermark = 0.8\n\
              [quotas]\ndefault_query_memory_bytes = 1000000\n[quotas.tenants.acme]\nquery_memory_bytes = 5000000\n"
         ))
         .unwrap();
         assert_eq!(x.memory.max_server_memory_bytes, Some(2 << 30));
         assert_eq!(x.memory.ingest_ratio, 0.2);
         assert_eq!(x.memory.wait_timeout, Duration::from_millis(500));
+        assert_eq!(x.memory.cache_min_ratio, 0.5);
+        assert_eq!(x.memory.pressure_watermark, 0.8);
         let acme = stratadb_common::TenantId::new("acme").unwrap();
         let other = stratadb_common::TenantId::new("other").unwrap();
         assert_eq!(
@@ -1065,6 +1083,8 @@ mod tests {
             "cache_memory_ratio = 0.7\ningest_memory_ratio = 0.3",
             "max_query_memory_bytes = 1000",
             "max_server_memory_ratio = 1.5",
+            "cache_min_ratio = 2",
+            "memory_pressure_watermark = 0.2",
             "unknown_memory_knob = 1",
         ] {
             assert!(r(&format!("{base}[memory]\n{bad}\n")).is_err(), "{bad}");

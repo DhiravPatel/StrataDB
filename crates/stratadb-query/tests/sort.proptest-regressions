@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 156bc705879a67861b9984cde2a480e10ac060130ebc19a0fe6eac4211c274d6 # shrinks to cols = [0], desc = [false, false, false], limit = None
+cc 36d0a1caa4de098e1d7429736ce52525357e75c1ef1be7e0ade375a9da1229d5 # shrinks to cols = [0], desc = [false, false, false], limit = Some(1)

@@ -1424,6 +1424,17 @@ impl Engine {
         self.shared.snapshots()
     }
 
+/// The decoded column cache as an evictable cache, for the process's
+    /// elastic cache pool (STRATA-SYS-05-008); `None` when disabled.
+    pub fn column_cache_reclaimable(
+        &self,
+    ) -> Option<Arc<dyn stratadb_common::cachepool::Reclaimable>> {
+        self.shared
+            .column_cache
+            .as_ref()
+            .map(|c| Arc::clone(c) as Arc<dyn stratadb_common::cachepool::Reclaimable>)
+    }
+
     pub fn stats(&self) -> EngineStats {
         self.shared.stats()
     }

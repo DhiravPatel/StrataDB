@@ -20,7 +20,11 @@
 //! - **AIMD.** Every interval, if interactive p95 latency is above target
 //!   while CPU utilization is above 90%, batch slots shrink by one; when
 //!   latency is below target and utilization is below 70%, they grow by one
-//!   back towards the configured value.
+//!   back towards the configured value. Utilization is process CPU time
+//!   over the effective CPU capacity (a fractional cgroup quota counts as
+//!   such), and an interval in which the cgroup's CPU quota throttled the
+//!   process counts as fully utilized (`cpu.stat` `nr_throttled`,
+//!   STRATA-SYS-02-028).
 //!
 //! The controller holds one mutex. Nothing under it does I/O: pressure
 //! readings are taken outside it and stored.
@@ -30,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use stratadb_common::cgroup::CpuStat;
 use stratadb_common::memory::MemoryTracker;
 use stratadb_common::metrics::Histogram;
 use stratadb_common::workload::{ClassCell, Classifier, FairQueue, WorkClass};
@@ -249,6 +254,10 @@ struct Core {
     arrival_rate: [f64; 6],
     utilization: f64,
     adjustments: u64,
+    /// `cpu.stat` at the last tick (cgroup v2 with the cpu controller).
+    last_cpu_stat: Option<CpuStat>,
+    /// Controller intervals in which the CPU quota throttled the process.
+    throttled_intervals: u64,
 }
 
 /// The admission controller.
@@ -258,7 +267,8 @@ pub struct Admission {
     memory: Option<Arc<MemoryTracker>>,
     next_id: AtomicU64,
     wait_seconds: Vec<Histogram>,
-    cpus: usize,
+    /// Effective CPU capacity in CPUs (fractional quota included).
+    cpus: f64,
 }
 
 impl std::fmt::Debug for Admission {
@@ -360,6 +370,9 @@ pub struct WorkloadReport {
     pub queued: usize,
     pub queue_max: usize,
     pub cpu_utilization: f64,
+    /// Controller intervals in which the cgroup CPU quota throttled the
+    /// process (counted as fully utilized).
+    pub cpu_throttled_intervals_total: u64,
     pub batch_adjustments_total: u64,
     pub pressure_cpu_some_avg10: Option<f64>,
     pub pressure_memory_full_avg10: Option<f64>,
@@ -389,6 +402,8 @@ impl Admission {
                 arrival_rate: [0.0; 6],
                 utilization: 0.0,
                 adjustments: 0,
+                last_cpu_stat: stratadb_common::cgroup::cpu_stat(),
+                throttled_intervals: 0,
             }),
             s,
             memory,
@@ -397,7 +412,7 @@ impl Admission {
                 .iter()
                 .map(|_| Histogram::latency())
                 .collect(),
-            cpus: stratadb_common::threads::logical_cpus().max(1),
+            cpus: stratadb_common::cgroup::cpu_plan().capacity(),
         })
     }
 
@@ -652,6 +667,7 @@ impl Admission {
     /// batch slots (AIMD), update rates, demote, dispatch.
     pub fn tick(&self) {
         let pressure = Pressure::read(); // file reads outside the lock
+        let cpu_stat = stratadb_common::cgroup::cpu_stat();
         let cpu_now = stratadb_common::cpu::process_cpu_time();
         let mut c = lock(&self.core);
         let now = Instant::now();
@@ -659,9 +675,17 @@ impl Admission {
         if wall.is_zero() {
             return;
         }
-        let util = (cpu_now.saturating_sub(c.last_cpu).as_secs_f64()
-            / (wall.as_secs_f64() * self.cpus as f64))
-            .min(1.0);
+        let (util, throttled) = tick_utilization(
+            cpu_now.saturating_sub(c.last_cpu),
+            wall,
+            self.cpus,
+            c.last_cpu_stat.as_ref(),
+            cpu_stat.as_ref(),
+        );
+        if throttled {
+            c.throttled_intervals += 1;
+        }
+        c.last_cpu_stat = cpu_stat;
         let p95 = p95(&mut c.window);
         self.adjust(&mut c, p95, util);
         for k in WorkClass::ALL {
@@ -760,6 +784,7 @@ impl Admission {
             queued: c.queue.len(),
             queue_max: self.s.queue_max,
             cpu_utilization: c.utilization,
+            cpu_throttled_intervals_total: c.throttled_intervals,
             batch_adjustments_total: c.adjustments,
             pressure_cpu_some_avg10: c.pressure.cpu_some,
             pressure_memory_full_avg10: c.pressure.memory_full,
@@ -858,6 +883,17 @@ impl Admission {
                 c.class, c.cpu_seconds_total
             );
         }
+        fam(
+            out,
+            "cpu_throttled_intervals_total",
+            "counter",
+            "Controller intervals in which the cgroup CPU quota throttled the process (treated as CPU-saturated).",
+        );
+        let _ = writeln!(
+            out,
+            "strata_workload_cpu_throttled_intervals_total {}",
+            r.cpu_throttled_intervals_total
+        );
         let _ = writeln!(out, "# HELP strata_workload_queue_wait_seconds Time queries waited for a slot.\n# TYPE strata_workload_queue_wait_seconds histogram");
         for k in WorkClass::QUERY {
             self.wait_seconds[k.index()].snapshot().render(
@@ -869,6 +905,35 @@ impl Admission {
             );
         }
     }
+}
+
+/// CPU utilization over one controller interval, and whether the cgroup's
+/// CPU quota throttled the process in it. Utilization is process CPU time
+/// over `wall × capacity` (capped at 1). A throttled interval counts as 1:
+/// the quota, not the host, is the limit, and the process may be stalled
+/// waiting for its next period while its own CPU time looks moderate
+/// (STRATA-SYS-02-028).
+pub fn tick_utilization(
+    cpu: Duration,
+    wall: Duration,
+    capacity: f64,
+    prev: Option<&CpuStat>,
+    now: Option<&CpuStat>,
+) -> (f64, bool) {
+    let throttled = match (
+        prev.and_then(|s| s.nr_throttled),
+        now.and_then(|s| s.nr_throttled),
+    ) {
+        (Some(a), Some(b)) => b > a,
+        _ => false,
+    };
+    let denom = wall.as_secs_f64() * capacity.max(f64::MIN_POSITIVE);
+    let util = if denom > 0.0 {
+        (cpu.as_secs_f64() / denom).min(1.0)
+    } else {
+        0.0
+    };
+    (if throttled { 1.0 } else { util }, throttled)
 }
 
 /// p95 of the window (sorted in place); `None` when empty.
@@ -1089,6 +1154,66 @@ mod tests {
         assert_eq!((r.classes[0].running, r.classes[1].running), (1, 1));
         drop((long, short));
         assert_eq!(a.stats().running, 0);
+    }
+
+    #[test]
+    fn throttling_counts_as_saturation() {
+        let st = |n: u64| CpuStat {
+            nr_throttled: Some(n),
+            ..CpuStat::default()
+        };
+        let sec = Duration::from_secs(1);
+        // 1.75 CPU-seconds in 1 s on a 3.5-CPU quota: half utilized.
+        let (u, t) = tick_utilization(Duration::from_millis(1750), sec, 3.5, None, None);
+        assert!((u - 0.5).abs() < 1e-12 && !t);
+        // The same, against a whole-CPU count of 3, reads higher: the
+        // fractional quota is the capacity.
+        let (u3, _) = tick_utilization(Duration::from_millis(1750), sec, 3.0, None, None);
+        assert!(u3 > u);
+        // Throttled in the interval: saturated whatever the CPU time.
+        let (u, t) = tick_utilization(
+            Duration::from_millis(100),
+            sec,
+            3.5,
+            Some(&st(4)),
+            Some(&st(5)),
+        );
+        assert_eq!((u, t), (1.0, true));
+        // No new throttled periods, or no cpu controller: CPU time decides.
+        let (u, t) = tick_utilization(
+            Duration::from_millis(350),
+            sec,
+            3.5,
+            Some(&st(5)),
+            Some(&st(5)),
+        );
+        assert!((u - 0.1).abs() < 1e-12 && !t);
+        let none = CpuStat::default();
+        assert!(!tick_utilization(sec, sec, 1.0, Some(&none), Some(&none)).1);
+        assert!(!tick_utilization(sec, sec, 1.0, None, Some(&st(9))).1);
+        // Capped at 1, and a zero interval reads 0.
+        assert_eq!(tick_utilization(sec * 9, sec, 2.0, None, None).0, 1.0);
+        assert_eq!(
+            tick_utilization(sec, Duration::ZERO, 2.0, None, None).0,
+            0.0
+        );
+        // A throttled interval drives AIMD like a saturated host.
+        let s = WorkloadSettings {
+            batch_slots: Some(4),
+            batch_slots_min: 2,
+            ..settings()
+        };
+        let a = Admission::new(16, s, None);
+        let slow = Some(Duration::from_secs(1));
+        assert_eq!(a.adjust_for_test(slow, u), 4, "10% utilized: hold");
+        let (u, _) = tick_utilization(
+            Duration::from_millis(100),
+            sec,
+            3.5,
+            Some(&st(1)),
+            Some(&st(2)),
+        );
+        assert_eq!(a.adjust_for_test(slow, u), 3, "throttled: shrink");
     }
 
     #[test]

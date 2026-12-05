@@ -207,6 +207,37 @@ fn serve(r: Resolved) -> Result<()> {
             .unwrap_or_else(|| "unknown".into()),
         "host (run `strata doctor host` for the readiness report)"
     );
+    // Effective limits (STRATA-SYS-02-027/028): pools are sized from the
+    // cgroup v2 CPU quota and cpuset, the memory budget from memory.max /
+    // memory.high, not from host totals.
+    {
+        let cg = stratadb_common::cgroup::limits();
+        let cpu = stratadb_common::cgroup::cpu_plan();
+        tracing::info!(
+            component = "server",
+            cgroup = cg.dir.as_deref().unwrap_or("none"),
+            host_cpus = cpu.host,
+            effective_cpus = cpu.effective,
+            cpu_source = cpu.source,
+            cpu_quota = cpu.quota,
+            cpuset_cpus = cpu.cpuset,
+            memory_max = cg.memory_max,
+            memory_high = cg.memory_high,
+            io_max_devices = cg.io_max.len(),
+            "effective resource limits"
+        );
+        for l in &cg.io_max {
+            tracing::info!(
+                component = "server",
+                device = %l.device,
+                rbps = l.rbps,
+                wbps = l.wbps,
+                riops = l.riops,
+                wiops = l.wiops,
+                "cgroup io.max limit (reported; no engine pool is sized from it)"
+            );
+        }
+    }
     // File descriptors (STRATA-SYS-02-036/037): raise the soft limit to the
     // hard limit, then size the segment file cache (half of it by default).
     match stratadb_common::io::raise_nofile_limit() {
@@ -238,7 +269,7 @@ fn serve(r: Resolved) -> Result<()> {
     stratadb_query::configure_scan_pool(plan.scan)?;
     tracing::info!(
         component = "server",
-        logical_cpus = plan.logical_cpus,
+        cpus = plan.cpus,
         budget = plan.budget,
         net = plan.net,
         scan = plan.scan,
@@ -292,11 +323,17 @@ fn serve(r: Resolved) -> Result<()> {
         cache = mplan.cache,
         background = mplan.background,
         query_pool = mplan.query,
+        query_pool_elastic = mplan.query_elastic,
+        cache_min = mplan.cache_min,
         per_query = mplan.per_query,
         "memory budget"
     );
     life.recovering();
     let engine = Arc::new(Engine::open(eopts.clone())?);
+    // Evictable caches shrink before queries fail (ADR-0058).
+    if let Some(c) = engine.column_cache_reclaimable() {
+        mem.register_cache("column", &c);
+    }
     life.warming();
     let query_log = if r.query_log.enabled {
         let q = stratadb_server::query_log::QueryLog::open(&r.data_dir, &eopts, &r.query_log)?;
@@ -307,6 +344,9 @@ fn serve(r: Resolved) -> Result<()> {
             retention_days = r.query_log.retention.as_secs() / 86_400,
             "system.query_log enabled"
         );
+        if let Some(c) = q.engine().column_cache_reclaimable() {
+            mem.register_cache("query_log_column", &c);
+        }
         Some(Arc::new(q))
     } else {
         None
@@ -366,6 +406,24 @@ fn serve(r: Resolved) -> Result<()> {
                     if let Some(e) = e.upgrade() {
                         l.tick(&e, std::time::Instant::now());
                     }
+                })
+                .await;
+            }
+        });
+        // Memory pressure (STRATA-SYS-02-029, ADR-0058): every second, read
+        // the cgroup's memory.current and memory PSI; near memory.high the
+        // caches shrink to their minimum before the kernel throttles.
+        let pressure_mem = Arc::clone(&mem);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let m = Arc::clone(&pressure_mem);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let limit = stratadb_common::cgroup::limits()
+                        .memory_limit()
+                        .map(|l| l.0);
+                    m.pressure_tick(stratadb_common::cgroup::memory_use(), limit);
                 })
                 .await;
             }

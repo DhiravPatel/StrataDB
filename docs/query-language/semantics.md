@@ -61,8 +61,36 @@ standard error ≈ 1.6%, never below 257). State: at most 2 KiB exact or 4 KiB
 of registers per group, charged to the query's memory limit. Results do not
 depend on parallelism, caches or compaction. `stats.distinct_estimated`
 counts the results that are estimates, and EXPLAIN states the algorithm.
-Column arguments of `count` and `approx_count_distinct` are read in place
-(ADR-0051): faster, and never different in result. No
+`approx_quantile(e, q)` (ADR-0056) returns the `q` quantile of the numeric
+values of `e`, as a float. `q` is a number literal from 0 to 1.
+- **Definition:** the exact answer is the value at 0-based position
+  ⌊q·(n − 1)⌋ of the `n` values in ascending order, with no interpolation.
+  So `q = 0` is the minimum, `q = 1` the maximum, and the median of an even
+  count is the lower middle value.
+- **Inputs:**
+  - integers, unsigned integers and floats mix, compared as `f64`;
+  - null, missing and NaN are skipped;
+  - ±∞ are values;
+  - strings, booleans and other types are an error;
+  - over no values the result is null.
+- **Accuracy:**
+  - **exact up to 256 values** per group;
+  - beyond that a DDSketch, within **1% relative error** of the exact
+    answer (zeros and infinities are exact).
+  - The bound holds unless one sign's values span more than about
+    5.6·10¹⁷ (2,048 bins). The smallest magnitudes then fold into one bin,
+    and `stats.quantile_folded` counts the results affected.
+- **State:** at most 2 KiB exact, or 32 KiB of bins (typically a few KiB)
+  per group and call, charged to the query's memory limit.
+- **Determinism:** results do not depend on parallelism, caches or
+  compaction.
+- **Reporting:** `stats.quantile_estimated` counts the results that are
+  estimates, and EXPLAIN states the algorithm.
+- **Several quantiles:** each call keeps its own state, so p50 and p99 of
+  one column keep two.
+
+Column arguments of every aggregate are read in place (ADR-0051/0052).
+This is faster, and never different in result or error. No
 exact aggregate is ever replaced by it; there is no `count(DISTINCT e)`.
 
 Every non-aggregate output must appear in

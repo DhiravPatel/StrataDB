@@ -113,8 +113,7 @@ Report `benchmarks/reports/2026-12-04-aggregate-arguments-in-place.md`:
 - **Memory:** a dictionary column's hash cache is transient query memory:
   16 bytes per dictionary entry per hashed argument.
 - **Not done:**
-  - **`sum`/`avg`/`min`/`max`:** still evaluated per row. Their numeric
-    columns do not allocate, but a typed numeric argument source could
-    remove the `Value` construction too;
+  - **`sum`/`avg`/`min`/`max`:** since read in place too (ADR-0052,
+    1.7–3.9×);
   - **Updates over the selection vector:** updates still run per row,
     inside the row loop.

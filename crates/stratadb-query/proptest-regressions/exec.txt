@@ -1,0 +1,14 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 105c592d79ef8a60a51ffa43b0f8f704ca1188a812f24bb90330ccb2d78be8b8 # shrinks to e = Not(Cmp(Literal(String("B%")), Lt, Column(Service))), rows = [(57, 0, 0, false)]
+cc 6d2c043eafeabd1691d6c78e5d0bafff971aa0b383f71657b8e8d39573547abc # shrinks to e = IsMissing { expr: Column(Service), negated: false }, rows = [(89, 0, 0, false)]
+cc 37ec5b54f6523b56f58333d60bca55704497b93d08dcae501124cf892be47d80 # shrinks to e = IsMissing { expr: TimeBucket { width_ns: 1, expr: Column(SeverityText) }, negated: false }, rows = [(0, 0, 0, false)]
+cc 66aaf2ba416347860fca1010487952fffeb4e7d622143bc5426a2ac63da83898 # shrinks to e = Column(TenantId), rows = [(0, 0, 0, false)]
+cc 79a1d2e31ad7d62d6164f0aca49538b39f1af97c5947f3e032fe9df44bcd9f18 # shrinks to e = IsMissing { expr: Or(Column(Attr("s")), Column(EventTime)), negated: false }, rows = [(85, 0, 0, false)]
+cc d3852eedf63e06061d70867ece72e4be80f2b632fef90073af11090b9122e147 # shrinks to e = Column(Severity), rows = [(0, 0, 157, false)]
+cc 924731fe20f0847429e413fb70d1283c57bd7c4b31294652f5c8e17c080e4755 # shrinks to e = Like { expr: And(Column(Body), Column(EventTime)), pattern: "a%", negated: false, case_insensitive: false }, rows = [(0, 53, 0, false)]
+cc bba77800385270248da1edb5fa9f37d2298f9174c15620b3c8da66b057f59a34 # shrinks to e = Column(Attr("m")), rows = [(0, 0, 193, false)]

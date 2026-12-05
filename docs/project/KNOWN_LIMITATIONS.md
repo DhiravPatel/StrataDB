@@ -102,9 +102,11 @@
   - **Speed:** arguments are read in place and dictionary entries are
     hashed once per batch (ADR-0051), but updates still run per row, not
     over a selection vector.
-  - **Other aggregates:** `sum`/`avg`/`min`/`max` still evaluate their
-    argument per row; only `count(x)` and `approx_count_distinct(x)` read
-    it in place.
+  - **Computed arguments:** aggregates over columns read them in place
+    (ADR-0051/0052). Computed arguments (`time_bucket(...)`, comparisons)
+    still evaluate per row, on borrowed operands since ADR-0053. Computed
+    group keys still encode from an owned value. Top-k sort keys are read
+    in place for the bound test (ADR-0054); kept rows still copy theirs.
   - **Missing alternatives:**
     - no exact `count(DISTINCT x)`;
     - no quantile or heavy-hitter sketches;
@@ -112,9 +114,30 @@
   - **Not from metadata:** never answered from segment metadata.
 - Cardinality estimation (ADR-0049):
   - **Consumers:** estimates are reported (EXPLAIN, stats, query log,
-    metrics) and seed the filter's initial conjunct order. Nothing else
-    uses them yet: no hash-table presizing, no memory admission by
-    `est_groups`, and no joins to order.
+    metrics), seed the filter's initial conjunct order, and size group
+    tables (ADR-0055). There is no memory admission by `est_groups`, and no
+    joins to order.
+- `approx_quantile` (ADR-0056):
+  - **Accuracy:** exact up to 256 values per group, then within 1%
+    relative error. That bound is lost for the smallest magnitudes when
+    one sign's values span more than about 5.6·10¹⁷; `stats.quantile_folded`
+    counts those results.
+  - **Definition:** no interpolation: the lower position ⌊q·(n − 1)⌋.
+  - **Inputs:** numbers only. Timestamps are rejected; store durations as
+    numbers.
+  - **Memory:** each call keeps its own state (p50 + p99 of one column =
+    two states), up to 32 KiB each.
+  - **Speed:** updates are per row, not batch-vectorized.
+  - **Missing:** no `topK` / heavy-hitter sketch.
+- Group-table presizing (ADR-0055):
+  - **Merge destination:** with workers, the table that partials merge
+    into still grows by doubling. Presizing it before the scan raised the
+    peak by 16–56%.
+  - **Key arena:** not reserved.
+  - **High estimates:** an estimate far above the truth can waste up to ⅛
+    of the query limit per table.
+  - **Speed:** the query-level CPU gain is small (0.93–1.20×, within this
+    machine's noise). The table build itself is about 1.8× faster.
   - **Not estimated:** `LIKE` (fixed 0.1), comparisons between two
     columns, string ranges, and keys beyond the 64 most frequent attribute
     and resource keys per segment. Group keys other than columns,
@@ -224,6 +247,17 @@
   they give false verdicts: the A/A test found 9 of 27. CI runs only the
   smoke scenario until a dedicated runner exists. The ledger records CPU ns,
   not cycles.
+- Effective cgroup limits (ADR-0057):
+  - **Read once:** CPU and memory limits are read at startup. After a
+    container's limits change, restart the server; only throttling is
+    read live.
+  - **`io.max`:** reported, but nothing is sized from it.
+  - **cgroup v1:** only the memory limit is read; v1 CPU quotas are applied
+    only through std's `available_parallelism`, with no throttling metric.
+  - **PSI:** averages are read each admission tick; there are no `poll()`
+    triggers (SYS-02-030).
+  - **Doctor:** `strata doctor host` reads the cgroup of the doctor process,
+    not of a running server.
 - `strata doctor host` reports but never enforces. The server still starts
   on NFS/overlay data directories (no `allow_unsafe_fs` production mode).
   NIC/IRQ placement, NVMe power-loss protection and C-states are not

@@ -186,6 +186,15 @@ async fn tenant_quotas_regions_and_visibility() {
     assert_eq!(st, 200, "{b}");
     let m: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(m["plan"]["budget"], 1u64 << 30);
+    // The elastic cache pool and the pressure reading (ADR-0058).
+    let cache_min = m["plan"]["cache_min"].as_u64().unwrap();
+    assert_eq!(m["cache_pool"]["stats"]["min_bytes"].as_u64(), Some(cache_min));
+    assert_eq!(
+        m["plan"]["query_elastic"].as_u64().unwrap(),
+        m["plan"]["query"].as_u64().unwrap() + m["plan"]["cache"].as_u64().unwrap() - cache_min
+    );
+    assert!(m["cache_pool"]["caches"].is_array());
+    assert_eq!(m["pressure"]["under_pressure"], false);
     let regions: Vec<&str> = m["tree"]["children"]
         .as_array()
         .unwrap()
@@ -234,6 +243,9 @@ async fn tenant_quotas_regions_and_visibility() {
         "strata_memory_budget_bytes 1073741824",
         "strata_memory_resident_bytes ",
         "strata_memory_untracked_bytes ",
+        "strata_cache_pool_bytes{kind=\"min\"} ",
+        "strata_cache_pool_shrinks_total{reason=\"demand\"} ",
+        "strata_memory_pressure 0",
     ] {
         assert!(text.contains(series), "missing {series}");
     }

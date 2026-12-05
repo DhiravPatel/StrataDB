@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8ce602ae0d784257ac02b21a2a29ad750453ca9fec7a765e9fd6b73413d82fc8 # shrinks to dict_len = 0, rows = [(0, 86, false)]
+cc b35469f573e0754332d4b1491345f0f7c004b2e3eb0300ac2f2fd8403b6179d9 # shrinks to dict_len = 1, rows = [(1534718005, 0, false)]

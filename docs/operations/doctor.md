@@ -87,7 +87,7 @@ Summary: 1 FAIL, 3 WARN. Production readiness: NOT READY (fix FAIL items)
 | memory | transparent huge pages `madvise` (warn on `always`), defrag, swap devices | — |
 | sysctl | the 27 values of the VIII.2.2 baseline (`packaging/sysctl.d/90-stratadb.conf`), plus busy-poll as info | `vm.swappiness` > 10 |
 | cpu | cpufreq governor `performance`, SMT and turbo state (info, recorded by benchmarks), clocksource `tsc`/`arch_sys_counter` (warn on `hpet`/`acpi_pm`) | — |
-| limits | `RLIMIT_NOFILE` ≥ 1,048,576 (warn ≥ 65,536), `RLIMIT_NPROC`, `RLIMIT_CORE`; cgroup v2 `cpu.max`, `memory.max`, `memory.high`, cpuset (info) | `RLIMIT_NOFILE` < 65,536 |
+| limits | `RLIMIT_NOFILE` ≥ 1,048,576 (warn ≥ 65,536), `RLIMIT_NPROC`, `RLIMIT_CORE`; cgroup v2 `cpu.max`, cpuset, `memory.max`, `memory.high`, `io.max` of the cgroup and its ancestors, and the effective CPU count the server would size its pools from (info) | `RLIMIT_NOFILE` < 65,536 |
 | storage (with `--data-dir`) | filesystem `xfs`/`ext4`; mount options `noatime`, no `discard`, ext4 `data=ordered`; device rotational, I/O scheduler `none`, `read_ahead_kb` ≤ 512, volatile write cache (info; power-loss protection is shown as unknown) | NFS/SMB/FUSE/overlay/9p filesystem (STRATA-SYS-02-022); `nobarrier` |
 
 **Platforms.** The checks target Linux production hosts. Elsewhere (for

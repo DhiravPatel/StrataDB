@@ -887,29 +887,39 @@ pub fn run(host: &Host, data_dir: Option<&Path>) -> Report {
         );
     }
 
-    // --- cgroup v2 (STRATA-SYS-02-027)
-    let cg = host.read("proc/self/cgroup").and_then(|c| {
-        c.lines()
-            .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
-    });
+    // --- cgroup v2 (STRATA-SYS-02-027/028): the limits the server sizes
+    // its pools and memory budget from (the cgroup and its ancestors).
+    let cg = host
+        .read("proc/self/cgroup")
+        .filter(|c| c.lines().any(|l| l.starts_with("0::")));
     match cg {
-        Some(path) => {
-            let base = format!(
-                "sys/fs/cgroup{}",
-                if path == "/" { String::new() } else { path }
-            );
-            let get = |f: &str| host.read(&format!("{base}/{f}"));
-            let cpu = get("cpu.max").unwrap_or_else(|| "max".into());
-            let mem = get("memory.max").unwrap_or_else(|| "max".into());
-            let high = get("memory.high").unwrap_or_else(|| "max".into());
-            let set = get("cpuset.cpus.effective").unwrap_or_else(|| "-".into());
+        Some(cg) => {
+            use stratadb_common::cgroup::{plan_cpus, Limits};
+            let l = Limits::read_from(&cg, |p| host.read(p));
+            let cpu = plan_cpus(stratadb_common::threads::logical_cpus(), &l);
+            let opt = |v: Option<u64>| v.map_or_else(|| "max".to_owned(), |v| v.to_string());
+            let quota = cpu
+                .quota
+                .map_or_else(|| "max".to_owned(), |q| format!("{q} CPUs"));
+            let set = cpu
+                .cpuset
+                .map_or_else(|| "-".to_owned(), |n| format!("{n} CPUs"));
             r.add(
                 "cgroup",
                 "limits",
                 Status::Info,
-                Some(format!("cpu.max={cpu} memory.max={mem} memory.high={high} cpuset={set}")),
+                Some(format!(
+                    "cpu.max={quota} cpuset={set} memory.max={} memory.high={} io.max={} device(s); \
+                     effective CPUs {} ({})",
+                    opt(l.memory_max),
+                    opt(l.memory_high),
+                    l.io_max.len(),
+                    cpu.effective,
+                    cpu.source
+                )),
                 None,
-                "size scan_threads / net_threads / blocking_threads and the memory budget to these limits",
+                "the server sizes scan, net and blocking threads from the effective CPUs \
+                 (floor of cpu.max) and the memory budget from min(memory.max, memory.high)",
             );
         }
         None => r.add(
@@ -1180,6 +1190,12 @@ mod tests {
             "sys/fs/cgroup/system.slice/stratadb.service/memory.max",
             "17179869184",
         );
+        put(root, "sys/fs/cgroup/system.slice/cpu.max", "250000 100000");
+        put(
+            root,
+            "sys/fs/cgroup/system.slice/stratadb.service/memory.high",
+            "12884901888",
+        );
         put(root, "proc/swaps", "Filename Type Size Used Priority");
         put(root, "proc/self/mounts", "/dev/nvme0n1p2 / ext4 rw,noatime 0 0\n/dev/nvme1n1 /data xfs rw,noatime,inode64,logbufs=8,logbsize=256k 0 0");
         put(root, "sys/class/block/nvme1n1/queue/rotational", "0");
@@ -1233,6 +1249,23 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("[PASS] clocksource=tsc"), "{text}");
+        // The slice's 2.5-CPU quota is tighter than the service's 4.
+        let cg = r.checks.iter().find(|c| c.id == "cgroup").unwrap();
+        assert_eq!(cg.status, Status::Info);
+        let v = cg.value.as_deref().unwrap();
+        assert!(
+            v.starts_with("cpu.max=2.5 CPUs cpuset=- memory.max=17179869184 memory.high=12884901888 io.max=0 device(s); effective CPUs "),
+            "{v}"
+        );
+        let host = stratadb_common::threads::logical_cpus();
+        assert!(
+            v.ends_with(&format!(
+                "effective CPUs {} ({})",
+                host.min(2),
+                if host > 2 { "cgroup cpu.max" } else { "host" }
+            )),
+            "{v}"
+        );
     }
 
     #[test]

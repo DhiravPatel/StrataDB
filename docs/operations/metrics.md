@@ -56,7 +56,18 @@ and `strata doctor`.
 ## Threads (spec STRATA-SYS-03-014/015)
 | Series | Meaning |
 |--------|---------|
-| `strata_thread_budget` | `2 × logical_cpus + 32` |
+| `strata_thread_budget` | `2 × effective_cpus + 32` |
+| `strata_cpu_logical` | CPUs this process may run on (affinity) |
+| `strata_cpu_effective{source}` | CPUs the pools are sized from: `min(affinity, cpuset, floor(cpu.max))`; `source` is `host`, `cgroup cpu.max` or `cgroup cpuset` (ADR-0057) |
+| `strata_cgroup_cpu_quota` | cgroup v2 `cpu.max` in CPUs (only when a quota is set) |
+| `strata_cgroup_cpu_throttled_seconds_total` | time the cgroup's CPU quota throttled the process (`cpu.stat` `throttled_usec`; cgroup v2 with the cpu controller) |
+| `strata_cgroup_cpu_throttled_periods_total` / `strata_cgroup_cpu_periods_total` | quota periods throttled / with runnable work (`nr_throttled` / `nr_periods`) |
+| `strata_workload_cpu_throttled_intervals_total` | admission controller intervals counted as CPU-saturated because the quota throttled the process |
+
+A rising `strata_cgroup_cpu_throttled_seconds_total` means the quota, not
+the host, limits the server: queries wait for the next quota period. Raise
+the quota or lower `[limits] scan_threads`; AIMD already treats throttled
+intervals as saturation and shrinks batch slots.
 | `strata_threads{role}` | registered engine threads: `main`, `net` (`sx-net-NN`), `work` (`sx-work-NN`), `blk` (`sx-blk-NN`), `maint` (`sx-maint`) |
 | `strata_thread_cpu_seconds{role}` | CPU time of live threads, as last recorded by each thread (after a task or when parking) |
 | `strata_blocking_pool_workers` / `_max_workers` / `_busy` / `_queued` | blocking request pool: started threads (grow on demand), maximum, running and waiting jobs |
@@ -118,6 +129,19 @@ number of concurrent writers (ADR-0032).
 | `strata_memory_budget_bytes` | process budget (`max_server_memory`) |
 | `strata_memory_resident_bytes` | RSS at the last 10 s sample |
 | `strata_memory_untracked_bytes` | RSS not covered by tracked memory. Alert when it grows: untracked memory is what gets a process OOM-killed |
+| `strata_memory_limit_bytes{region="query"}` | the query pool's elastic limit: its own share plus the cache region above `cache_min` (ADR-0058) |
+| `strata_cache_pool_bytes{kind}` | evictable caches (column, partial, result; ADR-0058): `held`, current `budget`, `capacity`, and the `min` kept under pressure |
+| `strata_cache_pool_shrinks_total{reason}` | times the caches gave memory back: `demand` (a reservation failed at the process budget) or `pressure` (cgroup near its limit, or memory PSI) |
+| `strata_cache_pool_freed_bytes_total{reason}` | bytes evicted to give memory back |
+| `strata_memory_pressure` | 1 while under memory pressure (caches held at their minimum) |
+| `strata_cgroup_memory_current_bytes` | the cgroup's `memory.current` at the last 1 s pressure tick (cgroup v2 only) |
+
+A steadily rising `strata_cache_pool_shrinks_total{reason="demand"}` means
+queries, ingest and merges routinely need the caches' memory: hit rates
+drop while it happens. Raise the budget, lower `cache_memory_ratio`, or
+lower `max_query_memory_bytes`. `strata_memory_pressure` at 1 means the
+process is near its cgroup limit: raise the container's memory or lower
+`max_server_memory_ratio`.
 
 ## Query log (`system.query_log`)
 | Series | Meaning |

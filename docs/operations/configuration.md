@@ -22,7 +22,7 @@
 | `[workload] aging_ms` / `memory_floor_bytes` | — | 500 / 1 MiB | fair-queue aging (+1 priority step per interval waited); free query-pool memory required to admit a query |
 | `[workload] tenant_classes` | — | none | `{ tenant = "batch" }`: operator-assigned class per tenant (a request can only lower its class, never raise it) |
 | `[limits] plan_cache_entries` / `plan_cache_bytes` | — | 10000 / 64 MiB | plan cache bounds (0 disables): repeated query texts skip parse and plan |
-| `[limits] scan_threads` | — | logical CPUs | threads of the shared scan worker pool (1–256), fixed at startup; queries scan on their own thread plus pool tasks, never on threads of their own |
+| `[limits] scan_threads` | — | effective CPUs | threads of the shared scan worker pool (1–256), fixed at startup; queries scan on their own thread plus pool tasks, never on threads of their own |
 | `[storage] group_commit_max_delay_ms` | — | 2 | upper bound (0–100 ms) of the group-commit wait (durability `group_commit`) |
 | `[storage] group_commit_adaptive` | — | true | wait only when more writers are expected: no wait at low arrival rate; otherwise up to min(fsync latency, max delay), stopping when the group is complete (spec STRATA-SYS-07-004). `false` always waits the full delay |
 | `[storage] wal_format_version` | — | 3 | WAL format written: 3 (columnar, LZ4-compressed batch payloads; spec STRATA-SYS-07-002) or 2 (row payloads, readable by the previous release; use it for a rollback window, runbooks/upgrade.md) |
@@ -32,15 +32,33 @@
 | `[storage] column_cache_bytes` | — | 0 (off) | decoded segment column cache (SLRU, scan resistant), charged to the cache memory region and capped at it; useful when the same queries repeat over the same segments |
 | `[storage] old_segments_lifetime_s` | — | 480 | seconds a replaced segment file is kept after its last reader (0–86400; spec `old_parts_lifetime`); disk is freed that much later after compaction or retention |
 | `[storage] max_open_files` | — | 50% of the soft `RLIMIT_NOFILE` | segment files kept open (LRU; at least 16); cold files are closed and reopened on demand. The server first raises the soft limit to the hard limit |
-| `[limits] net_threads` | — | logical CPUs | async network runtime threads (`sx-net-NN`) |
+| `[limits] net_threads` | — | effective CPUs | async network runtime threads (`sx-net-NN`) |
 | `[limits] blocking_threads` | — | rest of the budget, at most ingest + query permits | maximum `sx-blk-NN` threads running commits, queries and admin operations (started on demand); at least 2 |
 
 **Thread budget (spec STRATA-SYS-03-014).** `net + scan + blocking + 6` (main,
 `sx-maint-00`, the query log's `sx-maint-01` and writer `sx-maint-02`, 2 reserved
 tokio blocking threads) must not exceed
-`2 × logical_cpus + 32`. The server refuses to start otherwise; the effective
+`2 × effective_cpus + 32`. The server refuses to start otherwise; the effective
 plan is printed at startup and by `strata-server config`, and live
 threads are listed at `GET /api/v1/admin/threads`.
+
+**Effective CPUs and memory (spec STRATA-SYS-02-027/028, ADR-0057).** Defaults
+are sized from the limits the server runs under, not from host totals:
+- **CPUs:** `min(affinity, cpuset.cpus.effective, floor(cpu.max))`, at
+  least 1. A container with `--cpus=3.5` on a 16-CPU host gets 3 scan
+  threads, 3 net threads, a budget of `2 × 3 + 32`, and a default query
+  parallelism of 3. The tightest `cpu.max` of the server's cgroup and its
+  ancestors applies (a slice's quota counts).
+- **Memory:** the budget's base is the smallest `memory.max` or
+  `memory.high` of the cgroup and its ancestors (then 0.80 of it). Above
+  `memory.high` the kernel throttles and reclaims, so the budget stays
+  below it.
+- **`io.max`:** read and reported (startup log, `GET /api/v1/admin/threads`,
+  `strata doctor host`); no engine pool is sized from it yet.
+
+Limits are read once at startup: restart the server after changing a
+container's CPU or memory limits. The startup line `effective resource limits`
+shows what was read.
 | `[limits] max_query_timeout_ms` / `max_query_rows` | — | 60 000 / 100 000 | per-request caps |
 | `[storage] memtable_max_bytes` | — | 64 MiB | flush threshold |
 | `[storage] wal_segment_max_bytes` | — | 64 MiB | |
@@ -54,9 +72,11 @@ threads are listed at `GET /api/v1/admin/threads`.
 | `[encryption] key_file` | `STRATADB_KEY_FILE`, `--key-file` | none | enables encryption at rest (ADR-0024, runbooks/encryption.md); restart required |
 | `[backup] dir` | `STRATADB_BACKUP_DIR` | none | enables HTTP backups |
 | `[security] insecure_allow_remote_without_tls` | flag | false | dev only |
-| `[memory] max_server_memory_bytes` / `max_server_memory_ratio` | — | 0.80 of the cgroup limit, or of physical memory | process memory budget; the bytes setting (at least 256 MiB) overrides the ratio (0.1–0.95) |
+| `[memory] max_server_memory_bytes` / `max_server_memory_ratio` | — | 0.80 of the cgroup limit (smallest `memory.max` / `memory.high`), or of physical memory | process memory budget; the bytes setting (at least 256 MiB) overrides the ratio (0.1–0.95) |
 | `[memory] ingest_memory_ratio` | — | 0.10 | memtables. A full region stalls writes until a flush frees memory, then refuses them, retryably and before the WAL append. `memtable_max_bytes` is capped at a quarter of it |
-| `[memory] cache_memory_ratio` | — | 0.30 | decoded index filters (tracked; not evictable yet) |
+| `[memory] cache_memory_ratio` | — | 0.30 | caches: decoded columns, partial aggregates and results (evictable), and index filters (not evictable) |
+| `[memory] cache_min_ratio` | — | 0.25 | share of the cache region the evictable caches keep under memory pressure (0–1). The rest is lent to queries, ingest and merges on demand: a reservation that does not fit the process budget shrinks the caches first (ADR-0058) |
+| `[memory] memory_pressure_watermark` | — | 0.90 | shrink the caches to their minimum when the cgroup's `memory.current` reaches this share of `min(memory.max, memory.high)` (0.5–0.99), or when memory PSI `some avg10` ≥ 10%; checked every second |
 | `[memory] merge_memory_ratio` | — | 0.10 | compaction and retention rewrites; compaction is postponed when it is full |
 | `[memory] max_query_memory_bytes` | — | min(10 GiB, query pool) | per-query limit (at least 64 MiB). The query pool is what remains after 2% control and the three shares above, and must be at least 10% |
 | `[memory] memory_wait_timeout_ms` | — | 0 | how long a query waits for memory before failing (0 = fail fast; at most 600 000) |

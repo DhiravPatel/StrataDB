@@ -141,6 +141,29 @@ impl PartialCache {
     }
 }
 
+/// Elastic budget (STRATA-SYS-05-008): the cache pool lowers it under
+/// memory pressure; evicted bytes are released to the cache's tracker.
+impl stratadb_common::cachepool::Reclaimable for PartialCache {
+    fn held_bytes(&self) -> u64 {
+        self.lru.bytes() as u64
+    }
+    fn capacity_bytes(&self) -> u64 {
+        self.lru.byte_capacity() as u64
+    }
+    fn budget_bytes(&self) -> u64 {
+        self.lru.byte_budget() as u64
+    }
+    fn set_budget(&self, bytes: u64) -> u64 {
+        let freed = self
+            .lru
+            .set_byte_budget(usize::try_from(bytes).unwrap_or(usize::MAX)) as u64;
+        if let Some(t) = &self.tracker {
+            t.release(freed);
+        }
+        freed
+    }
+}
+
 impl Drop for PartialCache {
     fn drop(&mut self) {
         if let Some(t) = &self.tracker {

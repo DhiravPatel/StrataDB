@@ -18,6 +18,7 @@ pub mod parser;
 pub mod partial_cache;
 pub mod plan;
 pub mod pool;
+mod quantile;
 pub mod result_cache;
 mod sort;
 mod vector;
@@ -34,5 +35,9 @@ pub use fingerprint::{fingerprint, Fingerprint};
 pub use partial_cache::PartialCache;
 pub use pool::{
     configure_scan_pool, scan_pool, tenant_key, ClassUsage, PoolStats, Step, Tag, Task,
+};
+pub use quantile::{
+    ALPHA as APPROX_QUANTILE_ALPHA, EXACT_MAX as APPROX_QUANTILE_EXACT_MAX,
+    MAX_BINS as APPROX_QUANTILE_MAX_BINS,
 };
 pub use result_cache::ResultCache;

@@ -318,7 +318,7 @@ fn type_rank(v: &Value) -> u8 {
         Value::Bool(_) => 0,
         Value::Int(_) | Value::UInt(_) | Value::Float(_) => 1,
         Value::Timestamp(_) => 2,
-        Value::String(_) => 3,
+        Value::String(_) => STRING_RANK,
         Value::Bytes(_) => 4,
         Value::List(_) => 5,
         Value::Map(_) => 6,
@@ -329,6 +329,11 @@ fn type_rank(v: &Value) -> u8 {
 /// Total order for ORDER BY: values by type rank then value; NaN after
 /// numbers; null, then missing, sort last ascending (first descending).
 pub fn sort_cmp(a: &Datum, b: &Datum) -> Ordering {
+    sort_cmp_vals(a.as_ref(), b.as_ref())
+}
+
+/// [`sort_cmp`] over borrowed values (`None` = missing); avoids cloning.
+pub fn sort_cmp_vals(a: Option<&Value>, b: Option<&Value>) -> Ordering {
     match (a, b) {
         (None, None) => Ordering::Equal,
         (None, _) => Ordering::Greater,
@@ -340,12 +345,12 @@ pub fn sort_cmp(a: &Datum, b: &Datum) -> Ordering {
             }
             match (x, y) {
                 (Value::List(_), Value::List(_)) | (Value::Map(_), Value::Map(_)) => {
-                    group_key_bytes(a).cmp(&group_key_bytes(b))
+                    value_key_bytes(x).cmp(&value_key_bytes(y))
                 }
                 _ => if is_num(x) && is_num(y) {
                     exact_num_cmp(x, y)
                 } else {
-                    compare(a, b)
+                    compare_ref(a, b)
                 }
                 .unwrap_or_else(|| {
                     // NaN or Null vs Null: order deterministically.
@@ -355,6 +360,27 @@ pub fn sort_cmp(a: &Datum, b: &Datum) -> Ordering {
             }
         }
     }
+}
+
+/// The sort rank of a string (see `type_rank`): strings sort after
+/// timestamps and before bytes.
+pub(crate) const STRING_RANK: u8 = 3;
+
+/// [`sort_cmp`] with a borrowed string on the left, ordered as
+/// `Value::String(a)` would be, without building one.
+pub(crate) fn sort_cmp_str(a: &str, b: Option<&Value>) -> Ordering {
+    match b {
+        None => Ordering::Less,
+        Some(Value::String(y)) => a.cmp(y.as_str()),
+        Some(y) => STRING_RANK.cmp(&type_rank(y)),
+    }
+}
+
+/// Canonical bytes of one value, as in [`group_key_bytes`].
+fn value_key_bytes(v: &Value) -> Vec<u8> {
+    let mut e = Encoder::new();
+    stratadb_schema::codec::encode_value(&mut e, v);
+    e.into_inner()
 }
 
 /// Exact numeric order for sorting: integers and floats compare as the

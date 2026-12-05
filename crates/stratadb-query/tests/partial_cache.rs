@@ -237,6 +237,20 @@ fn the_cache_is_bounded_and_charges_its_memory_region() {
     let little = Arc::new(PartialCache::new(1024, None));
     run(&e.snapshot(&a), sql, &opts(Some(&little), 4));
     assert_eq!(little.stats().entries, 0);
+    // Elastic budget (ADR-0058): a cut evicts and releases exactly what
+    // left; answers are unchanged; restoring the budget lets it refill.
+    use stratadb_common::cachepool::Reclaimable;
+    let expected = run(&e.snapshot(&a), sql, &opts(None, 4)).rows;
+    let held = cache.held_bytes();
+    assert_eq!(held, region.used());
+    let freed = cache.set_budget(0);
+    assert_eq!((freed, cache.held_bytes(), region.used()), (held, 0, 0));
+    assert_eq!(run(&e.snapshot(&a), sql, &opts(Some(&cache), 4)).rows, expected);
+    assert_eq!(cache.stats().entries, 0, "nothing cached at budget 0");
+    cache.set_budget(cache.capacity_bytes());
+    run(&e.snapshot(&a), sql, &opts(Some(&cache), 4));
+    assert_eq!(cache.stats().entries, 6);
+    assert_eq!(region.used(), cache.held_bytes());
     drop(cache);
     assert_eq!(region.used(), 0, "released when the cache drops");
 }

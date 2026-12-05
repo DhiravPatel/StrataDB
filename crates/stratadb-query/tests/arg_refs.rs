@@ -55,7 +55,14 @@ fn event(n: i64) -> Event {
     // Low cardinality (dictionary-encoded in segments), sometimes missing.
     ev.service = (!r.is_multiple_of(9)).then(|| format!("svc-{}", r % 6));
     // High cardinality, sometimes missing.
-    ev.trace_id = (!r.is_multiple_of(5)).then(|| format!("{:032x}", r % 5000));
+    // High cardinality, sometimes missing, sometimes empty (present).
+    ev.trace_id = (!r.is_multiple_of(5)).then(|| {
+        if r % 7 == 1 {
+            String::new()
+        } else {
+            format!("{:032x}", r % 5000)
+        }
+    });
     ev.severity = [Severity::Info, Severity::Warn, Severity::Error][(r % 3) as usize];
     ev.body = any_value(r >> 8);
     if let Some(v) = any_value(r >> 16) {
@@ -65,6 +72,13 @@ fn event(n: i64) -> Event {
         .insert("u".into(), Value::String(format!("u{}", (r >> 24) % 700)));
     ev.attributes
         .insert("g".into(), Value::Int((r >> 32) as i64 % 4));
+    // Numbers of all three kinds (sum/avg mix int and float).
+    let x = match (r >> 44) % 3 {
+        0 => Value::Int((r >> 48) as i64 % 1000 - 500),
+        1 => Value::UInt((r >> 48) % 1000),
+        _ => Value::Float(((r >> 48) % 1000) as f64 / 8.0),
+    };
+    ev.attributes.insert("x".into(), x);
     if !r.is_multiple_of(4) {
         ev.resource_attributes
             .insert("host".into(), Value::String(format!("h{}", (r >> 40) % 40)));
@@ -195,7 +209,10 @@ fn column_arguments_are_read_in_place() {
         // Evaluated: computed expressions, and other aggregates.
         ("SELECT count(attributes['g'] = 1) FROM logs", false),
         ("SELECT count(event_time) FROM logs", false),
-        ("SELECT min(service), count(*) FROM logs", false),
+        // Since ADR-0052, value aggregates too.
+        ("SELECT min(service), count(*) FROM logs", true),
+        ("SELECT sum(attributes['x']) FROM logs", true),
+        ("SELECT count(*) FROM logs WHERE attributes['g'] = 1", false),
     ] {
         let on = run(&e, sql, &opts(true));
         // One per batch: 4 segments and the memtable at least.
@@ -248,7 +265,8 @@ fn counts_match_the_data() {
     assert!(keys.len() < 256, "exact range");
 }
 
-/// A/B for the report (`benchmarks/reports/2026-12-04-aggregate-arguments-in-place.md`):
+/// A/B for the reports (`benchmarks/reports/2026-12-04-aggregate-arguments-in-place.md`,
+/// value aggregates in `2026-12-04-value-aggregates-in-place.md`):
 /// `cargo test --release -p stratadb-query --test arg_refs arg_refs_ab -- --ignored --nocapture`.
 /// 20 segments × 20,000 rows; each query alternates in place / reference,
 /// 9 rounds, median.
@@ -280,6 +298,7 @@ fn arg_refs_ab() {
                     Value::String(format!("u{}", (r >> 8) % 100_000)),
                 );
                 a.insert("id".into(), Value::Int(n));
+                a.insert("lat".into(), Value::Float((r % 10_000) as f64 / 7.0));
                 ev
             })
             .collect();
@@ -297,6 +316,15 @@ fn arg_refs_ab() {
         "SELECT count(body) FROM logs",
         "SELECT service, approx_count_distinct(attributes['user']) FROM logs GROUP BY service",
         "SELECT attributes['user'], count(*) FROM logs GROUP BY attributes['user']",
+        // Value aggregates (ADR-0052).
+        "SELECT sum(attributes['id']), avg(attributes['lat']) FROM logs",
+        "SELECT min(attributes['lat']), max(attributes['lat']) FROM logs",
+        "SELECT min(attributes['user']), max(attributes['user']) FROM logs",
+        "SELECT min(service), max(service) FROM logs",
+        "SELECT min(trace_id), max(trace_id) FROM logs",
+        "SELECT max(body) FROM logs",
+        "SELECT min(event_time), max(event_time) FROM logs",
+        "SELECT service, avg(attributes['lat']), max(attributes['user']) FROM logs GROUP BY service",
     ];
     for par in [1usize, 4] {
         println!("parallelism {par}  (median [min-max] ms: in place | reference | ratio)");
@@ -367,4 +395,120 @@ fn dictionary_hash_caches_are_charged_to_the_query() {
         on.stats.peak_memory_bytes,
         off.stats.peak_memory_bytes
     );
+}
+
+/// The query's outcome: rows, or the error (kind and message).
+fn outcome(e: &Engine, sql: &str, o: &QueryOptions, message: bool) -> String {
+    match execute(&e.snapshot(&tenant()), sql, o) {
+        Ok(out) => canon(&out),
+        Err(err) if message => format!("error {:?}: {err}", err.kind()),
+        Err(err) => format!("error {:?}", err.kind()),
+    }
+}
+
+/// `sum`/`avg`/`min`/`max` (ADR-0052): borrowed arguments give the
+/// reference path's results, and the same errors for mixed types.
+#[test]
+fn value_aggregates_equal_the_reference_path() {
+    let d = tempfile::tempdir().unwrap();
+    let e = engine(d.path());
+    let (mut ok, mut errors) = (0, 0);
+    for par in [1usize, 3] {
+        for projection in [true, false] {
+            let opts = |refs: bool| QueryOptions {
+                parallelism: par,
+                target_ms_per_worker: 0.0,
+                enable_map_projection: projection,
+                enable_arg_refs: refs,
+                ..QueryOptions::default()
+            };
+            for arg in ARGS.iter().chain(&["attributes['x']", "attributes['g']"]) {
+                for f in ["sum", "avg", "min", "max"] {
+                    for sql in [
+                        format!("SELECT {f}({arg}) FROM logs"),
+                        format!(
+                            "SELECT service, {f}({arg}), count(*) FROM logs \
+                             GROUP BY service ORDER BY service"
+                        ),
+                    ] {
+                        // One worker fails at the same row either way;
+                        // several may stop at another worker's error first.
+                        let fast = outcome(&e, &sql, &opts(true), par == 1);
+                        let slow = outcome(&e, &sql, &opts(false), par == 1);
+                        assert_eq!(fast, slow, "{sql} (par {par}, projection {projection})");
+                        if fast.starts_with("error") {
+                            errors += 1;
+                        } else {
+                            ok += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Both outcomes are exercised: numbers and strings succeed, mixed
+    // types fail.
+    assert!(ok >= 100 && errors >= 40, "ok {ok}, errors {errors}");
+}
+
+#[test]
+fn value_aggregates_match_the_data() {
+    let d = tempfile::tempdir().unwrap();
+    let e = engine(d.path());
+    let evs: Vec<Event> = (0..7000).map(event).collect();
+    let xs: Vec<&Value> = evs.iter().map(|e| &e.attributes["x"]).collect();
+    let (mut int, mut float) = (0i128, 0.0f64);
+    for v in &xs {
+        match v {
+            Value::Int(i) => int += i128::from(*i),
+            Value::UInt(u) => int += i128::from(*u),
+            Value::Float(f) => float += f,
+            _ => unreachable!(),
+        }
+    }
+    let services: std::collections::BTreeSet<&str> =
+        evs.iter().filter_map(|e| e.service.as_deref()).collect();
+    let traces: std::collections::BTreeSet<&str> =
+        evs.iter().filter_map(|e| e.trace_id.as_deref()).collect();
+    let out = run(
+        &e,
+        "SELECT sum(attributes['x']), min(service), max(service), min(trace_id), \
+         max(trace_id), avg(attributes['g']) FROM logs",
+        &QueryOptions::default(),
+    );
+    let r = &out.rows[0];
+    match &r[0] {
+        Some(Value::Float(s)) => {
+            assert!((s - (int as f64 + float)).abs() < 1e-6, "{s}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        r[1],
+        Some(Value::String((*services.first().unwrap()).to_owned()))
+    );
+    assert_eq!(
+        r[2],
+        Some(Value::String((*services.last().unwrap()).to_owned()))
+    );
+    assert_eq!(
+        r[3],
+        Some(Value::String((*traces.first().unwrap()).to_owned()))
+    );
+    assert_eq!(
+        r[4],
+        Some(Value::String((*traces.last().unwrap()).to_owned()))
+    );
+    let g: Vec<i64> = evs
+        .iter()
+        .map(|e| match e.attributes["g"] {
+            Value::Int(i) => i,
+            _ => unreachable!(),
+        })
+        .collect();
+    let avg = g.iter().sum::<i64>() as f64 / g.len() as f64;
+    match &r[5] {
+        Some(Value::Float(a)) => assert!((a - avg).abs() < 1e-9),
+        other => panic!("{other:?}"),
+    }
 }

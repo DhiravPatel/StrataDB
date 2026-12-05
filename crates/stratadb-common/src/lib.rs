@@ -5,6 +5,8 @@
 //! because every persistent format builds on it.
 
 pub mod cache;
+pub mod cachepool;
+pub mod cgroup;
 pub mod checksum;
 pub mod codec;
 pub mod cpu;

@@ -56,6 +56,48 @@
   dictionary entries are hashed once per batch: 1.6–3.7× faster, with
   identical results. `stats.args_in_place` shows when it applies;
   `QueryOptions::enable_arg_refs` turns it off.
+- **Faster `sum`, `avg`, `min` and `max` (ADR-0052).** Column arguments
+  are borrowed in place, and `min`/`max` copy a value only when it
+  becomes the new minimum or maximum: 1.7–3.9× faster, with identical
+  results and errors.
+- **Cheaper per-row evaluation (ADR-0053).**
+  - **What changed:** attribute columns are looked up without building a
+    key per row. Comparisons, `IN`, `IS NULL`/`MISSING` and `LIKE` work on
+    borrowed values.
+  - **Speed:** 1.2–3.3× faster predicate evaluation per row. Whole
+    queries are 10–38% faster where they evaluate computed group keys or
+    aggregate arguments, with smaller gains for row outputs and top-k
+    sort keys. Results are identical.
+- **Sized from the container's limits (ADR-0057).** The server reads its
+  cgroup v2 `cpu.max`, cpuset, `memory.max`, `memory.high` and `io.max`,
+  including the limits of parent cgroups.
+  - **CPUs:** scan and network threads, the thread budget and the default
+    query parallelism use `floor(quota)` limited by the cpuset. A
+    `--cpus=3.5` container gets 3 workers on any host.
+  - **Memory:** the budget is 0.80 of the smaller of `memory.max` and
+    `memory.high`.
+  - **Throttling:** `strata_cgroup_cpu_throttled_seconds_total` and
+    related series. Admission control treats a throttled interval as
+    CPU-saturated.
+  - **Reporting:** the `effective resource limits` startup line, a `cpu`
+    object in `GET /api/v1/admin/threads`, and `strata doctor host`.
+- **Percentiles: `approx_quantile(x, q)` (ADR-0056).** For example
+  `approx_quantile(attributes['latency_ms'], 0.99)` for p99 latency.
+  - **Accuracy:** exact up to 256 values per group, then within 1% of the
+    exact value (a DDSketch of at most 32 KiB per group).
+  - **Determinism:** results are identical whatever the parallelism or
+    cache.
+  - **Flagging:** estimates are counted in `stats.quantile_estimated` and
+    stated in EXPLAIN.
+- **Group tables sized from the estimate (ADR-0055).** Aggregations with
+  many groups reserve their hash tables before the scan, from the
+  estimated group count, instead of growing by doubling. Peak memory is
+  unchanged. The table build is about 1.8× faster, though whole queries
+  gain little (within measurement noise). `stats.groups_presized` and
+  EXPLAIN ANALYZE show it; `enable_group_presize` turns it off.
+- **Faster `ORDER BY … LIMIT` (ADR-0054).** Rows that cannot make the
+  top k are rejected by reading their sort keys in place, without
+  copying them: 1.6–2.1× faster top-k queries, with identical results.
 - **Fixed: aggregates over many segments ran out of query memory.** Each
   per-segment partial waiting for the merge kept a 1 MiB reservation
   batch, so an aggregate over about 256 small segments hit the default

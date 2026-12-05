@@ -543,6 +543,27 @@ impl Parser {
             self.expect(Tok::RParen, ")")?;
             return Ok(Expr::Agg { func, arg });
         }
+        if upper == "APPROX_QUANTILE" {
+            let a = self.expr()?;
+            if a.contains_agg() {
+                return Err(self.err("aggregate functions cannot be nested"));
+            }
+            self.expect(Tok::Comma, ",")?;
+            let q = match self.expr()? {
+                Expr::Literal(Value::Float(q)) => Quantile::new(q),
+                Expr::Literal(Value::Int(q)) => Quantile::new(q as f64),
+                Expr::Literal(Value::UInt(q)) => Quantile::new(q as f64),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                self.err("approx_quantile(x, q) needs a number q between 0 and 1, like 0.95")
+            })?;
+            self.expect(Tok::RParen, ")")?;
+            return Ok(Expr::Agg {
+                func: AggFunc::ApproxQuantile(q),
+                arg: Some(Box::new(a)),
+            });
+        }
         if upper == "TIME_BUCKET" {
             self.expect_kw("INTERVAL")?;
             let width_ns = match self.next() {

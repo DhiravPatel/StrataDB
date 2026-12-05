@@ -19,6 +19,7 @@ use stratadb_schema::{Severity, Value};
 use stratadb_storage::scan::{ColumnRequest, Pruned, ScanSource};
 use stratadb_storage::Snapshot;
 
+use crate::args::ArgRef;
 use crate::ast::{AggFunc, CmpOp, ColumnRef, ExplainMode, Expr, Table};
 use crate::eval::{self, Datum, Truth};
 use crate::page::{self, Cursor};
@@ -98,10 +99,19 @@ pub struct QueryOptions {
     /// estimated selectivities (otherwise each unmeasured conjunct is
     /// assumed to keep half its rows). Never changes results.
     pub enable_filter_priors: bool,
-    /// Read `count(x)` and `approx_count_distinct(x)` arguments in place
-    /// (hashing dictionary entries once per batch) instead of evaluating
-    /// each row into an owned value (ADR-0051). Never changes results.
+    /// Read aggregate arguments in place instead of evaluating each row
+    /// into an owned value: `count(x)` tests presence and
+    /// `approx_count_distinct(x)` hashes (dictionary entries once per
+    /// batch; ADR-0051); `sum`/`avg`/`min`/`max` borrow the value, and
+    /// `min`/`max` clone it only when it replaces the current one
+    /// (ADR-0052). Never changes results or errors.
     pub enable_arg_refs: bool,
+    /// Size aggregation group tables from the estimated group count
+    /// (`est_groups`) before the scan, so they do not grow by doubling and
+    /// rehashing (ADR-0055). Bounded and optional: the reservation is
+    /// charged to the query and skipped when it does not fit. Never changes
+    /// results.
+    pub enable_group_presize: bool,
     pub parse_limits: crate::parser::ParseLimits,
     /// Worker threads for scanning segments (sorted and aggregate queries;
     /// spec §13.5). 1 = sequential. Results are merged in segment order, so
@@ -145,10 +155,11 @@ impl Default for QueryOptions {
             enable_estimates: true,
             enable_filter_priors: true,
             enable_arg_refs: true,
+            enable_group_presize: true,
             parse_limits: Default::default(),
-            parallelism: std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(8),
+            // Effective CPUs: cgroup quota and cpuset applied
+            // (STRATA-SYS-02-028).
+            parallelism: stratadb_common::threads::effective_cpus().min(8),
             target_ms_per_worker: TARGET_MS_PER_WORKER,
             class: None,
         }
@@ -288,10 +299,19 @@ pub struct QueryStats {
     /// distinct values exceeded the exact range (ADR-0050). 0 means every
     /// value returned is exact.
     pub distinct_estimated: u64,
-    /// Aggregate arguments read in place, per batch (ADR-0051): `count(x)`
-    /// and `approx_count_distinct(x)` over columns, without evaluating
-    /// each row into an owned value.
+    /// `approx_quantile` results that are estimates (more than 256 values
+    /// in the group; within 1% relative error), and how many of those had
+    /// folded bins, which voids the bound for the smallest magnitudes
+    /// (ADR-0056). 0 means every value returned is exact.
+    pub quantile_estimated: u64,
+    pub quantile_folded: u64,
+    /// Aggregate arguments read in place, per batch and aggregate
+    /// (ADR-0051/0052): column arguments of any aggregate, without
+    /// evaluating each row into an owned value.
     pub args_in_place: u64,
+    /// Groups the aggregation tables were sized for before the scan, summed
+    /// over the query's tables (ADR-0055); 0 when none was presized.
+    pub groups_presized: u64,
 }
 
 impl QueryStats {
@@ -882,10 +902,58 @@ pub(crate) struct Batch<'a> {
     pub(crate) tenant: &'a TenantId,
     pub(crate) cols: HashMap<ColumnId, ColumnData>,
     /// Shredded attribute columns read instead of whole maps (RFC-0002).
-    pub(crate) shredded: HashMap<(Scope, String), Vec<Datum>>,
+    pub(crate) shredded: ByScope<Vec<Datum>>,
     /// Shredded attribute columns kept encoded (keys used only as group
     /// keys, `Plan::raw_group_attr_keys`).
-    pub(crate) raw: HashMap<(Scope, String), RawValues>,
+    pub(crate) raw: ByScope<RawValues>,
+}
+
+/// Per-key attribute columns of a batch, looked up by `(scope, &str)`
+/// without building an owned key (ADR-0053): storage hands them over keyed
+/// by `(Scope, String)`, which a borrowed key cannot query, and the
+/// evaluator looks one up for every row it evaluates.
+#[derive(Debug)]
+pub(crate) struct ByScope<V> {
+    attributes: HashMap<String, V>,
+    resource: HashMap<String, V>,
+}
+
+impl<V> Default for ByScope<V> {
+    fn default() -> Self {
+        Self {
+            attributes: HashMap::new(),
+            resource: HashMap::new(),
+        }
+    }
+}
+
+impl<V> ByScope<V> {
+    /// Moves the entries (no value copies).
+    pub(crate) fn from_map(m: HashMap<(Scope, String), V>) -> Self {
+        let mut out = Self::default();
+        for ((scope, key), v) in m {
+            out.insert(scope, key, v);
+        }
+        out
+    }
+
+    pub(crate) fn insert(&mut self, scope: Scope, key: String, v: V) {
+        self.side_mut(scope).insert(key, v);
+    }
+
+    pub(crate) fn get(&self, scope: Scope, key: &str) -> Option<&V> {
+        match scope {
+            Scope::Attributes => self.attributes.get(key),
+            Scope::Resource => self.resource.get(key),
+        }
+    }
+
+    fn side_mut(&mut self, scope: Scope) -> &mut HashMap<String, V> {
+        match scope {
+            Scope::Attributes => &mut self.attributes,
+            Scope::Resource => &mut self.resource,
+        }
+    }
 }
 
 /// Where one group key's values come from in a batch — resolved once per
@@ -951,7 +1019,14 @@ impl KeySrc<'_> {
                 None => enc.put_u8(eval::MISSING_KEY_TAG),
             },
             KeySrc::Map(m, k) => val(enc, m[i].get(*k)),
-            KeySrc::Eval(e) => val(enc, eval_expr(e, b, i)?.as_ref()),
+            // Encoded from the borrowed value: a string (the tenant, say)
+            // is not copied into a `Value` first.
+            KeySrc::Eval(e) => match eval_ref(e, b, i)? {
+                ArgRef::Str(s) => encode_string_value(enc, s),
+                ArgRef::Val(v) => encode_value(enc, v),
+                ArgRef::Owned(v) => encode_value(enc, &v),
+                ArgRef::Missing => enc.put_u8(eval::MISSING_KEY_TAG),
+            },
         }
         Ok(())
     }
@@ -1014,10 +1089,9 @@ impl Batch<'_> {
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
                 };
-                let key = (scope, k.clone());
-                if let Some(col) = self.shredded.get(&key) {
+                if let Some(col) = self.shredded.get(scope, k) {
                     KeySrc::Values(col)
-                } else if let Some(r) = self.raw.get(&key) {
+                } else if let Some(r) = self.raw.get(scope, k) {
                     KeySrc::Raw(r)
                 } else {
                     match self.col(id)? {
@@ -1063,20 +1137,23 @@ impl Batch<'_> {
         }
     }
 
-    fn datum(&self, c: &ColumnRef, i: usize) -> Result<Datum> {
+    /// Row `i` of column `c`, borrowed from the batch where it can be
+    /// (strings, attribute values, body) — the single definition of what a
+    /// column reference evaluates to (ADR-0053).
+    pub(crate) fn datum_ref<'s>(&'s self, c: &'s ColumnRef, i: usize) -> Result<ArgRef<'s>> {
         let ints = |id| -> Result<i64> {
             match self.col(id)? {
                 ColumnData::Ints(v) => Ok(v[i]),
                 _ => Err(Error::internal("expected int column")),
             }
         };
-        let strs = |id| -> Result<Datum> {
+        let strs = |id| -> Result<ArgRef<'s>> {
             match self.col(id)? {
-                ColumnData::Strs(v) => Ok(v.get(i).map(|s| Value::String(s.to_owned()))),
+                ColumnData::Strs(v) => Ok(v.get(i).map_or(ArgRef::Missing, ArgRef::Str)),
                 _ => Err(Error::internal("expected string column")),
             }
         };
-        let maps = |id| -> Result<&BTreeMap<String, Value>> {
+        let maps = |id| -> Result<&'s BTreeMap<String, Value>> {
             match self.col(id)? {
                 ColumnData::Maps(v) => Ok(&v[i]),
                 _ => Err(Error::internal("expected map column")),
@@ -1088,28 +1165,28 @@ impl Batch<'_> {
                 _ => Err(Error::internal("expected u8 column")),
             }
         };
+        let owned = ArgRef::Owned;
         Ok(match c {
-            ColumnRef::EventTime => Some(Value::Timestamp(ints(ColumnId::EventTime)?)),
-            ColumnRef::IngestTime => Some(Value::Timestamp(ints(ColumnId::IngestTime)?)),
-            ColumnRef::SchemaVersion => Some(Value::Int(ints(ColumnId::SchemaVersion)?)),
+            ColumnRef::EventTime => owned(Value::Timestamp(ints(ColumnId::EventTime)?)),
+            ColumnRef::IngestTime => owned(Value::Timestamp(ints(ColumnId::IngestTime)?)),
+            ColumnRef::SchemaVersion => owned(Value::Int(ints(ColumnId::SchemaVersion)?)),
             ColumnRef::Service => strs(ColumnId::Service)?,
             ColumnRef::SeverityText => strs(ColumnId::SeverityText)?,
             ColumnRef::TraceId => strs(ColumnId::TraceId)?,
             ColumnRef::SpanId => strs(ColumnId::SpanId)?,
             ColumnRef::EventId => strs(ColumnId::EventId)?,
             ColumnRef::Severity => {
-                let s = Severity::from_u8(sev()?).unwrap_or_default();
-                Some(Value::String(s.as_str().to_owned()))
+                ArgRef::Str(Severity::from_u8(sev()?).unwrap_or_default().as_str())
             }
-            ColumnRef::SeverityNumber => Some(Value::Int(i64::from(sev()?))),
+            ColumnRef::SeverityNumber => owned(Value::Int(i64::from(sev()?))),
             ColumnRef::Body => match self.col(ColumnId::Body)? {
-                ColumnData::Values(v) => v[i].clone(),
+                ColumnData::Values(v) => v[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
                 _ => return Err(Error::internal("expected value column")),
             },
-            ColumnRef::TenantId => Some(Value::String(self.tenant.as_str().to_owned())),
-            ColumnRef::Attributes => Some(Value::Map(maps(ColumnId::Attributes)?.clone())),
+            ColumnRef::TenantId => ArgRef::Str(self.tenant.as_str()),
+            ColumnRef::Attributes => owned(Value::Map(maps(ColumnId::Attributes)?.clone())),
             ColumnRef::ResourceAttributes => {
-                Some(Value::Map(maps(ColumnId::ResourceAttributes)?.clone()))
+                owned(Value::Map(maps(ColumnId::ResourceAttributes)?.clone()))
             }
             ColumnRef::Attr(k) | ColumnRef::Resource(k) => {
                 let (scope, id) = if matches!(c, ColumnRef::Attr(_)) {
@@ -1117,11 +1194,10 @@ impl Batch<'_> {
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
                 };
-                let key = (scope, k.clone());
-                match (self.shredded.get(&key), self.raw.get(&key)) {
-                    (Some(col), _) => col[i].clone(),
-                    (None, Some(r)) => r.value(i)?,
-                    (None, None) => maps(id)?.get(k).cloned(),
+                match (self.shredded.get(scope, k), self.raw.get(scope, k)) {
+                    (Some(col), _) => col[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
+                    (None, Some(r)) => ArgRef::from_datum(r.value(i)?),
+                    (None, None) => maps(id)?.get(k).map_or(ArgRef::Missing, ArgRef::Val),
                 }
             }
         })
@@ -1133,23 +1209,33 @@ fn truth_datum(t: Truth) -> Datum {
 }
 
 pub(crate) fn eval_expr(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Datum> {
+    Ok(eval_ref(e, b, i)?.into_value())
+}
+
+/// [`eval_expr`], borrowing column values and literals instead of copying
+/// them (ADR-0053); predicates are evaluated on the borrowed values.
+pub(crate) fn eval_ref<'s>(e: &'s Expr, b: &'s Batch<'_>, i: usize) -> Result<ArgRef<'s>> {
     Ok(match e {
-        Expr::Column(c) => b.datum(c, i)?,
-        Expr::Literal(v) => Some(v.clone()),
-        Expr::TimeBucket { width_ns, expr } => match eval_expr(expr, b, i)? {
-            Some(Value::Timestamp(t)) => Some(Value::Timestamp(t.div_euclid(*width_ns) * width_ns)),
-            Some(_) => Some(Value::Null),
-            None => None,
+        Expr::Column(c) => b.datum_ref(c, i)?,
+        Expr::Literal(v) => ArgRef::Val(v),
+        Expr::TimeBucket { width_ns, expr } => match eval_ref(expr, b, i)? {
+            ArgRef::Missing => ArgRef::Missing,
+            a => match a.value() {
+                Some(Value::Timestamp(t)) => {
+                    ArgRef::Owned(Value::Timestamp(t.div_euclid(*width_ns) * width_ns))
+                }
+                _ => ArgRef::Owned(Value::Null),
+            },
         },
         Expr::Agg { .. } => return Err(Error::internal("aggregate evaluated per row")),
-        _ => truth_datum(eval_truth(e, b, i)?),
+        _ => ArgRef::from_datum(truth_datum(eval_truth(e, b, i)?)),
     })
 }
 
 pub(crate) fn eval_truth(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Truth> {
     Ok(match e {
         Expr::Cmp(l, op, r) => {
-            let ord = eval::compare(&eval_expr(l, b, i)?, &eval_expr(r, b, i)?);
+            let ord = crate::args::compare(&eval_ref(l, b, i)?, &eval_ref(r, b, i)?);
             ord.map(|o| match op {
                 CmpOp::Eq => o.is_eq(),
                 CmpOp::Ne => o.is_ne(),
@@ -1177,19 +1263,21 @@ pub(crate) fn eval_truth(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Truth> {
         }
         Expr::Not(x) => eval::not(eval_truth(x, b, i)?),
         Expr::IsNull { expr, negated } => {
-            Some(matches!(eval_expr(expr, b, i)?, Some(Value::Null)) != *negated)
+            Some(matches!(eval_ref(expr, b, i)?.value(), Some(Value::Null)) != *negated)
         }
-        Expr::IsMissing { expr, negated } => Some(eval_expr(expr, b, i)?.is_none() != *negated),
+        Expr::IsMissing { expr, negated } => {
+            Some(matches!(eval_ref(expr, b, i)?, ArgRef::Missing) != *negated)
+        }
         Expr::InList {
             expr,
             list,
             negated,
         } => {
-            let d = eval_expr(expr, b, i)?;
+            let d = eval_ref(expr, b, i)?;
             let mut unknown = false;
             let mut found = false;
             for v in list {
-                match eval::compare(&d, &Some(v.clone())) {
+                match crate::args::compare(&d, &ArgRef::Val(v)) {
                     Some(o) if o.is_eq() => {
                         found = true;
                         break;
@@ -1216,10 +1304,9 @@ pub(crate) fn eval_truth(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Truth> {
             pattern,
             negated,
             case_insensitive,
-        } => match eval_expr(expr, b, i)? {
-            Some(Value::String(s)) => Some(eval::like(&s, pattern, *case_insensitive) != *negated),
-            _ => None,
-        },
+        } => eval_ref(expr, b, i)?
+            .str_value()
+            .map(|s| eval::like(s, pattern, *case_insensitive) != *negated),
         other => eval::truth_of(&eval_expr(other, b, i)?),
     })
 }
@@ -1243,6 +1330,8 @@ pub(crate) enum AggState {
     Min(Datum),
     Max(Datum),
     Distinct(crate::distinct::DistinctSketch),
+    /// `approx_quantile(x, q)`: `q` and the values' sketch (ADR-0056).
+    Quantile(f64, crate::quantile::QuantileSketch),
 }
 
 impl AggState {
@@ -1251,6 +1340,7 @@ impl AggState {
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             AggState::Distinct(s) => s.heap_bytes(),
+            AggState::Quantile(_, s) => s.heap_bytes(),
             _ => 0,
         }
     }
@@ -1258,6 +1348,11 @@ impl AggState {
     /// The final value will be an estimate, not an exact count.
     fn is_estimate(&self) -> bool {
         matches!(self, AggState::Distinct(s) if s.is_estimate())
+    }
+
+    /// The final value will be an estimated quantile (ADR-0056).
+    fn is_quantile_estimate(&self) -> bool {
+        matches!(self, AggState::Quantile(_, s) if s.is_estimate())
     }
 
     fn new(f: AggFunc) -> Self {
@@ -1273,19 +1368,29 @@ impl AggState {
             AggFunc::Min => AggState::Min(None),
             AggFunc::Max => AggState::Max(None),
             AggFunc::ApproxCountDistinct => AggState::Distinct(Default::default()),
+            AggFunc::ApproxQuantile(q) => AggState::Quantile(q.get(), Default::default()),
         }
     }
 
-    /// Fold one value in; returns the heap growth in bytes (to account).
+    /// Fold one evaluated value in (`star`: `count(*)`); returns the heap
+    /// growth in bytes (to account).
     fn update(&mut self, star: bool, d: Datum) -> Result<usize> {
-        let present = !matches!(d, None | Some(Value::Null));
+        if star {
+            self.update_count(1);
+            return Ok(0);
+        }
+        self.update_ref(ArgRef::from_datum(d))
+    }
+
+    /// Fold one argument value in, borrowed or owned: the single definition
+    /// of every aggregate's semantics (ADR-0051/0052). Returns the heap
+    /// growth in bytes (to account).
+    fn update_ref(&mut self, a: ArgRef<'_>) -> Result<usize> {
+        if !a.present() {
+            return Ok(0);
+        }
         match self {
-            AggState::Count(n) => {
-                if star || present {
-                    *n += 1;
-                }
-            }
-            _ if !present => {}
+            AggState::Count(n) => *n += 1,
             AggState::Sum {
                 int,
                 float,
@@ -1293,34 +1398,45 @@ impl AggState {
                 any,
             } => {
                 *any = true;
-                match d {
-                    Some(Value::Int(v)) => *int += i128::from(v),
-                    Some(Value::UInt(v)) => *int += i128::from(v),
+                match a.value() {
+                    Some(Value::Int(v)) => *int += i128::from(*v),
+                    Some(Value::UInt(v)) => *int += i128::from(*v),
                     Some(Value::Float(v)) => {
                         *float += v;
                         *saw_float = true;
                     }
-                    Some(v) => return Err(type_err("sum", &v)),
-                    None => {}
+                    _ => return Err(type_err("sum", a.type_name())),
                 }
             }
             AggState::Avg { sum, n } => {
-                *sum += match d {
-                    Some(Value::Int(v)) => v as f64,
-                    Some(Value::UInt(v)) => v as f64,
-                    Some(Value::Float(v)) => v,
-                    Some(v) => return Err(type_err("avg", &v)),
-                    None => 0.0,
+                *sum += match a.value() {
+                    Some(Value::Int(v)) => *v as f64,
+                    Some(Value::UInt(v)) => *v as f64,
+                    Some(Value::Float(v)) => *v,
+                    _ => return Err(type_err("avg", a.type_name())),
                 };
                 *n += 1;
             }
-            AggState::Min(cur) => min_max(cur, d, true)?,
-            AggState::Max(cur) => min_max(cur, d, false)?,
+            AggState::Min(cur) => min_max(cur, a, true)?,
+            AggState::Max(cur) => min_max(cur, a, false)?,
             AggState::Distinct(_) => {
                 // Null, NaN, lists and maps have no hash: not counted.
-                if let Some(h) = d.as_ref().and_then(stratadb_storage::scan::value_hash) {
+                let h = match &a {
+                    ArgRef::Str(s) => Some(stratadb_storage::scan::str_hash(s)),
+                    other => other.value().and_then(stratadb_storage::scan::value_hash),
+                };
+                if let Some(h) = h {
                     return Ok(self.insert_hash(h));
                 }
+            }
+            AggState::Quantile(_, s) => {
+                let x = match a.value() {
+                    Some(Value::Int(v)) => *v as f64,
+                    Some(Value::UInt(v)) => *v as f64,
+                    Some(Value::Float(v)) => *v,
+                    _ => return Err(type_err("approx_quantile", a.type_name())),
+                };
+                return Ok(s.insert(x));
             }
         }
         Ok(0)
@@ -1369,16 +1485,17 @@ impl AggState {
                 *n += n2;
             }
             (AggState::Min(cur), AggState::Min(d)) => {
-                if d.is_some() {
-                    min_max(cur, d.clone(), true)?;
+                if let Some(v) = d {
+                    min_max(cur, ArgRef::Val(v), true)?;
                 }
             }
             (AggState::Max(cur), AggState::Max(d)) => {
-                if d.is_some() {
-                    min_max(cur, d.clone(), false)?;
+                if let Some(v) = d {
+                    min_max(cur, ArgRef::Val(v), false)?;
                 }
             }
             (AggState::Distinct(a), AggState::Distinct(b)) => a.merge(b),
+            (AggState::Quantile(_, a), AggState::Quantile(_, b)) => a.merge(b),
             _ => return Err(Error::internal("merging different aggregate states")),
         }
         Ok(())
@@ -1408,36 +1525,45 @@ impl AggState {
             AggState::Avg { sum, n } => Value::Float(sum / *n as f64),
             AggState::Min(d) | AggState::Max(d) => return d.clone().or(Some(Value::Null)),
             AggState::Distinct(s) => Value::Int(i64::try_from(s.count()).unwrap_or(i64::MAX)),
+            AggState::Quantile(q, s) => s.quantile(*q).map_or(Value::Null, Value::Float),
         })
     }
 }
 
-fn min_max(cur: &mut Datum, d: Datum, is_min: bool) -> Result<()> {
-    let replace = match cur {
+/// Keep the smaller (`is_min`) or larger of `cur` and `d`, cloning `d`
+/// only when it replaces `cur`.
+fn min_max(cur: &mut Datum, d: ArgRef<'_>, is_min: bool) -> Result<()> {
+    let replace = match cur.as_ref() {
         None => true,
-        Some(_) => match eval::compare(cur, &d) {
-            Some(o) => (is_min && o.is_gt()) || (!is_min && o.is_lt()),
-            None => {
-                return Err(Error::invalid_input(format!(
-                    "{} over incomparable values ({} and {})",
-                    if is_min { "min" } else { "max" },
-                    cur.as_ref().map_or("missing", Value::type_name),
-                    d.as_ref().map_or("missing", Value::type_name)
-                )))
+        Some(c) => {
+            // A string column's value against a string: compared as `str`
+            // (what `compare_ref` does for two strings), without a `Value`.
+            let ord = match (c, &d) {
+                (Value::String(x), ArgRef::Str(y)) => Some(x.as_str().cmp(y)),
+                (_, ArgRef::Str(_)) => None, // strings compare only with strings
+                _ => eval::compare_ref(Some(c), d.value()),
+            };
+            match ord {
+                Some(o) => (is_min && o.is_gt()) || (!is_min && o.is_lt()),
+                None => {
+                    return Err(Error::invalid_input(format!(
+                        "{} over incomparable values ({} and {})",
+                        if is_min { "min" } else { "max" },
+                        c.type_name(),
+                        d.type_name()
+                    )))
+                }
             }
-        },
+        }
     };
     if replace {
-        *cur = d;
+        *cur = d.into_value();
     }
     Ok(())
 }
 
-fn type_err(f: &str, v: &Value) -> Error {
-    Error::invalid_input(format!(
-        "{f} requires numeric values, found {}",
-        v.type_name()
-    ))
+fn type_err(f: &str, type_name: &str) -> Error {
+    Error::invalid_input(format!("{f} requires numeric values, found {type_name}"))
 }
 
 pub(crate) fn datum_size(d: &Datum) -> usize {
@@ -1446,6 +1572,36 @@ pub(crate) fn datum_size(d: &Datum) -> usize {
 
 // ---------------------------------------------------------------------------
 // Execution
+
+/// Group tables are sized from the estimate only above this many groups:
+/// below it, growing costs a few small rehashes.
+const PRESIZE_MIN_GROUPS: usize = 1024;
+/// At most this many groups are reserved ahead, whatever the estimate.
+const PRESIZE_MAX_GROUPS: usize = 1 << 22;
+/// A presized table reserves at most `1 / PRESIZE_MEMORY_SHARE` of the
+/// query's memory limit; an overestimate wastes no more than that.
+const PRESIZE_MEMORY_SHARE: usize = 8;
+
+/// The aggregation's estimated groups among its estimated matched rows,
+/// out of the rows scanned (ADR-0049): a source of `n` rows is expected to
+/// hold `distinct_after_filter(groups, scanned, n)` of them.
+#[derive(Debug, Clone, Copy)]
+struct GroupHint {
+    groups: f64,
+    matched: f64,
+    scanned: f64,
+}
+
+impl GroupHint {
+    /// Groups expected among a source's `rows` rows.
+    fn for_rows(&self, rows: u64) -> f64 {
+        if self.scanned <= 0.0 {
+            return 0.0;
+        }
+        let m = self.matched * (rows as f64 / self.scanned).min(1.0);
+        crate::estimate::distinct_after_filter(self.groups, self.matched, m)
+    }
+}
 
 struct Ctx<'a> {
     plan: &'a Plan,
@@ -1485,6 +1641,8 @@ struct Ctx<'a> {
     /// scan order, so a row's identity `(pos, row)` breaks ties exactly as
     /// the default (position) order would.
     pos_base: Option<u64>,
+    /// The estimated groups, for sizing group tables (ADR-0055).
+    group_hint: Option<GroupHint>,
 }
 
 /// A global aggregate answerable from source metadata: every aggregate is
@@ -1620,11 +1778,47 @@ impl<'a> Ctx<'a> {
             // segments before any worker starts.
             meta: None,
             pos_base: None,
+            group_hint: None,
         }
     }
 }
 
 impl Ctx<'_> {
+    /// Size this context's group table for `groups` expected groups
+    /// (ADR-0055). Bounded by [`PRESIZE_MAX_GROUPS`] and a share of the
+    /// memory limit; charged before allocation and skipped, never failed,
+    /// when the reservation does not fit.
+    fn presize_groups(&mut self, groups: f64) {
+        if !self.opts.enable_group_presize || !self.plan.aggregate || self.plan.group_by.is_empty()
+        {
+            return;
+        }
+        // `as` saturates; NaN becomes 0.
+        let mut n = (groups.ceil() as usize).min(PRESIZE_MAX_GROUPS);
+        if n < PRESIZE_MIN_GROUPS {
+            return;
+        }
+        let cap = self.opts.max_memory_bytes / PRESIZE_MEMORY_SHARE;
+        let bytes = self.groups.reserve_bytes(n);
+        if bytes > cap {
+            n = (n as u128 * cap as u128 / bytes as u128) as usize;
+            if n < PRESIZE_MIN_GROUPS {
+                return;
+            }
+        }
+        let bytes = self.groups.reserve_bytes(n);
+        if !self
+            .acct
+            .try_set_usage(self.mem as u64 + bytes as u64 + self.batch_mem)
+        {
+            return;
+        }
+        let before = self.groups.heap_bytes();
+        self.groups.reserve(n);
+        self.mem += self.groups.heap_bytes().saturating_sub(before);
+        self.stats.groups_presized += n as u64;
+    }
+
     fn check_budget(&mut self) -> Result<()> {
         if self
             .opts
@@ -1764,8 +1958,8 @@ impl Ctx<'_> {
             len: b.rows,
             tenant,
             cols: b.columns,
-            shredded: b.keys,
-            raw: b.raw,
+            shredded: ByScope::from_map(b.keys),
+            raw: ByScope::from_map(b.raw),
         };
         let r = self.process(&batch);
         drop(batch);
@@ -1891,6 +2085,39 @@ impl Ctx<'_> {
             self.budget.offer_bound(order, &b);
             self.bound = Some(b);
         }
+    }
+
+    /// Whether row `i` of `b` sorts strictly after the top-k `bound`, by
+    /// [`cmp_position`]'s order with the row's keys read in place. Every key
+    /// is evaluated, as when they were collected, so a key that fails to
+    /// evaluate fails the query whichever key decides the order.
+    fn after_bound(
+        &self,
+        b: &Batch<'_>,
+        i: usize,
+        id: (u64, u32),
+        bound: &(Vec<Datum>, (u64, u32)),
+    ) -> Result<bool> {
+        let mut ord = std::cmp::Ordering::Equal;
+        for (j, (s, desc)) in self.plan.order.iter().enumerate() {
+            let e = match s {
+                SortSource::Hidden(e) => e,
+                SortSource::Output(k) => match &self.plan.outputs[*k] {
+                    OutputSource::Row(e) => e,
+                    _ => return Err(Error::internal("non-row output in row query")),
+                },
+            };
+            let key = eval_ref(e, b, i)?;
+            if ord.is_eq() {
+                let bk = bound
+                    .0
+                    .get(j)
+                    .ok_or_else(|| Error::internal("top-k bound has too few keys"))?;
+                let o = crate::args::sort_cmp(&key, bk);
+                ord = if *desc { o.reverse() } else { o };
+            }
+        }
+        Ok(ord.then(id.cmp(&bound.1)) == std::cmp::Ordering::Greater)
     }
 
     /// Whether every row of `src` sorts strictly after the top-k bound by its
@@ -2111,9 +2338,9 @@ impl Ctx<'_> {
                 plan.aggregates
                     .iter()
                     .map(|(f, a)| match (f, a) {
-                        (AggFunc::Count, Some(a)) => b.arg_source(a, false).map(Some),
                         (AggFunc::ApproxCountDistinct, Some(a)) => b.arg_source(a, true).map(Some),
-                        _ => Ok(None),
+                        (_, Some(a)) => b.arg_source(a, false).map(Some),
+                        (_, None) => Ok(None),
                     })
                     .collect::<Result<_>>()?
             } else {
@@ -2249,14 +2476,21 @@ impl Ctx<'_> {
                     for (j, (f, arg)) in self.plan.aggregates.iter().enumerate() {
                         if let Some(Some(src)) = arg_srcs.get_mut(j) {
                             let st = &mut self.groups.states_mut(idx)[j];
-                            if *f == AggFunc::Count {
-                                if src.present(b, i)? {
-                                    st.update_count(1);
+                            let grown = match f {
+                                AggFunc::Count => {
+                                    if src.present(b, i)? {
+                                        st.update_count(1);
+                                    }
+                                    0
                                 }
-                            } else if let Some(h) = src.hash(b, i)? {
-                                let grown = st.insert_hash(h);
-                                self.mem += grown;
-                            }
+                                AggFunc::ApproxCountDistinct => match src.hash(b, i)? {
+                                    Some(h) => st.insert_hash(h),
+                                    None => 0,
+                                },
+                                // Borrowed; cloned only into a new min/max.
+                                _ => st.update_ref(src.get(b, i)?)?,
+                            };
+                            self.mem += grown;
                             continue;
                         }
                         let d = match arg {
@@ -2269,22 +2503,10 @@ impl Ctx<'_> {
                     if let Some(bound) = &self.bound {
                         // Keys first: a row sorting strictly after the
                         // bound has `k` rows ahead of it in any order of
-                        // ties, so its outputs are never built.
-                        let keys: Vec<Datum> = self
-                            .plan
-                            .order
-                            .iter()
-                            .map(|(s, _)| match s {
-                                SortSource::Hidden(e) => eval_expr(e, b, i),
-                                SortSource::Output(j) => match &self.plan.outputs[*j] {
-                                    OutputSource::Row(e) => eval_expr(e, b, i),
-                                    _ => Err(Error::internal("non-row output in row query")),
-                                },
-                            })
-                            .collect::<Result<_>>()?;
-                        if cmp_position(&self.plan.order, (&keys, id), (&bound.0, bound.1))
-                            == std::cmp::Ordering::Greater
-                        {
+                        // ties, so its outputs are never built. The keys
+                        // are read in place (ADR-0054): most rows lose to
+                        // the bound and are never copied.
+                        if self.after_bound(b, i, id, bound)? {
                             self.stats.topk_rows_skipped += 1;
                             continue;
                         }
@@ -2494,6 +2716,7 @@ struct ScanShared {
     vfilter: Option<crate::vector::Filter>,
     budget: Arc<SharedBudget>,
     hasher: ahash::RandomState,
+    group_hint: Option<GroupHint>,
     segs: Vec<Arc<dyn ScanSource>>,
     needed: Vec<ColumnId>,
     tenant: TenantId,
@@ -2609,6 +2832,9 @@ impl ScanShared {
         p.pos_base = self.positions.as_ref().and_then(|v| v.get(i).copied());
         p.groups =
             crate::groups::GroupTable::with_hasher(self.plan.aggregates.len(), self.hasher.clone());
+        if let Some(h) = self.group_hint {
+            p.presize_groups(h.for_rows(seg.rows()));
+        }
         p.check_budget()?;
         if p.bound_excludes(&*self.segs[i]) {
             p.stats.sources_skipped_by_bound += 1;
@@ -2940,6 +3166,7 @@ fn scan_parallel(
         vfilter: ctx.vfilter.clone(),
         budget: Arc::clone(&ctx.budget),
         hasher: ctx.groups.hasher(),
+        group_hint: ctx.group_hint,
         segs: segs.iter().map(|s| Arc::clone(*s)).collect(),
         needed: needed.to_vec(),
         tenant: tenant.clone(),
@@ -3047,6 +3274,7 @@ fn scan_parallel(
         s.sources_skipped_by_bound += p.stats.sources_skipped_by_bound;
         s.partials_from_cache += p.stats.partials_from_cache;
         s.args_in_place += p.stats.args_in_place;
+        s.groups_presized += p.stats.groups_presized;
         s.rows_from_cache += p.stats.rows_from_cache;
         s.rows_scanned += p.stats.rows_scanned;
         s.rows_matched += p.stats.rows_matched;
@@ -3189,6 +3417,13 @@ fn run(
         let est = crate::estimate::estimate(plan, &srcs, &mem);
         ctx.stats.est_rows_matched = Some(est.rows_matched.round() as u64);
         ctx.stats.est_groups = est.groups.map(|g| g.round() as u64);
+        if let Some(g) = est.groups {
+            ctx.group_hint = Some(GroupHint {
+                groups: g,
+                matched: est.rows_matched,
+                scanned: est.rows_scanned as f64,
+            });
+        }
         ctx.stats.est_coverage = est.coverage;
         if opts.enable_filter_priors {
             if let Some(f) = ctx.vfilter.as_mut() {
@@ -3241,6 +3476,13 @@ fn run(
     } else {
         if !to_scan.is_empty() {
             ctx.stats.scan_workers = 1;
+        }
+        // Sequential: every group lands in this table (ADR-0055). With
+        // workers, only their partials are sized: a full-size merge
+        // destination allocated before the scan would sit beside every
+        // parked partial and raise the peak.
+        if let Some(h) = ctx.group_hint {
+            ctx.presize_groups(h.groups);
         }
         for seg in to_scan {
             if ctx.limit_reached() {
@@ -3306,6 +3548,20 @@ fn run(
                 .flat_map(|g| groups.group(g).1)
                 .filter(|s| s.is_estimate())
                 .count() as u64;
+        }
+        if plan
+            .aggregates
+            .iter()
+            .any(|(f, _)| matches!(f, AggFunc::ApproxQuantile(_)))
+        {
+            for st in (0..groups.len()).flat_map(|g| groups.group(g).1) {
+                if st.is_quantile_estimate() {
+                    ctx.stats.quantile_estimated += 1;
+                }
+                if matches!(st, AggState::Quantile(_, s) if s.collapsed()) {
+                    ctx.stats.quantile_folded += 1;
+                }
+            }
         }
         let sort_keys = |out: &[Datum]| -> Vec<Datum> {
             plan.order
@@ -3543,6 +3799,28 @@ fn explain_text(
         }
         t.push('\n');
     }
+    if plan
+        .aggregates
+        .iter()
+        .any(|(f, _)| matches!(f, AggFunc::ApproxQuantile(_)))
+    {
+        let _ = write!(
+            t,
+            "Approximate: approx_quantile exact up to {} values, then DDSketch \
+             (relative error {}%, at most {} bins per sign)",
+            crate::quantile::EXACT_MAX,
+            crate::quantile::ALPHA * 100.0,
+            crate::quantile::MAX_BINS,
+        );
+        if analyzed {
+            let _ = write!(
+                t,
+                "; {} results estimated, {} with folded bins",
+                s.quantile_estimated, s.quantile_folded
+            );
+        }
+        t.push('\n');
+    }
     if let Some(m) = s.est_rows_matched {
         let groups = s
             .est_groups
@@ -3611,6 +3889,14 @@ fn explain_text(
                 "Hash table: {}, {} group(s), capacity {}, {} resize(s), ~{} B, {} dense batch(es), 0 spilled partitions",
                 h.variant, h.groups, h.capacity, h.resizes, h.bytes, h.dense_batches
             );
+            if s.groups_presized > 0 {
+                // ADR-0055: compare with the groups found above.
+                let _ = writeln!(
+                    t,
+                    "Presized: {} group(s) reserved from the estimate",
+                    s.groups_presized
+                );
+            }
         }
     }
     t
@@ -4060,6 +4346,557 @@ mod sort_keep_tests {
             let mut norm = make();
             sort_keep(&mut norm, &order, keep, true);
             prop_assert_eq!(ids(&norm), ids(&want));
+        }
+    }
+}
+
+#[cfg(test)]
+mod min_max_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// Borrowed string-column values follow `compare_ref`: they compare
+    /// only with strings, and a replacement stores an owned copy.
+    #[test]
+    fn borrowed_strings_compare_like_values() {
+        let mut cur = Some(Value::String("m".into()));
+        min_max(&mut cur, ArgRef::Str("a"), true).unwrap();
+        assert_eq!(cur, Some(Value::String("a".into())));
+        min_max(&mut cur, ArgRef::Str("z"), true).unwrap();
+        assert_eq!(cur, Some(Value::String("a".into())));
+        min_max(&mut cur, ArgRef::Str("z"), false).unwrap();
+        assert_eq!(cur, Some(Value::String("z".into())));
+        // Empty strings are values.
+        min_max(&mut cur, ArgRef::Str(""), true).unwrap();
+        assert_eq!(cur, Some(Value::String(String::new())));
+        // Against a non-string: incomparable, as `compare_ref` says.
+        let mut n = Some(Value::Int(1));
+        let err = min_max(&mut n, ArgRef::Str("a"), true).unwrap_err();
+        let reference = min_max(
+            &mut n.clone(),
+            ArgRef::Owned(Value::String("a".into())),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), reference.to_string());
+        assert!(
+            err.to_string()
+                .contains("min over incomparable values (int"),
+            "{err}"
+        );
+        assert_eq!(n, Some(Value::Int(1)));
+        // The first value is taken as is.
+        let mut none = None;
+        min_max(&mut none, ArgRef::Str("q"), false).unwrap();
+        assert_eq!(none, Some(Value::String("q".into())));
+    }
+}
+
+#[cfg(test)]
+mod eval_ref_tests {
+    //! The borrowed evaluator (ADR-0053) against the owned evaluator it
+    //! replaced, kept here verbatim as the reference: every expression over
+    //! every column kind gives the same value and truth.
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use proptest::prelude::*;
+    use std::sync::Arc;
+
+    // ---- reference: the evaluator before ADR-0053 ----
+    fn ref_datum(b: &Batch<'_>, c: &ColumnRef, i: usize) -> Result<Datum> {
+        let ints = |id| -> Result<i64> {
+            match b.col(id)? {
+                ColumnData::Ints(v) => Ok(v[i]),
+                _ => Err(Error::internal("expected int column")),
+            }
+        };
+        let strs = |id| -> Result<Datum> {
+            match b.col(id)? {
+                ColumnData::Strs(v) => Ok(v.get(i).map(|s| Value::String(s.to_owned()))),
+                _ => Err(Error::internal("expected string column")),
+            }
+        };
+        let maps = |id| -> Result<&BTreeMap<String, Value>> {
+            match b.col(id)? {
+                ColumnData::Maps(v) => Ok(&v[i]),
+                _ => Err(Error::internal("expected map column")),
+            }
+        };
+        let sev = || -> Result<u8> {
+            match b.col(ColumnId::Severity)? {
+                ColumnData::U8s(v) => Ok(v[i]),
+                _ => Err(Error::internal("expected u8 column")),
+            }
+        };
+        Ok(match c {
+            ColumnRef::EventTime => Some(Value::Timestamp(ints(ColumnId::EventTime)?)),
+            ColumnRef::IngestTime => Some(Value::Timestamp(ints(ColumnId::IngestTime)?)),
+            ColumnRef::SchemaVersion => Some(Value::Int(ints(ColumnId::SchemaVersion)?)),
+            ColumnRef::Service => strs(ColumnId::Service)?,
+            ColumnRef::SeverityText => strs(ColumnId::SeverityText)?,
+            ColumnRef::TraceId => strs(ColumnId::TraceId)?,
+            ColumnRef::SpanId => strs(ColumnId::SpanId)?,
+            ColumnRef::EventId => strs(ColumnId::EventId)?,
+            ColumnRef::Severity => {
+                let s = Severity::from_u8(sev()?).unwrap_or_default();
+                Some(Value::String(s.as_str().to_owned()))
+            }
+            ColumnRef::SeverityNumber => Some(Value::Int(i64::from(sev()?))),
+            ColumnRef::Body => match b.col(ColumnId::Body)? {
+                ColumnData::Values(v) => v[i].clone(),
+                _ => return Err(Error::internal("expected value column")),
+            },
+            ColumnRef::TenantId => Some(Value::String(b.tenant.as_str().to_owned())),
+            ColumnRef::Attributes => Some(Value::Map(maps(ColumnId::Attributes)?.clone())),
+            ColumnRef::ResourceAttributes => {
+                Some(Value::Map(maps(ColumnId::ResourceAttributes)?.clone()))
+            }
+            ColumnRef::Attr(k) | ColumnRef::Resource(k) => {
+                let (scope, id) = if matches!(c, ColumnRef::Attr(_)) {
+                    (Scope::Attributes, ColumnId::Attributes)
+                } else {
+                    (Scope::Resource, ColumnId::ResourceAttributes)
+                };
+                match (b.shredded.get(scope, k), b.raw.get(scope, k)) {
+                    (Some(col), _) => col[i].clone(),
+                    (None, Some(r)) => r.value(i)?,
+                    (None, None) => maps(id)?.get(k).cloned(),
+                }
+            }
+        })
+    }
+
+    fn ref_expr(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Datum> {
+        Ok(match e {
+            Expr::Column(c) => ref_datum(b, c, i)?,
+            Expr::Literal(v) => Some(v.clone()),
+            Expr::TimeBucket { width_ns, expr } => match ref_expr(expr, b, i)? {
+                Some(Value::Timestamp(t)) => {
+                    Some(Value::Timestamp(t.div_euclid(*width_ns) * width_ns))
+                }
+                Some(_) => Some(Value::Null),
+                None => None,
+            },
+            Expr::Agg { .. } => return Err(Error::internal("aggregate evaluated per row")),
+            _ => truth_datum(ref_truth(e, b, i)?),
+        })
+    }
+
+    fn ref_truth(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Truth> {
+        Ok(match e {
+            Expr::Cmp(l, op, r) => {
+                let ord = eval::compare(&ref_expr(l, b, i)?, &ref_expr(r, b, i)?);
+                ord.map(|o| match op {
+                    CmpOp::Eq => o.is_eq(),
+                    CmpOp::Ne => o.is_ne(),
+                    CmpOp::Lt => o.is_lt(),
+                    CmpOp::Le => o.is_le(),
+                    CmpOp::Gt => o.is_gt(),
+                    CmpOp::Ge => o.is_ge(),
+                })
+            }
+            Expr::And(l, r) => {
+                let a = ref_truth(l, b, i)?;
+                if a == Some(false) {
+                    Some(false)
+                } else {
+                    eval::and(a, ref_truth(r, b, i)?)
+                }
+            }
+            Expr::Or(l, r) => {
+                let a = ref_truth(l, b, i)?;
+                if a == Some(true) {
+                    Some(true)
+                } else {
+                    eval::or(a, ref_truth(r, b, i)?)
+                }
+            }
+            Expr::Not(x) => eval::not(ref_truth(x, b, i)?),
+            Expr::IsNull { expr, negated } => {
+                Some(matches!(ref_expr(expr, b, i)?, Some(Value::Null)) != *negated)
+            }
+            Expr::IsMissing { expr, negated } => Some(ref_expr(expr, b, i)?.is_none() != *negated),
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let d = ref_expr(expr, b, i)?;
+                let mut unknown = false;
+                let mut found = false;
+                for v in list {
+                    match eval::compare(&d, &Some(v.clone())) {
+                        Some(o) if o.is_eq() => {
+                            found = true;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => unknown = true,
+                    }
+                }
+                let t = if found {
+                    Some(true)
+                } else if unknown {
+                    None
+                } else {
+                    Some(false)
+                };
+                if *negated {
+                    eval::not(t)
+                } else {
+                    t
+                }
+            }
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+                case_insensitive,
+            } => match ref_expr(expr, b, i)? {
+                Some(Value::String(s)) => {
+                    Some(eval::like(&s, pattern, *case_insensitive) != *negated)
+                }
+                _ => None,
+            },
+            other => eval::truth_of(&ref_expr(other, b, i)?),
+        })
+    }
+
+    // ---- generated batches and expressions ----
+    /// Strings that order between and around the generated column values,
+    /// the tenant (`t`) and severity names.
+    const STRS: [&str; 9] = ["", "a", "ab", "b", "B%", "t", "t2", "INFO", "WARN"];
+
+    fn value(k: u8) -> Option<Value> {
+        Some(match k % 12 {
+            0 => return None,
+            1 => Value::Null,
+            2 => Value::Int(i64::from(k % 5)),
+            3 => Value::Float(f64::from(k % 5)),
+            4 => Value::Float(f64::NAN),
+            5 => Value::Bool(k.is_multiple_of(2)),
+            6 => Value::Timestamp(i64::from(k) * 1000),
+            7 => Value::UInt(u64::from(k % 5)),
+            8 => Value::Bytes(vec![k % 3]),
+            9 => Value::List(vec![Value::Int(1)]),
+            _ => Value::String(STRS[usize::from(k / 12) % STRS.len()].to_owned()),
+        })
+    }
+
+    fn batch<'t>(t: &'t TenantId, rows: &[(u8, u8, u8, bool)]) -> Batch<'t> {
+        let n = rows.len();
+        let mut cols = HashMap::new();
+        let ints: Vec<i64> = rows.iter().map(|r| i64::from(r.0) * 997).collect();
+        cols.insert(
+            ColumnId::EventTime,
+            ColumnData::Ints(Arc::new(ints.clone())),
+        );
+        cols.insert(ColumnId::IngestTime, ColumnData::Ints(Arc::new(ints)));
+        cols.insert(
+            ColumnId::SchemaVersion,
+            ColumnData::Ints(Arc::new(rows.iter().map(|r| i64::from(r.1 % 3)).collect())),
+        );
+        let dict = vec!["".to_owned(), "a".to_owned(), "b".to_owned()];
+        cols.insert(
+            ColumnId::Service,
+            ColumnData::Strs(
+                StrColumn::from_dict(dict, rows.iter().map(|r| u32::from(r.0 % 4)).collect())
+                    .unwrap(),
+            ),
+        );
+        for id in [
+            ColumnId::SeverityText,
+            ColumnId::TraceId,
+            ColumnId::SpanId,
+            ColumnId::EventId,
+        ] {
+            cols.insert(
+                id,
+                ColumnData::Strs(
+                    StrColumn::from_options(rows.iter().map(|r| {
+                        r.3.then(|| ["", "a", "ab", "B%"][usize::from(r.1 % 4)].to_owned())
+                    }))
+                    .unwrap(),
+                ),
+            );
+        }
+        cols.insert(
+            ColumnId::Severity,
+            ColumnData::U8s(Arc::new(rows.iter().map(|r| r.2.wrapping_mul(5)).collect())),
+        );
+        cols.insert(
+            ColumnId::Body,
+            ColumnData::Values(Arc::new(rows.iter().map(|r| value(r.1)).collect())),
+        );
+        let maps = |f: fn(&(u8, u8, u8, bool)) -> u8| -> ColumnData {
+            ColumnData::Maps(Arc::new(
+                rows.iter()
+                    .map(|r| {
+                        value(f(r))
+                            .map(|v| ("m".to_owned(), v))
+                            .into_iter()
+                            .collect()
+                    })
+                    .collect(),
+            ))
+        };
+        cols.insert(ColumnId::Attributes, maps(|r| r.2));
+        cols.insert(
+            ColumnId::ResourceAttributes,
+            maps(|r| r.0.wrapping_add(r.2)),
+        );
+        let mut shredded = ByScope::default();
+        shredded.insert(
+            Scope::Attributes,
+            "s".to_owned(),
+            rows.iter().map(|r| value(r.0)).collect(),
+        );
+        Batch {
+            len: n,
+            tenant: t,
+            cols,
+            shredded,
+            raw: ByScope::default(),
+        }
+    }
+
+    fn leaf() -> impl Strategy<Value = Expr> {
+        prop_oneof![
+            prop::sample::select(vec![
+                ColumnRef::EventTime,
+                ColumnRef::IngestTime,
+                ColumnRef::SchemaVersion,
+                ColumnRef::Service,
+                ColumnRef::Severity,
+                ColumnRef::SeverityNumber,
+                ColumnRef::SeverityText,
+                ColumnRef::Body,
+                ColumnRef::TraceId,
+                ColumnRef::TenantId,
+                ColumnRef::Attributes,
+                ColumnRef::Attr("s".into()),
+                ColumnRef::Attr("m".into()),
+                ColumnRef::Attr("none".into()),
+                ColumnRef::Resource("m".into()),
+            ])
+            .prop_map(Expr::Column),
+            any::<u8>().prop_map(|k| Expr::Literal(value(k).unwrap_or(Value::Null))),
+        ]
+    }
+
+    fn expr() -> impl Strategy<Value = Expr> {
+        leaf().prop_recursive(3, 24, 3, |inner| {
+            let op = prop::sample::select(vec![
+                CmpOp::Eq,
+                CmpOp::Ne,
+                CmpOp::Lt,
+                CmpOp::Le,
+                CmpOp::Gt,
+                CmpOp::Ge,
+            ]);
+            prop_oneof![
+                (inner.clone(), op, inner.clone()).prop_map(|(l, o, r)| Expr::Cmp(
+                    Box::new(l),
+                    o,
+                    Box::new(r)
+                )),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(l, r)| Expr::And(Box::new(l), Box::new(r))),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(l, r)| Expr::Or(Box::new(l), Box::new(r))),
+                inner.clone().prop_map(|x| Expr::Not(Box::new(x))),
+                (inner.clone(), any::<bool>()).prop_map(|(x, n)| Expr::IsNull {
+                    expr: Box::new(x),
+                    negated: n
+                }),
+                (inner.clone(), any::<bool>()).prop_map(|(x, n)| Expr::IsMissing {
+                    expr: Box::new(x),
+                    negated: n
+                }),
+                (
+                    inner.clone(),
+                    prop::collection::vec(any::<u8>(), 0..4),
+                    any::<bool>()
+                )
+                    .prop_map(|(x, l, n)| Expr::InList {
+                        expr: Box::new(x),
+                        list: l
+                            .into_iter()
+                            .map(|k| value(k).unwrap_or(Value::Null))
+                            .collect(),
+                        negated: n,
+                    }),
+                (
+                    inner.clone(),
+                    prop::sample::select(vec!["a%", "%b", "_", "", "%", "A%", "b\\%"]),
+                    any::<bool>(),
+                    any::<bool>()
+                )
+                    .prop_map(|(x, p, n, ci)| Expr::Like {
+                        expr: Box::new(x),
+                        pattern: p.to_owned(),
+                        negated: n,
+                        case_insensitive: ci,
+                    }),
+                (inner, 1i64..5000).prop_map(|(x, w)| Expr::TimeBucket {
+                    width_ns: w,
+                    expr: Box::new(x),
+                }),
+            ]
+        })
+    }
+
+    /// Per-row evaluation cost, borrowed (current) against owned (the
+    /// reference above), alternating in one process. Run with `cargo test
+    /// --release -p stratadb-query --lib eval_ref_ab -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "benchmark; run in release"]
+    fn eval_ref_ab() {
+        const N: usize = 100_000;
+        let t = TenantId::new("tenant").unwrap();
+        let mut cols = HashMap::new();
+        cols.insert(
+            ColumnId::Service,
+            ColumnData::Strs(
+                StrColumn::from_options((0..N).map(|i| Some(format!("svc-{}", i % 8)))).unwrap(),
+            ),
+        );
+        cols.insert(
+            ColumnId::Body,
+            ColumnData::Values(Arc::new(
+                (0..N)
+                    .map(|i| Some(Value::String(format!("request {i} done"))))
+                    .collect(),
+            )),
+        );
+        let mut shredded = ByScope::default();
+        shredded.insert(
+            Scope::Attributes,
+            "user".to_owned(),
+            (0..N)
+                .map(|i| Some(Value::String(format!("u{}", i % 5000))))
+                .collect(),
+        );
+        shredded.insert(
+            Scope::Attributes,
+            "lat".to_owned(),
+            (0..N).map(|i| Some(Value::Float(i as f64 / 7.0))).collect(),
+        );
+        let b = Batch {
+            len: N,
+            tenant: &t,
+            cols,
+            shredded,
+            raw: ByScope::default(),
+        };
+        let attr = |k: &str| Box::new(Expr::Column(ColumnRef::Attr(k.into())));
+        let lit = |v: Value| Box::new(Expr::Literal(v));
+        let s = |x: &str| Value::String(x.into());
+        let cases: Vec<(&str, Expr)> = vec![
+            (
+                "attr = 'u1'",
+                Expr::Cmp(attr("user"), CmpOp::Eq, lit(s("u1"))),
+            ),
+            (
+                "attr > 700.0",
+                Expr::Cmp(attr("lat"), CmpOp::Gt, lit(Value::Float(700.0))),
+            ),
+            (
+                "service = 'svc-1'",
+                Expr::Cmp(
+                    Box::new(Expr::Column(ColumnRef::Service)),
+                    CmpOp::Eq,
+                    lit(s("svc-1")),
+                ),
+            ),
+            (
+                "attr IN (5 strings)",
+                Expr::InList {
+                    expr: attr("user"),
+                    list: ["u1", "u2", "u3", "u4", "u5"].map(s).to_vec(),
+                    negated: false,
+                },
+            ),
+            (
+                "body LIKE '%9 done'",
+                Expr::Like {
+                    expr: Box::new(Expr::Column(ColumnRef::Body)),
+                    pattern: "%9 done".into(),
+                    negated: false,
+                    case_insensitive: false,
+                },
+            ),
+            (
+                "attr IS NULL",
+                Expr::IsNull {
+                    expr: attr("user"),
+                    negated: false,
+                },
+            ),
+        ];
+        for (name, e) in &cases {
+            let (mut new, mut old) = (Vec::new(), Vec::new());
+            let mut checks = (0usize, 0usize);
+            for _ in 0..9 {
+                let t0 = std::time::Instant::now();
+                checks.0 = (0..N)
+                    .filter(|&i| eval_truth(e, &b, i).unwrap() == Some(true))
+                    .count();
+                new.push(t0.elapsed().as_nanos() as f64 / N as f64);
+                let t0 = std::time::Instant::now();
+                checks.1 = (0..N)
+                    .filter(|&i| ref_truth(e, &b, i).unwrap() == Some(true))
+                    .count();
+                old.push(t0.elapsed().as_nanos() as f64 / N as f64);
+            }
+            assert_eq!(checks.0, checks.1, "{name}");
+            new.sort_by(f64::total_cmp);
+            old.sort_by(f64::total_cmp);
+            println!(
+                "{name:22} borrowed {:6.1} ns/row [{:.1}-{:.1}]  owned {:6.1} ns/row [{:.1}-{:.1}]  {:.2}x",
+                new[4], new[0], new[8], old[4], old[0], old[8], old[4] / new[4]
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn borrowed_evaluation_equals_the_owned_reference(
+            e in expr(),
+            rows in prop::collection::vec((any::<u8>(), any::<u8>(), any::<u8>(), any::<bool>()), 1..24),
+        ) {
+            let t = TenantId::new("t").unwrap();
+            let b = batch(&t, &rows);
+            // Every sub-expression, so leaves are compared as values too.
+            let mut subs: Vec<Expr> = Vec::new();
+            e.walk(&mut |x| subs.push(x.clone()));
+            for x in &subs {
+                for i in 0..b.len {
+                    // `{:?}` so NaN equals NaN.
+                    let got = format!("{:?}", eval_expr(x, &b, i).map_err(|e| e.to_string()));
+                    let want = format!("{:?}", ref_expr(x, &b, i).map_err(|e| e.to_string()));
+                    prop_assert_eq!(got, want, "value of {:?} at row {}", x, i);
+                    let got = eval_truth(x, &b, i).map_err(|e| e.to_string());
+                    let want = ref_truth(x, &b, i).map_err(|e| e.to_string());
+                    prop_assert_eq!(got, want, "truth of {:?} at row {}", x, i);
+                    // The top-k bound test (ADR-0054): the borrowed value
+                    // against every row's owned value, in ORDER BY's order.
+                    if let Ok(mine) = eval_ref(x, &b, i) {
+                        let mine_owned = ref_expr(x, &b, i).unwrap();
+                        for j in 0..b.len {
+                            let other = ref_expr(x, &b, j).unwrap();
+                            prop_assert_eq!(
+                                crate::args::sort_cmp(&mine, &other),
+                                eval::sort_cmp(&mine_owned, &other),
+                                "order of {:?} at rows {} and {}", x, i, j
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

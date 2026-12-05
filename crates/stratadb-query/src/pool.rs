@@ -143,8 +143,10 @@ pub const AGING: Duration = Duration::from_millis(500);
 static POOL: OnceLock<ScanPool> = OnceLock::new();
 static CONFIGURED: OnceLock<usize> = OnceLock::new();
 
+/// One worker per effective CPU (cgroup quota and cpuset applied,
+/// STRATA-SYS-02-028).
 fn default_workers() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    stratadb_common::threads::effective_cpus()
 }
 
 /// Set the number of pool threads. Must be called before the first parallel

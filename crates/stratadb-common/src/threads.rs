@@ -62,8 +62,19 @@ pub fn thread_budget(logical_cpus: usize) -> usize {
     2 * logical_cpus.max(1) + 32
 }
 
+/// CPUs this process may run on (its affinity mask), before any cgroup
+/// quota ([`crate::cgroup::host_cpus`]). On Linux `available_parallelism`
+/// already floors the quota, so it is not used here: this is the host side
+/// of [`effective_cpus`].
 pub fn logical_cpus() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    crate::cgroup::cpu_plan().host
+}
+
+/// CPUs the engine sizes its pools from: the host count limited by the
+/// cgroup v2 cpuset and `floor(cpu.max)` (STRATA-SYS-02-027/028; see
+/// [`crate::cgroup::cpu_plan`]).
+pub fn effective_cpus() -> usize {
+    crate::cgroup::cpu_plan().effective
 }
 
 #[derive(Debug)]

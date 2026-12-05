@@ -210,6 +210,145 @@ P3-1..4 are **done** (ADR-0040).
 `strata-studio serve`, see `docs/studio/README.md`). Its server requests are
 done (ADR-0042).
 
+Effective cgroup v2 limits are **done** (ADR-0057).
+- **Module:** `stratadb_common::cgroup`: pure parsers plus
+  `Limits::read_from(proc_self_cgroup, reader)`, which walks the cgroup and
+  its ancestors (tightest quota, smallest memory). `plan_cpus(host,
+  &limits)` returns `effective`, `capacity` and `source`; `cpu_plan()` and
+  `limits()` are computed once; `cpu_stat()` is read live.
+- **Host count:** from `/proc/self/status` `Cpus_allowed_list`, because
+  std's `available_parallelism` already floors the quota. The live run
+  caught this: capacity read 1.0 under 1.5.
+- **Consumers:**
+  - `threads::effective_cpus()`, used by `ThreadPlan` (field renamed
+    `logical_cpus` → `cpus`), the scan pool default and
+    `QueryOptions::parallelism`;
+  - `detect_memory_limit`, whose sources are now `cgroup memory.max` /
+    `cgroup memory.high` / `cgroup v1 memory.limit_in_bytes` / `physical`;
+  - admission `tick_utilization`.
+- **Reporting:** `render_cpu_limits` / `cpu_limits_json` in the server
+  lib, the `effective resource limits` startup log, and the doctor.
+- **Linux evidence:** colima is installed. Start it with `colima start`,
+  and use `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock` with an
+  empty `DOCKER_CONFIG`, because the credential helper is missing.
+  - The image is `rust:1.95-slim` with a `strata-target` volume.
+  - Run `cargo test -p stratadb-common --lib cgroup::tests::live --
+    --include-ignored --nocapture` under `--cpus=N`.
+- **Next:**
+  - `io.max` sizing, once a rate-based I/O component exists;
+  - PSI `poll()` triggers (SYS-02-030);
+  - per-tenant CPU/memory quotas (SYS-01-023).
+
+`approx_quantile(x, q)` is **done** (ADR-0056).
+- **Sketch:** `stratadb_query::quantile::QuantileSketch`: `Exact(Vec<f64>)`
+  up to 256 values, then `Bins` (DDSketch, α = 1%, `MAX_BINS` 2,048 per
+  sign, collapsing lowest; zero and ±∞ counters).
+  - `rank(q, n)` = ⌊q·(n − 1)⌋.
+  - Deterministic merges, so parallel = cached = sequential, bit for bit.
+- **Wiring:**
+  - `ast::Quantile` (bits, `Eq`) in `AggFunc::ApproxQuantile`;
+  - the parser takes `APPROX_QUANTILE(expr, number)`;
+  - `AggState::Quantile(q, sketch)`;
+  - stats `quantile_estimated` / `quantile_folded`, also in the server's
+    stats (added after its `json!` literal, which is at the macro's
+    recursion limit);
+  - an EXPLAIN `Approximate:` line.
+- **Tests:**
+  - `quantile::tests`: 10, including 3 property tests;
+  - `tests/approx_quantile.rs`: exact against within α, paths, cache,
+    memory, parse;
+  - 12 mutations are caught.
+- **Report:** `2026-12-04-approx-quantile`.
+- **Next:**
+  - one shared state for several quantiles of one argument;
+  - `topK` / heavy hitters;
+  - memory admission from `est_groups`;
+  - recheck ADR-0053/0055 timings on an idle machine.
+
+Group tables sized from `est_groups` are **done** (ADR-0055).
+- **Table:** `GroupTable::reserve` / `reserve_bytes`. The hash index is
+  sized for `n` groups; the arrays are reserved to the next power of two
+  of `n` (states: of `n × n_aggs`). That is what growth reaches, so a low
+  estimate never costs more memory.
+- **Executor:** `Ctx::presize_groups`, bounded by `PRESIZE_MIN_GROUPS`
+  (1,024), `PRESIZE_MAX_GROUPS` (4 Mi) and `PRESIZE_MEMORY_SHARE` (⅛ of
+  the limit).
+  - Charged through `Accountant::try_set_usage` (new; never waits, skips
+    when the reservation does not fit).
+  - `GroupHint` holds `est_groups`, `rows_matched` and `rows_scanned`.
+  - **Where it applies:** the sequential table, and per-segment partials
+    via `GroupHint::for_rows`. Not the merge destination (that raised the
+    peak).
+- **Switch and stat:** `QueryOptions::enable_group_presize`;
+  `QueryStats::groups_presized` (also in the server's stats); EXPLAIN
+  ANALYZE `Presized:` line.
+- **Tests:** `groups::tests` (`a_reserved_table_does_not_grow`,
+  `a_low_estimate_never_costs_more_than_none`), `tests/group_presize.rs`,
+  and `aggregation.rs` EXPLAIN. 11 mutations are caught.
+- **Report:** `2026-12-04-group-presize`:
+  - table build 1.8–2.0×;
+  - query CPU 0.93–1.20× (within noise; load 19–34);
+  - peak memory equal.
+- **Also:** `KeySrc::Eval` encodes from `eval_ref`, with no owned value
+  (ADR-0054 note).
+- **Next:**
+  - memory admission from `est_groups`;
+  - recheck ADR-0053's vectorized filter and this report on an idle
+    machine;
+  - correlated-column hints.
+
+Top-k sort keys read in place are **done** (ADR-0054).
+- **Order:** `eval::sort_cmp` wraps `sort_cmp_vals(Option<&Value>, ..)`;
+  `eval::sort_cmp_str` orders a borrowed string; `args::sort_cmp(&ArgRef,
+  &Datum)` dispatches the forms.
+- **Executor:** `Ctx::after_bound` evaluates every order key with
+  `eval_ref` (so errors still surface) and compares with the bound; only
+  rows that pass build outputs and key vectors.
+- **Tests:**
+  - `args::borrowed_sort_order_equals_sort_cmp`: exhaustive, 24 values ×
+    every form;
+  - the `eval_ref_tests` proptest also checks order per sub-expression;
+  - `tests/sort.rs`: a paged all-ties query must still skip rows on the
+    row id.
+  - 8 mutations are caught.
+- **Report:** `2026-12-04-topk-keys-in-place`: 1.63–2.13× over 6 paired
+  rounds. Controls 0.85–1.14×. Checksums are identical.
+- **Next:** done (`KeySrc::Eval` borrowed; presizing, ADR-0055).
+
+Borrowed per-row evaluation is **done** (ADR-0053).
+- **Batch:** `exec::ByScope` holds the batch's shredded and raw attribute
+  columns, looked up by `(scope, &str)`. It is converted once per batch
+  from storage's `(Scope, String)` maps.
+- **Reader:** `Batch::datum_ref` returns `ArgRef` and is the single
+  definition of a column's value. `eval_ref` borrows literals;
+  `eval_expr` = `eval_ref(..).into_value()`.
+- **Predicates:** `eval_truth` uses `args::compare` and `str_value` on
+  borrowed operands.
+- **Tests:**
+  - `exec::eval_ref_tests` keeps the old evaluator verbatim as a
+    reference. Its proptest compares every sub-expression's value and
+    truth (512 cases); 10 mutations are caught;
+  - `eval_ref_ab`, in process, is ignored;
+  - `tests/attr_lookup.rs`: stability, plus the timing used across builds.
+- **Report:** `2026-12-04-borrowed-row-evaluation`.
+- **Open:** the vectorized-filter query read 0.91–0.99× in two noisy
+  paired runs, without using the changed code. Recheck it idle.
+- **Next:** top-k key vector done (ADR-0054).
+
+Value aggregates read in place are **done** (ADR-0052).
+- **Code:** `args::ArgRef` (`Missing` / `Val` / `Str` / `Owned`) and
+  `ArgSrc::get`. `AggState::update_ref` is the single definition of the
+  aggregate semantics; `update(star, d)` wraps it. `min_max` takes an
+  `ArgRef` and clones only on replace.
+- **Executor:** every aggregate with a column argument gets an `ArgSrc`.
+- **Tests:**
+  - `args` proptest checks `get` too;
+  - `exec::min_max_tests`;
+  - `arg_refs.rs`: `value_aggregates_equal_the_reference_path`, which
+    compares results and errors, and `value_aggregates_match_the_data`.
+- **Report:** `2026-12-04-value-aggregates-in-place`, 1.7–3.9×.
+- **Next:** done (borrowed evaluation, ADR-0053).
+
 Aggregate arguments read in place are **done** (ADR-0051).
 - **Code:** `stratadb_query::args::ArgSrc`, resolved per batch by
   `Batch::arg_source(e, hashing)`, with `present` and `hash`. Dictionary
@@ -224,9 +363,7 @@ Aggregate arguments read in place are **done** (ADR-0051).
   generator counts, in-place detection, cache charge; the A/B is
   ignored).
 - **Report:** `2026-12-04-aggregate-arguments-in-place`, 1.6–3.7×.
-- **Next:**
-  - a typed numeric argument source for `sum`/`avg`/`min`/`max`;
-  - or feed `est_groups` into hash-table presizing (ADR-0049 follow-up).
+- **Next:** done (value aggregates, ADR-0052).
 
 `approx_count_distinct(x)` is **done** (ADR-0050, IV.66; ARCH-06-012 PARTIAL).
 - **Shared HyperLogLog:** `stratadb_common::hll` (`add`, `merge`,
@@ -264,8 +401,8 @@ Cardinality estimation is **done as PARTIAL 12-003** (ADR-0049).
   - Switches: `enable_estimates` and `enable_filter_priors`.
 - **Server:** stats fields, query-log attributes and
   `strata_query_operator_q_error{operator}`.
-- **Next:** feed `est_groups` into hash-table presizing and memory
-  admission (with an A/B); correlated-column hints. (`approx_count_distinct`
+- **Next:** presizing done (ADR-0055); memory admission from
+  `est_groups`; correlated-column hints. (`approx_count_distinct`
   is done, with its own state; see above.)
 
 Per-segment column statistics are **done** (ADR-0048).
@@ -382,5 +519,6 @@ targets (40.9 M runs, no crashes). Gate: see IMPLEMENTATION_STATUS.md.
 ## Owner actions required
 1. Confirm license (ADR-0016) and add LICENSE.
 2. Security reporting channel + CoC contact (docs/SECURITY.md, docs/CODE_OF_CONDUCT.md).
-3. Start Docker if you want the image build / Collector interop verified.
+3. Docker runs through colima (`colima start`; see ADR-0057 notes above);
+   the image build and Collector interop can now be verified there.
 4. Disk: ~16 GB free; `cargo clean` frees ~6 GB of build artifacts when needed.
