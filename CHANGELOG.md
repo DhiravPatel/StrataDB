@@ -68,6 +68,20 @@
     queries are 10–38% faster where they evaluate computed group keys or
     aggregate arguments, with smaller gains for row outputs and top-k
     sort keys. Results are identical.
+- **Caches give memory back (ADR-0058).** The decoded-column, partial
+  aggregate and result caches now shrink before anything fails for
+  memory:
+  - **On demand:** a query, memtable or merge that does not fit the
+    process budget makes the caches shrink by the shortfall, down to
+    `[memory] cache_min_ratio` of the cache region (default 0.25). The
+    query pool may use what they give back.
+  - **Under pressure:** when the cgroup's working set
+    (`memory.current − inactive_file`) reaches
+    `memory_pressure_watermark` (default 0.90) of `memory.high` /
+    `memory.max`, or memory PSI is high, the caches drop to the minimum
+    until it passes.
+  - **Reporting:** `strata_cache_pool_*`, `strata_memory_pressure`, and
+    `cache_pool` / `pressure` in `GET /api/v1/admin/memory`.
 - **Sized from the container's limits (ADR-0057).** The server reads its
   cgroup v2 `cpu.max`, cpuset, `memory.max`, `memory.high` and `io.max`,
   including the limits of parent cgroups.

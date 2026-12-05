@@ -215,7 +215,8 @@ The memory budget and its regions, plus the live accounting tree (ADR-0030):
   `caches`, a list of `{name, held_bytes, budget_bytes, capacity_bytes}`
   (`column`, `query_log_column`, `partial`, `result` when enabled);
 - `pressure`: the last 1 s reading: `under_pressure`, `cgroup_current`,
-  `cgroup_limit`, `psi_some_avg10`, `calm_ticks`;
+  `cgroup_working_set` (`memory.current − inactive_file`), `cgroup_limit`,
+  `psi_some_avg10`, `calm_ticks`;
 - `tree`: `{name, used, peak, limit, children}` from `process` down to
   `query/tenant:<id>/query:<id>/exec`.
 

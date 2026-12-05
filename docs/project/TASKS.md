@@ -104,8 +104,18 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
    - RSS is compared with tracked memory every 10 s;
    - `/api/v1/admin/memory` and the `strata_memory_*` metrics.
    Report 2026-11-26-memory-accounting (no measurable cost).
-   ☐ Spill (SYS-05-019..022, phase 12); an evictable cache (SYS-05-008);
-   accounting for the control region; flush-buffer reservations.
+   ✅ **P1-6b** Elastic cache pool (SYS-05-008, 02-029; ADR-0058):
+   - the column, partial and result caches shrink by the shortfall when
+     a reservation fails at the process budget, never below
+     `cache_min`;
+   - the query pool borrows the cache region above that minimum;
+   - under cgroup memory pressure (working set ≥ 90% of the limit, or
+     PSI) the caches drop to the minimum, and regrow in ⅛ steps after 3
+     calm seconds.
+   Report 2026-12-05-elastic-cache-pool.
+   ☐ Spill (SYS-05-019..022, phase 12); evictable index filters;
+   accounting for the control region; flush-buffer reservations; PSI
+   `poll()` triggers (SYS-02-030).
 9. ✅ **P1-7** Columnar WAL payload (ADR-0031):
    - WAL v3 adds record types 3–4, with columnar batch v1: the tenant once,
      delta timestamps, dictionaries, LZ4 at 16 KiB and above;

@@ -134,7 +134,8 @@ number of concurrent writers (ADR-0032).
 | `strata_cache_pool_shrinks_total{reason}` | times the caches gave memory back: `demand` (a reservation failed at the process budget) or `pressure` (cgroup near its limit, or memory PSI) |
 | `strata_cache_pool_freed_bytes_total{reason}` | bytes evicted to give memory back |
 | `strata_memory_pressure` | 1 while under memory pressure (caches held at their minimum) |
-| `strata_cgroup_memory_current_bytes` | the cgroup's `memory.current` at the last 1 s pressure tick (cgroup v2 only) |
+| `strata_cgroup_memory_current_bytes` | the cgroup's `memory.current` at the last 1 s pressure tick (cgroup v2 only; includes page cache) |
+| `strata_cgroup_memory_working_set_bytes` | `memory.current − inactive_file`: what pressure is judged on |
 
 A steadily rising `strata_cache_pool_shrinks_total{reason="demand"}` means
 queries, ingest and merges routinely need the caches' memory: hit rates

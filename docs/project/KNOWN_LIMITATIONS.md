@@ -221,8 +221,17 @@
     allocator figures; the RSS gap metric measures the difference.
   - Queries cannot spill, so a query that needs more memory than its
     limits fails.
-  - Decoded filters are tracked but cannot be evicted, so the cache share
-    is not enforced.
+  - Decoded filters are tracked but cannot be evicted. Only the column,
+    partial and result caches give memory back (ADR-0058), so the cache
+    region has no hard limit.
+  - Elastic caches (ADR-0058):
+    - a demand reclaim holds all 64 shard locks of a cache for about
+      2 ms per 6 MiB;
+    - while caches are shrunk, hit rates drop (a scan ran 15–20% slower
+      at the minimum);
+    - pressure is polled every second (no PSI `poll()` triggers);
+    - on cgroup v1 or macOS there is no pressure signal; only demand
+      reclaim works there.
   - Nothing is accounted to the control region.
   - Segment-encoding buffers during flush are not reserved.
   - Outside Linux, RSS is read with `ps`.

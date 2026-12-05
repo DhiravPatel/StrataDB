@@ -390,7 +390,10 @@ mod tests {
         assert_eq!(before.bytes - after.bytes, freed);
         assert!(after.bytes <= 16_000, "{after:?}");
         assert_eq!(after.evictions - before.evictions, (freed / 10) as u64);
-        assert!(16_000 - after.bytes < 10, "no more than one entry beyond the excess");
+        assert!(
+            16_000 - after.bytes < 10,
+            "no more than one entry beyond the excess"
+        );
         // Probationary entries went first: the hot keys mostly survive.
         let kept = hot.iter().filter(|k| c.get(k).is_some()).count();
         assert!(kept * 2 >= hot.len().min(1_600), "{kept} of {}", hot.len());

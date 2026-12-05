@@ -154,9 +154,9 @@ impl stratadb_common::cachepool::Reclaimable for PartialCache {
         self.lru.byte_budget() as u64
     }
     fn set_budget(&self, bytes: u64) -> u64 {
-        let freed = self
-            .lru
-            .set_byte_budget(usize::try_from(bytes).unwrap_or(usize::MAX)) as u64;
+        let freed =
+            self.lru
+                .set_byte_budget(usize::try_from(bytes).unwrap_or(usize::MAX)) as u64;
         if let Some(t) = &self.tracker {
             t.release(freed);
         }

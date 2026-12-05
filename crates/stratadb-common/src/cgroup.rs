@@ -340,19 +340,45 @@ pub fn parse_psi_avg10(text: &str, kind: &str) -> Option<f64> {
 /// Memory use and pressure of this process's cgroup, read now.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MemoryUse {
-    /// `memory.current` of the process's cgroup.
+    /// `memory.current` of the process's cgroup (includes page cache).
     pub current: Option<u64>,
+    /// `inactive_file` of the cgroup's `memory.stat`: page cache the kernel
+    /// reclaims first.
+    pub inactive_file: Option<u64>,
     /// `some avg10` of the cgroup's `memory.pressure`, else of
     /// `/proc/pressure/memory` (percent of time some task stalled).
     pub psi_some_avg10: Option<f64>,
 }
 
+impl MemoryUse {
+    /// The working set: `memory.current − inactive_file`, as kubelet
+    /// computes it for eviction. A database that reads files keeps
+    /// `memory.current` near the limit with clean page cache; the working
+    /// set is what the kernel cannot easily reclaim.
+    pub fn working_set(&self) -> Option<u64> {
+        self.current
+            .map(|c| c.saturating_sub(self.inactive_file.unwrap_or(0)))
+    }
+}
+
+/// `inactive_file` from a cgroup `memory.stat`.
+pub fn parse_inactive_file(memory_stat: &str) -> Option<u64> {
+    memory_stat.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        (it.next()? == "inactive_file").then(|| it.next()?.parse().ok())?
+    })
+}
+
 impl Limits {
-    /// Read `memory.current` and memory PSI (cgroup-local first).
+    /// Read `memory.current`, `inactive_file` and memory PSI (cgroup-local
+    /// first).
     pub fn memory_use(&self, read: impl Fn(&str) -> Option<String>) -> MemoryUse {
         let local = |f: &str| self.dir.as_ref().and_then(|d| read(&format!("{d}/{f}")));
         MemoryUse {
             current: local("memory.current").as_deref().and_then(parse_memory),
+            inactive_file: local("memory.stat")
+                .as_deref()
+                .and_then(parse_inactive_file),
             psi_some_avg10: local("memory.pressure")
                 .or_else(|| read("/proc/pressure/memory"))
                 .as_deref()
@@ -557,21 +583,41 @@ mod tests {
         };
         let both = reader(&[
             ("/sys/fs/cgroup/s/memory.current", "734003200\n"),
-            ("/sys/fs/cgroup/s/memory.pressure", "some avg10=7.25 avg60=0 avg300=0 total=9\n"),
-            ("/proc/pressure/memory", "some avg10=99.00 avg60=0 avg300=0 total=9\n"),
+            (
+                "/sys/fs/cgroup/s/memory.stat",
+                "anon 300000000\nfile 400000000\nactive_file 100000000\ninactive_file 300003200\n",
+            ),
+            (
+                "/sys/fs/cgroup/s/memory.pressure",
+                "some avg10=7.25 avg60=0 avg300=0 total=9\n",
+            ),
+            (
+                "/proc/pressure/memory",
+                "some avg10=99.00 avg60=0 avg300=0 total=9\n",
+            ),
         ]);
         assert_eq!(
-            l.memory_use(both),
+            l.memory_use(&both),
             MemoryUse {
                 current: Some(700 << 20),
+                inactive_file: Some(300_003_200),
                 psi_some_avg10: Some(7.25)
             }
         );
-        let host_psi = reader(&[("/proc/pressure/memory", "some avg10=4.00 avg60=0 avg300=0 total=9\n")]);
+        assert_eq!(l.memory_use(&both).working_set(), Some(434_000_000));
+        assert_eq!(
+            parse_inactive_file("active_file 5\ninactive_file_x 3\n"),
+            None
+        );
+        let host_psi = reader(&[(
+            "/proc/pressure/memory",
+            "some avg10=4.00 avg60=0 avg300=0 total=9\n",
+        )]);
         assert_eq!(
             Limits::default().memory_use(host_psi),
             MemoryUse {
                 current: None,
+                inactive_file: None,
                 psi_some_avg10: Some(4.0)
             }
         );
@@ -779,6 +825,64 @@ mod tests {
         // slack of quota × wall time.
         let slack = q.cpus() * q.period_us as f64 / 1e6;
         assert!(used <= q.cpus() * wall + slack, "{used} CPU-s in {wall} s");
+    }
+
+    /// Run inside a Linux container with a memory limit (`docker run
+    /// --memory=512m ...`): page cache from writing and reading a file
+    /// raises `memory.current` but hardly the working set; touched heap
+    /// memory raises both. Evidence for ADR-0058.
+    #[test]
+    #[ignore = "needs a Linux cgroup v2 with a memory limit"]
+    fn live_working_set_excludes_clean_page_cache() {
+        use std::io::{Read, Write};
+        const MIB: u64 = 1 << 20;
+        let l = limits();
+        let (limit, src) = l.memory_limit().expect("a memory limit");
+        let show = |what: &str, u: &MemoryUse| {
+            println!(
+                "{what:>12}: current {:>4} MiB, inactive_file {:>4} MiB, working set {:>4} MiB (limit {} MiB, {src})",
+                u.current.unwrap_or(0) / MIB,
+                u.inactive_file.unwrap_or(0) / MIB,
+                u.working_set().unwrap_or(0) / MIB,
+                limit / MIB
+            );
+        };
+        let base = memory_use();
+        show("start", &base);
+        let path = std::env::temp_dir().join("strata-live-pagecache");
+        let chunk = vec![7u8; MIB as usize];
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            for _ in 0..160 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        let mut buf = vec![0u8; MIB as usize];
+        let mut f = std::fs::File::open(&path).unwrap();
+        while f.read(&mut buf).unwrap() > 0 {}
+        let files = memory_use();
+        show("160 MiB file", &files);
+        let heap: Vec<u8> = vec![1u8; 160 * MIB as usize];
+        let touched = std::hint::black_box(&heap)
+            .iter()
+            .step_by(4096)
+            .map(|&b| u64::from(b))
+            .sum::<u64>();
+        let anon = memory_use();
+        show("160 MiB heap", &anon);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(touched, 160 * MIB / 4096);
+        let grew = |a: &MemoryUse, b: &MemoryUse, f: fn(&MemoryUse) -> Option<u64>| {
+            f(b).unwrap_or(0).saturating_sub(f(a).unwrap_or(0))
+        };
+        let current = |u: &MemoryUse| u.current;
+        let working = |u: &MemoryUse| u.working_set();
+        // The file is charged to the cgroup, but it is clean page cache.
+        assert!(grew(&base, &files, current) >= 100 * MIB);
+        assert!(grew(&base, &files, working) <= 40 * MIB);
+        // Heap memory is working set.
+        assert!(grew(&files, &anon, working) >= 140 * MIB);
     }
 
     #[test]

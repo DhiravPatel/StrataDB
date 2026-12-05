@@ -272,7 +272,10 @@ mod tests {
             if self.tracker.try_reserve(bytes).is_err() {
                 return false;
             }
-            let freed = self.lru.insert(k, k, bytes as usize).unwrap_or(bytes as usize);
+            let freed = self
+                .lru
+                .insert(k, k, bytes as usize)
+                .unwrap_or(bytes as usize);
             self.tracker.release(freed as u64);
             true
         }
@@ -305,8 +308,9 @@ mod tests {
     fn reclaim_is_proportional_and_stops_at_the_minimum() {
         let root = MemoryTracker::root("process", 0);
         let cache = root.child("cache", 0);
+        // Unequal caches: `b` holds four times what `a` holds.
         let a = Tracked::new(64 * 1000, &cache);
-        let b = Tracked::new(64 * 1000, &cache);
+        let b = Tracked::new(64 * 4000, &cache);
         fill(&a, 0, 10_000, 10);
         fill(&b, 0, 10_000, 30);
         let pool = CachePool::new(32_000);
@@ -316,7 +320,8 @@ mod tests {
         assert_eq!(s.caches, 2);
         assert_eq!(s.held_bytes, cache.used());
         let held = s.held_bytes;
-        assert!(held > 100_000, "{s:?}");
+        assert!(held > 300_000, "{s:?}");
+        assert!(b.held_bytes() > 3 * a.held_bytes());
 
         // Ask for 40,000 bytes: about that many leave, from both caches.
         let (ha, hb) = (a.held_bytes(), b.held_bytes());
@@ -332,7 +337,10 @@ mod tests {
         // Asking for everything stops at the minimum.
         pool.reclaim(u64::MAX / 2);
         let s = pool.stats();
-        assert!(s.held_bytes <= 32_000 && s.held_bytes >= 32_000 - 2 * 64 * 30, "{s:?}");
+        assert!(
+            s.held_bytes <= 32_000 && s.held_bytes >= 32_000 - 2 * 64 * 30,
+            "{s:?}"
+        );
         assert_eq!(pool.reclaim(1), 0, "at the minimum: nothing more");
         assert_eq!(s.reclaims, 2);
         assert_eq!(s.reclaimed_bytes, held - s.held_bytes);
@@ -412,7 +420,11 @@ mod tests {
         // 70,000 for a query: the caches shrink by the shortfall.
         query.try_reserve(70_000).unwrap();
         assert_eq!(root.used(), 70_000 + a.held_bytes());
-        assert!(a.held_bytes() <= 30_000 && a.held_bytes() >= 20_000, "{}", a.held_bytes());
+        assert!(
+            a.held_bytes() <= 30_000 && a.held_bytes() >= 20_000,
+            "{}",
+            a.held_bytes()
+        );
         // The cache cannot grow back into the query's memory, and its own
         // reservations never reclaim.
         assert!(!a.put(1_000_000, 20_000));

@@ -138,7 +138,10 @@ fn caches_give_way_before_queries_fail() {
     // (The scan above needed memory too, and took it from the cache.)
     let (at, reclaims) = (cache.held_bytes(), mem.cache_pool().0.reclaims);
     let err = q.try_reserve(2 * MIB).unwrap_err().to_string();
-    assert!(err.contains("MEMORY_LIMIT_EXCEEDED: process/query"), "{err}");
+    assert!(
+        err.contains("MEMORY_LIMIT_EXCEEDED: process/query"),
+        "{err}"
+    );
     assert_eq!(cache.held_bytes(), at);
     assert_eq!(mem.cache_pool().0.reclaims, reclaims);
 
@@ -148,9 +151,12 @@ fn caches_give_way_before_queries_fail() {
     q.release(36 * MIB);
     mem.control.try_reserve(MIB).unwrap();
     let err = q.try_reserve(37 * MIB).unwrap_err().to_string();
-    assert!(err.contains("MEMORY_LIMIT_EXCEEDED: process would exceed"), "{err}");
+    assert!(
+        err.contains("MEMORY_LIMIT_EXCEEDED: process would exceed"),
+        "{err}"
+    );
     let at_min = cache.held_bytes();
-    assert!(at_min <= 6 * MIB && at_min >= 6 * MIB - MIB, "{at_min}");
+    assert!((5 * MIB..=6 * MIB).contains(&at_min), "{at_min}");
     assert!(mem.root.used() <= 64 * MIB);
     mem.control.release(MIB);
     mem.ingest.release(16 * MIB);
@@ -167,8 +173,16 @@ fn caches_give_way_before_queries_fail() {
     assert_eq!(run(&e, &mem, SCAN).rows, expected);
     assert_eq!(mem.query.used(), 0);
     drop((e, cache));
-    assert_eq!(mem.cache.used(), 0, "every cached byte and filter was released");
-    assert_eq!(mem.cache_pool().0.caches, 0, "the pool holds weak references");
+    assert_eq!(
+        mem.cache.used(),
+        0,
+        "every cached byte and filter was released"
+    );
+    assert_eq!(
+        mem.cache_pool().0.caches,
+        0,
+        "the pool holds weak references"
+    );
 }
 
 #[test]
@@ -179,9 +193,18 @@ fn cgroup_pressure_shrinks_caches_to_the_minimum() {
     assert!(cache.held_bytes() > 12 * MIB);
     let limit = Some(1 << 30);
 
+    // Lots of clean page cache is not pressure.
+    let files = MemoryUse {
+        current: Some(1000 << 20),
+        inactive_file: Some(400 << 20),
+        psi_some_avg10: Some(0.5),
+    };
+    assert!(!mem.pressure_tick(files, limit));
+    assert!(cache.held_bytes() > 12 * MIB);
     // Below the watermark: nothing happens.
     let calm = MemoryUse {
         current: Some(800 << 20),
+        inactive_file: None,
         psi_some_avg10: Some(0.5),
     };
     assert!(!mem.pressure_tick(calm, limit));
@@ -190,6 +213,7 @@ fn cgroup_pressure_shrinks_caches_to_the_minimum() {
     // At 90% of memory.high: shrink to the minimum and stay there.
     let near = MemoryUse {
         current: Some(970 << 20),
+        inactive_file: Some(10 << 20),
         psi_some_avg10: Some(0.5),
     };
     assert!(mem.pressure_tick(near, limit));
@@ -202,10 +226,12 @@ fn cgroup_pressure_shrinks_caches_to_the_minimum() {
     assert!(text.contains("strata_memory_pressure 1\n"), "{text}");
     assert!(text.contains("strata_cache_pool_shrinks_total{reason=\"pressure\"} 1\n"));
     assert!(text.contains("strata_cgroup_memory_current_bytes 1017118720\n"));
+    assert!(text.contains("strata_cgroup_memory_working_set_bytes 1006632960\n"));
 
     // Stalls alone (PSI) count as pressure too.
     let stalls = MemoryUse {
         current: None,
+        inactive_file: None,
         psi_some_avg10: Some(25.0),
     };
     assert!(mem.pressure_tick(stalls, None));
@@ -221,4 +247,84 @@ fn cgroup_pressure_shrinks_caches_to_the_minimum() {
     mem.render(&mut text);
     assert!(text.contains("strata_memory_pressure 0\n"));
     assert!(text.contains("strata_cache_pool_bytes{kind=\"min\"} 6291456\n"));
+}
+
+/// Costs for the report (ADR-0058). Run with `cargo test --release -p
+/// stratadb-server --test elastic_cache elastic_cache_costs -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "timing measurement"]
+fn elastic_cache_costs() {
+    use std::time::Instant;
+    use stratadb_common::memory::MemoryTracker;
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    }
+
+    // 1. The reservation hot path: a tree with the reclaimer (and its
+    //    exempt cache region) against a plain tree, alternating.
+    let plain = MemoryTracker::root("process", 1 << 40);
+    let plain_q = plain.child("query", 0).child("t", 0).child("q", 0);
+    let mem = ServerMemory::new(plan(), Quotas::default());
+    let q = mem.query_parent(&tenant(), "hot");
+    let n = 2_000_000u32;
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for _ in 0..9 {
+        for (t, out) in [(&plain_q, &mut a), (&q, &mut b)] {
+            let s = Instant::now();
+            for _ in 0..n {
+                t.try_reserve(4096).unwrap();
+                t.release(4096);
+            }
+            out.push(s.elapsed().as_nanos() as f64 / f64::from(n));
+        }
+    }
+    let ratios: Vec<f64> = a.iter().zip(&b).map(|(x, y)| y / x).collect();
+    println!(
+        "reserve+release, 4 levels: plain {:.1} ns, with reclaimer {:.1} ns, ratio {:.3}",
+        median(a.clone()),
+        median(b.clone()),
+        median(ratios)
+    );
+
+    // 2. A demand reclaim and query time with a full cache vs at minimum.
+    let dir = tempfile::tempdir().unwrap();
+    let (mem, e, cache) = setup(dir.path());
+    let (mut full, mut small, mut reclaim_ms, mut freed) = (vec![], vec![], vec![], vec![]);
+    for _ in 0..7 {
+        while mem.pressure_tick(MemoryUse::default(), None) {}
+        for _ in 0..RELAX_AFTER_TICKS + 8 {
+            mem.pressure_tick(MemoryUse::default(), None);
+        }
+        run(&e, &mem, SCAN);
+        let s = Instant::now();
+        run(&e, &mem, SCAN);
+        full.push(s.elapsed().as_secs_f64() * 1e3);
+        let held = cache.held_bytes();
+        mem.ingest.try_reserve(16 * MIB).unwrap();
+        mem.background.try_reserve(4 * MIB).unwrap();
+        let big = mem.query_parent(&tenant(), "big");
+        let s = Instant::now();
+        big.try_reserve(34 * MIB).unwrap();
+        reclaim_ms.push(s.elapsed().as_secs_f64() * 1e3);
+        freed.push((held - cache.held_bytes()) as f64 / MIB as f64);
+        let s = Instant::now();
+        run(&e, &mem, SCAN);
+        small.push(s.elapsed().as_secs_f64() * 1e3);
+        big.release(34 * MIB);
+        mem.ingest.release(16 * MIB);
+        mem.background.release(4 * MIB);
+    }
+    println!(
+        "demand reclaim of {:.1} MiB: {:.2} ms (median of 7)",
+        median(freed),
+        median(reclaim_ms)
+    );
+    println!(
+        "scan with the column cache full: {:.1} ms; with it at its minimum: {:.1} ms",
+        median(full),
+        median(small)
+    );
 }

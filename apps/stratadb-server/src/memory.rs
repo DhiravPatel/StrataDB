@@ -54,12 +54,13 @@ pub const PSI_SOME_PRESSURE_PCT: f64 = 10.0;
 /// Calm pressure ticks before caches may regrow.
 pub const RELAX_AFTER_TICKS: u64 = 3;
 
-/// Whether the process is under memory pressure: its cgroup's
-/// `memory.current` at or above `watermark` × the cgroup limit
+/// Whether the process is under memory pressure: its cgroup's working set
+/// (`memory.current − inactive_file`, so clean page cache from reading
+/// segments does not count) at or above `watermark` × the cgroup limit
 /// (`min(memory.max, memory.high)`), or memory PSI at or above
 /// [`PSI_SOME_PRESSURE_PCT`].
 pub fn under_pressure(use_: &MemoryUse, limit: Option<u64>, watermark: f64) -> bool {
-    let near_limit = match (use_.current, limit) {
+    let near_limit = match (use_.working_set(), limit) {
         (Some(c), Some(l)) => c as f64 >= l as f64 * watermark,
         _ => false,
     };
@@ -267,6 +268,8 @@ pub struct PressureState {
     pub under_pressure: bool,
     /// `memory.current` of the cgroup at the last tick.
     pub cgroup_current: Option<u64>,
+    /// `memory.current − inactive_file` at the last tick.
+    pub cgroup_working_set: Option<u64>,
     /// `min(memory.max, memory.high)` of the cgroup.
     pub cgroup_limit: Option<u64>,
     pub psi_some_avg10: Option<f64>,
@@ -322,9 +325,14 @@ impl ServerMemory {
         *st = PressureState {
             under_pressure: p,
             cgroup_current: use_.current,
+            cgroup_working_set: use_.working_set(),
             cgroup_limit,
             psi_some_avg10: use_.psi_some_avg10,
-            calm_ticks: if p { 0 } else { st.calm_ticks.saturating_add(1) },
+            calm_ticks: if p {
+                0
+            } else {
+                st.calm_ticks.saturating_add(1)
+            },
         };
         let calm = st.calm_ticks;
         drop(st);
@@ -334,6 +342,7 @@ impl ServerMemory {
                 tracing::warn!(
                     component = "memory",
                     cgroup_current = use_.current,
+                    cgroup_working_set = use_.working_set(),
                     cgroup_limit,
                     psi_some_avg10 = use_.psi_some_avg10,
                     freed_bytes = freed,
@@ -468,7 +477,13 @@ impl ServerMemory {
         if let Some(c) = pr.cgroup_current {
             let _ = writeln!(
                 out,
-                "# HELP strata_cgroup_memory_current_bytes memory.current of the server's cgroup at the last pressure tick.\n# TYPE strata_cgroup_memory_current_bytes gauge\nstrata_cgroup_memory_current_bytes {c}"
+                "# HELP strata_cgroup_memory_current_bytes memory.current of the server's cgroup at the last pressure tick (includes page cache).\n# TYPE strata_cgroup_memory_current_bytes gauge\nstrata_cgroup_memory_current_bytes {c}"
+            );
+        }
+        if let Some(w) = pr.cgroup_working_set {
+            let _ = writeln!(
+                out,
+                "# HELP strata_cgroup_memory_working_set_bytes memory.current minus inactive_file: what pressure is judged on.\n# TYPE strata_cgroup_memory_working_set_bytes gauge\nstrata_cgroup_memory_working_set_bytes {w}"
             );
         }
         let _ = writeln!(
@@ -581,6 +596,7 @@ mod tests {
     fn pressure_is_near_the_cgroup_limit_or_memory_stalls() {
         let u = |current: Option<u64>, psi: Option<f64>| MemoryUse {
             current,
+            inactive_file: None,
             psi_some_avg10: psi,
         };
         let limit = Some(1000);
@@ -591,6 +607,18 @@ mod tests {
         // No cgroup limit and no PSI: never.
         assert!(!under_pressure(&u(Some(u64::MAX), None), None, 0.9));
         assert!(!under_pressure(&MemoryUse::default(), limit, 0.9));
+        // Clean page cache does not count: 950 in use, 300 inactive file.
+        let files = MemoryUse {
+            current: Some(950),
+            inactive_file: Some(300),
+            psi_some_avg10: None,
+        };
+        assert!(!under_pressure(&files, limit, 0.9));
+        let anon = MemoryUse {
+            inactive_file: Some(40),
+            ..files
+        };
+        assert!(under_pressure(&anon, limit, 0.9));
     }
 
     #[test]

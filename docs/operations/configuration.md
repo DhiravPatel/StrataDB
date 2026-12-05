@@ -76,7 +76,7 @@ shows what was read.
 | `[memory] ingest_memory_ratio` | — | 0.10 | memtables. A full region stalls writes until a flush frees memory, then refuses them, retryably and before the WAL append. `memtable_max_bytes` is capped at a quarter of it |
 | `[memory] cache_memory_ratio` | — | 0.30 | caches: decoded columns, partial aggregates and results (evictable), and index filters (not evictable) |
 | `[memory] cache_min_ratio` | — | 0.25 | share of the cache region the evictable caches keep under memory pressure (0–1). The rest is lent to queries, ingest and merges on demand: a reservation that does not fit the process budget shrinks the caches first (ADR-0058) |
-| `[memory] memory_pressure_watermark` | — | 0.90 | shrink the caches to their minimum when the cgroup's `memory.current` reaches this share of `min(memory.max, memory.high)` (0.5–0.99), or when memory PSI `some avg10` ≥ 10%; checked every second |
+| `[memory] memory_pressure_watermark` | — | 0.90 | shrink the caches to their minimum when the cgroup's working set (`memory.current − inactive_file`, so clean page cache does not count) reaches this share of `min(memory.max, memory.high)` (0.5–0.99), or when memory PSI `some avg10` ≥ 10%; checked every second |
 | `[memory] merge_memory_ratio` | — | 0.10 | compaction and retention rewrites; compaction is postponed when it is full |
 | `[memory] max_query_memory_bytes` | — | min(10 GiB, query pool) | per-query limit (at least 64 MiB). The query pool is what remains after 2% control and the three shares above, and must be at least 10% |
 | `[memory] memory_wait_timeout_ms` | — | 0 | how long a query waits for memory before failing (0 = fail fast; at most 600 000) |

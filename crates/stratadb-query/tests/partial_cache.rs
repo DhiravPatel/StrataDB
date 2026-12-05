@@ -245,7 +245,10 @@ fn the_cache_is_bounded_and_charges_its_memory_region() {
     assert_eq!(held, region.used());
     let freed = cache.set_budget(0);
     assert_eq!((freed, cache.held_bytes(), region.used()), (held, 0, 0));
-    assert_eq!(run(&e.snapshot(&a), sql, &opts(Some(&cache), 4)).rows, expected);
+    assert_eq!(
+        run(&e.snapshot(&a), sql, &opts(Some(&cache), 4)).rows,
+        expected
+    );
     assert_eq!(cache.stats().entries, 0, "nothing cached at budget 0");
     cache.set_budget(cache.capacity_bytes());
     run(&e.snapshot(&a), sql, &opts(Some(&cache), 4));

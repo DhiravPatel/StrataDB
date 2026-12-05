@@ -1424,7 +1424,7 @@ impl Engine {
         self.shared.snapshots()
     }
 
-/// The decoded column cache as an evictable cache, for the process's
+    /// The decoded column cache as an evictable cache, for the process's
     /// elastic cache pool (STRATA-SYS-05-008); `None` when disabled.
     pub fn column_cache_reclaimable(
         &self,

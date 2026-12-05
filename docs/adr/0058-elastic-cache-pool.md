@@ -83,12 +83,18 @@
 
 ### Pressure (SYS-02-029)
 - **The tick:** every second the server reads the cgroup's
-  `memory.current` and memory PSI. PSI comes from the cgroup's
-  `memory.pressure`, else `/proc/pressure/memory`.
+  `memory.current`, the `inactive_file` line of `memory.stat`, and memory
+  PSI. PSI comes from the cgroup's `memory.pressure`, else
+  `/proc/pressure/memory`.
 - **Under pressure** means either:
-  - `memory.current ≥ memory_pressure_watermark` (default 0.90) ×
+  - the working set, `memory.current − inactive_file`, is at least
+    `memory_pressure_watermark` (default 0.90) ×
     `min(memory.max, memory.high)` (ADR-0057);
   - PSI `some avg10 ≥ 10%`.
+- **Why the working set:** `memory.current` includes page cache. A
+  database reading segment files keeps it near the limit with clean,
+  reclaimable pages, so judging on it would hold the caches at their
+  minimum all the time. This is the working set kubelet evicts on.
 - **Response:** the caches shrink to the minimum, with one warning when
   pressure starts.
 - **Recovery:** after 3 calm ticks the budgets regrow by ⅛ of capacity per
@@ -130,7 +136,10 @@
   - the plan's `cache_min` and `query_elastic`;
   - setting validation;
   - `under_pressure` at the watermark boundary and from PSI, never
-    without data.
+    without data;
+  - clean page cache is not pressure.
+- **`cgroup`:** `inactive_file` parsing and the working set; a live,
+  ignored Linux test of the working set against page cache and heap.
 - **Config:** both keys parse and are range-checked.
 - **`tests/elastic_cache.rs`:** a real engine and its 24 MiB column
   cache, inside a 64 MiB server memory tree.
@@ -151,14 +160,42 @@
   answers are unchanged, and a restored budget refills.
 - **HTTP:** `/admin/memory` reports `cache_pool` and `pressure`, and
   `/metrics` has the new series.
-- **Mutations:** listed in the report.
+- **Mutations:** 17, listed in the report.
 
 ## Evidence
-Report `benchmarks/reports/2026-12-05-elastic-cache-pool.md`.
+Report `benchmarks/reports/2026-12-05-elastic-cache-pool.md`. The
+laptop's load average was 233–249 during the timings.
+- **Correctness:**
+  - a 36 MiB query that did not fit beside the full column cache
+    succeeded: the cache freed the shortfall (8.3 MB) plus less than one
+    entry, and kept its 6 MiB minimum;
+  - query results were identical;
+  - with the `no loan` or `no reclaimer` mutation, the reservation
+    fails.
+- **Cost:**
+  - the reservation hot path showed no measurable change (with/plain
+    0.88–0.95 at that load);
+  - a demand reclaim of about 6 MiB took 1.6–1.9 ms;
+  - a scan with the cache at its minimum was about 15–20% slower than
+    with it full. That is the hit-rate cost of giving memory to
+    queries.
+- **Working set on Linux 6.8, `--memory=512m`:**
+  - a 160 MiB file raised `memory.current` to 423 MiB, but the working
+    set only to 164 MiB;
+  - a 160 MiB heap allocation then raised `memory.current` to 511 MiB
+    (99.8% of the limit) and the working set to 325 MiB.
+  So judging on the raw value would have reported pressure from clean
+  page cache.
+- **Mutations:** 17 applied, all caught. One (an equal split instead of a
+  proportional one) first survived, and is caught after the test's
+  caches were made unequal.
 
 ## Alternatives rejected
 - **Enforce a hard cache-region limit:** caches would still keep memory
   queries need, and index filters (not evictable) could fill the region.
+- **Judge pressure on raw `memory.current`:** clean page cache from
+  reading segments would hold caches at their minimum (measured: 99.8% of
+  the limit with a 63% working set).
 - **Shrink every shard to an even share:** with large column entries
   this freed about twice the shortfall in the first version of the test
   (16.1 MB for 8.3 MB). The current cut evicts from the fullest shard

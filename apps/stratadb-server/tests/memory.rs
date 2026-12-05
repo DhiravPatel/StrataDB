@@ -188,7 +188,10 @@ async fn tenant_quotas_regions_and_visibility() {
     assert_eq!(m["plan"]["budget"], 1u64 << 30);
     // The elastic cache pool and the pressure reading (ADR-0058).
     let cache_min = m["plan"]["cache_min"].as_u64().unwrap();
-    assert_eq!(m["cache_pool"]["stats"]["min_bytes"].as_u64(), Some(cache_min));
+    assert_eq!(
+        m["cache_pool"]["stats"]["min_bytes"].as_u64(),
+        Some(cache_min)
+    );
     assert_eq!(
         m["plan"]["query_elastic"].as_u64().unwrap(),
         m["plan"]["query"].as_u64().unwrap() + m["plan"]["cache"].as_u64().unwrap() - cache_min

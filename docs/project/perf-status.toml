@@ -503,7 +503,8 @@ evidence = "crates/stratadb-query/src/fingerprint.rs (token-normalized: literals
 # ---------------------------------------------------------------- P1-6 --
 [req."STRATA-SYS-02-029"]
 status = "IMPLEMENTED"
-evidence = "crates/stratadb-common/src/memory.rs detect_memory_limit (cgroup v2 smallest memory.max / memory.high of the cgroup and its ancestors (ADR-0057) / v1 limit_in_bytes, else physical memory); apps/stratadb-server/src/memory.rs MemorySettings::plan (budget = max_server_memory_ratio, default 0.80, or max_server_memory_bytes); startup log and GET /api/v1/admin/memory; unit tests"
+evidence = "memory.high response (ADR-0058): every second the server reads memory.current, inactive_file and memory PSI; a working set at 90% of min(memory.max, memory.high) or PSI some >= 10% shrinks the evictable caches to their minimum (ServerMemory::pressure_tick, tests/elastic_cache.rs, live Linux working-set check). crates/stratadb-common/src/memory.rs detect_memory_limit (cgroup v2 smallest memory.max / memory.high of the cgroup and its ancestors (ADR-0057) / v1 limit_in_bytes, else physical memory); apps/stratadb-server/src/memory.rs MemorySettings::plan (budget = max_server_memory_ratio, default 0.80, or max_server_memory_bytes); startup log and GET /api/v1/admin/memory; unit tests"
+note = "pressure is polled every second from the cgroup files rather than through PSI poll() triggers (needs libc; SYS-02-030 open); no pressure signal on cgroup v1 or macOS"
 
 [req."STRATA-SYS-05-005"]
 status = "PARTIAL"
@@ -519,6 +520,11 @@ note = "per worker context rather than a thread_local, which gives the same boun
 status = "PARTIAL"
 evidence = "on a failed reservation a query waits up to memory_wait_timeout_ms ([memory], default 0 = fail fast), then fails with MEMORY_LIMIT_EXCEEDED naming the tracker path, requested bytes, usage, limit and the top 5 consumers (other tenants shown as <other>); tests memory::tests, query tests/memory.rs, server tests/memory.rs"
 note = "no spill-capable operators exist yet (step 1); the error kind is resource_exhausted with MEMORY_LIMIT_EXCEEDED in the message"
+
+[req."STRATA-SYS-05-008"]
+status = "IMPLEMENTED"
+evidence = "crates/stratadb-common/src/cachepool.rs CachePool + Reclaimable (column, partial, result caches); MemoryTracker reclaimer: a reservation failing at the process budget shrinks caches by the shortfall (never below cache_min = cache_min_ratio x cache region, default 0.25) and retries; query pool limit = query + cache - cache_min; tests cache/cachepool unit, server tests/elastic_cache.rs (real engine: query succeeds after the cache gives way, fails only with caches at minimum), 17 mutations caught (ADR-0058, benchmarks/reports/2026-12-05-elastic-cache-pool.md)"
+note = "index filters in the cache region are not evictable; no spill operators yet (SYS-05-007 step 1)"
 
 [req."STRATA-SYS-05-009"]
 status = "IMPLEMENTED"

@@ -759,9 +759,7 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
             .map_or(d.wait_timeout, Duration::from_millis),
         untracked_warn_ratio: m.untracked_warn_ratio.unwrap_or(d.untracked_warn_ratio),
         cache_min_ratio: m.cache_min_ratio.unwrap_or(d.cache_min_ratio),
-        pressure_watermark: m
-            .memory_pressure_watermark
-            .unwrap_or(d.pressure_watermark),
+        pressure_watermark: m.memory_pressure_watermark.unwrap_or(d.pressure_watermark),
     };
     memory.validate()?;
     Ok(Resolved {

@@ -210,6 +210,34 @@ P3-1..4 are **done** (ADR-0040).
 `strata-studio serve`, see `docs/studio/README.md`). Its server requests are
 done (ADR-0042).
 
+The elastic cache pool is **done** (ADR-0058).
+- **Pieces:**
+  - `ShardedLru::set_byte_budget`;
+  - `stratadb_common::cachepool::{CachePool, Reclaimable}`;
+  - `MemoryTracker::{set_reclaimer, set_reclaim_exempt}`: `try_reserve`
+    calls the reclaimer of the refusing node and retries once;
+  - `ServerMemory` sets the reclaimer on the root, marks the cache
+    region exempt, gives the query pool the limit `plan.query_elastic`,
+    has `register_cache`, and has `pressure_tick` (1 s loop in
+    `main.rs`);
+  - `cgroup::MemoryUse` with `working_set()`.
+- **Registered caches:** the main engine's column cache
+  (`Engine::column_cache_reclaimable`), the query log's, and the partial
+  and result caches in `AppState::with_memory`.
+- **Tests:** `tests/elastic_cache.rs` (plus the ignored
+  `elastic_cache_costs`), `cachepool::tests`, and the live
+  `cgroup::tests::live_working_set_excludes_clean_page_cache` under
+  `docker --memory=512m`.
+- **Process note:** the user commits at any time. Mutation backups must
+  live in the scratchpad (commit 80b59eb captured a mutated
+  `colcache.rs` and a stray `colcache.rs.mutbak`; the working tree fixes
+  the former, and the latter is a tracked file the owner may delete).
+- **Next:**
+  - evictable index filters;
+  - spill;
+  - PSI triggers;
+  - per-tenant CPU/memory quotas (SYS-01-023).
+
 Effective cgroup v2 limits are **done** (ADR-0057).
 - **Module:** `stratadb_common::cgroup`: pure parsers plus
   `Limits::read_from(proc_self_cgroup, reader)`, which walks the cgroup and
