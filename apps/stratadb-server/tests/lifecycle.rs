@@ -106,7 +106,12 @@ async fn lifecycles_are_tracked_and_exported() {
     let (st, b) = req(addr, "GET", "/api/v1/ready", "", "").await;
     assert_eq!(
         (st, serde_json::from_str::<Value>(&b).unwrap()),
-        (200, json!({"status": "ready", "state": "READY"}))
+        (
+            200,
+            json!({"status": "ready", "state": "READY", "device": {
+                "state": "UNKNOWN", "reason": null,
+                "fsync_baseline_p99_s": null, "read_baseline_p99_s": null}})
+        )
     );
 
     // Inserts: 3 accepted requests, 1 rejected (nothing valid).
@@ -254,10 +259,12 @@ async fn lifecycles_are_tracked_and_exported() {
     // SIGTERM: draining servers are not ready.
     life.draining();
     let (st, b) = req(addr, "GET", "/api/v1/ready", "", "").await;
+    let v = serde_json::from_str::<Value>(&b).unwrap();
     assert_eq!(
-        (st, serde_json::from_str::<Value>(&b).unwrap()),
-        (503, json!({"status": "unavailable", "state": "DRAINING"}))
+        (st, v["status"].clone(), v["state"].clone()),
+        (503, json!("unavailable"), json!("DRAINING"))
     );
+    assert!(v["device"]["state"].is_string(), "{v}");
     life.stopped();
     assert_eq!(life.server(), ServerState::Stopped);
     let (_, text) = req(addr, "GET", "/api/v1/metrics", &ops, "").await;

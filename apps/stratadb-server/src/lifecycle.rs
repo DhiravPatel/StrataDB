@@ -31,8 +31,17 @@ pub struct DeviceThresholds {
     pub baseline_samples: u64,
     /// fsyncs a window needs before its p99 counts as evidence.
     pub window_samples: u64,
-    /// A window is slow when its p99 exceeds `factor ×` the baseline p99.
+    /// A window is slow when its fsync p99 exceeds `factor ×` the baseline.
     pub factor: f64,
+    /// Reads are slow when their window p99 exceeds `read_factor ×` the
+    /// read baseline (spec STRATA-SYS-04-024: 10×).
+    pub read_factor: f64,
+    /// The read baseline is never taken below this: page-cache hits make a
+    /// read p99 of microseconds, against which any cold read would look
+    /// slow (the default 1 ms makes 10 ms the degraded threshold).
+    pub read_baseline_floor: f64,
+    /// Reads a window needs before its p99 counts as evidence.
+    pub read_window_samples: u64,
     /// Slow windows for this long: `HEALTHY → DEGRADED` (spec: 30 s).
     pub degrade_after: Duration,
     /// No slow window for this long: `DEGRADED → HEALTHY` (spec: 5 min).
@@ -45,32 +54,128 @@ impl Default for DeviceThresholds {
             baseline_samples: 64,
             window_samples: 16,
             factor: 4.0,
+            read_factor: 10.0,
+            read_baseline_floor: 0.001,
+            read_window_samples: 64,
             degrade_after: Duration::from_secs(30),
             recover_after: Duration::from_secs(300),
         }
     }
 }
 
-/// Device health from WAL fsync latency (spec IX.22.8).
-///
-/// - The **baseline** is the p99 of the first `baseline_samples` fsyncs,
-///   then follows healthy windows slowly (EWMA, weight 1/8) so a device that
-///   is gradually busier is not called degraded.
-/// - Each tick's **window** is the difference of two histogram snapshots;
-///   windows with too few fsyncs carry no evidence either way.
-/// - An I/O failure (the engine is fail-stopped) moves a known device to
-///   `FAILED`, which only an operator clears (a restart starts `UNKNOWN`).
-///
-/// p99 values are histogram bucket upper bounds, so `factor` should be at
-/// least the bucket ratio (the WAL buckets are ~2–2.5× apart).
+/// One latency signal: a baseline p99 and the current run of slow or
+/// normal windows.
 #[derive(Debug)]
-pub struct DeviceMonitor {
-    th: DeviceThresholds,
-    life: Tracker<DeviceState>,
+struct Signal {
+    factor: f64,
+    floor: f64,
+    window_samples: u64,
     last: Option<HistogramSnapshot>,
     baseline: Option<f64>,
     slow_since: Option<Instant>,
     normal_since: Option<Instant>,
+    /// The last window's p99 (seconds), when it carried evidence.
+    last_p99: Option<f64>,
+}
+
+impl Signal {
+    fn new(factor: f64, floor: f64, window_samples: u64) -> Self {
+        Self {
+            factor,
+            floor,
+            window_samples,
+            last: None,
+            baseline: None,
+            slow_since: None,
+            normal_since: None,
+            last_p99: None,
+        }
+    }
+
+    /// Take the cumulative histogram; set the baseline once `baseline_samples`
+    /// are in; then classify the window. `learn` lets a normal window move
+    /// the baseline (only while the device is healthy).
+    fn observe(
+        &mut self,
+        now: Instant,
+        cum: &HistogramSnapshot,
+        baseline_samples: u64,
+        learn: bool,
+    ) {
+        let window = diff(cum, self.last.as_ref());
+        self.last = Some(cum.clone());
+        let Some(base) = self.baseline else {
+            if cum.count >= baseline_samples {
+                self.baseline = p99(cum).map(|b| b.max(self.floor));
+            }
+            return;
+        };
+        if window.count < self.window_samples {
+            // No evidence: an idle device counts as normal.
+            self.last_p99 = None;
+            self.slow_since = None;
+            self.normal_since.get_or_insert(now);
+            return;
+        }
+        let wp = p99(&window).unwrap_or(0.0);
+        self.last_p99 = Some(wp);
+        if wp > self.factor * base {
+            self.normal_since = None;
+            self.slow_since.get_or_insert(now);
+        } else {
+            self.slow_since = None;
+            self.normal_since.get_or_insert(now);
+            if learn {
+                self.baseline = Some((base + (wp - base) / 8.0).max(self.floor));
+            }
+        }
+    }
+
+    fn slow_for(&self, now: Instant, d: Duration) -> bool {
+        self.slow_since.is_some_and(|t| now.duration_since(t) >= d)
+    }
+
+    fn normal_for(&self, now: Instant, d: Duration) -> bool {
+        // A signal without a baseline yet has no say.
+        self.baseline.is_none()
+            || self
+                .normal_since
+                .is_some_and(|t| now.duration_since(t) >= d)
+    }
+}
+
+/// Device health from storage latency (spec IX.22.8, STRATA-SYS-04-024).
+///
+/// Two signals, each with its own baseline:
+/// - **WAL fsync p99** (required): the baseline is the p99 of the first
+///   `baseline_samples` fsyncs; `UNKNOWN → HEALTHY` once it is known.
+/// - **Data-device read p99** (optional, from the I/O engine's per-device
+///   histograms, STRATA-SYS-04-023): its baseline is taken the same way,
+///   but never below `read_baseline_floor`.
+///
+/// Baselines follow healthy windows slowly (EWMA, weight 1/8) so a device
+/// that is gradually busier is not called degraded. Each tick's window is
+/// the difference of two histogram snapshots; windows with too few samples
+/// carry no evidence either way.
+/// - **Degrading:** if either signal is slow (its window p99 above its
+///   factor × baseline) for `degrade_after`, the device is `DEGRADED`.
+/// - **Recovering:** once every signal has been normal for
+///   `recover_after`, it is `HEALTHY` again.
+/// - **Failure:** an I/O failure (the engine is fail-stopped) moves a known
+///   device to `FAILED`, which only an operator clears (a restart starts
+///   `UNKNOWN`).
+///
+/// p99 values are histogram bucket upper bounds, so a factor should be at
+/// least the bucket ratio (the WAL buckets are ~2–2.5× apart, the read
+/// buckets 2–2.5×).
+#[derive(Debug)]
+pub struct DeviceMonitor {
+    th: DeviceThresholds,
+    life: Tracker<DeviceState>,
+    fsync: Signal,
+    read: Signal,
+    /// Which signal degraded the device (for logs and status).
+    reason: Option<&'static str>,
 }
 
 fn diff(now: &HistogramSnapshot, before: Option<&HistogramSnapshot>) -> HistogramSnapshot {
@@ -100,10 +205,13 @@ impl DeviceMonitor {
         Self {
             th,
             life: Tracker::new(DeviceState::Unknown),
-            last: None,
-            baseline: None,
-            slow_since: None,
-            normal_since: None,
+            fsync: Signal::new(th.factor, 0.0, th.window_samples),
+            read: Signal::new(
+                th.read_factor,
+                th.read_baseline_floor,
+                th.read_window_samples,
+            ),
+            reason: None,
         }
     }
 
@@ -113,7 +221,22 @@ impl DeviceMonitor {
 
     /// Baseline fsync p99 in seconds, once measured.
     pub fn baseline(&self) -> Option<f64> {
-        self.baseline
+        self.fsync.baseline
+    }
+
+    /// Baseline read p99 in seconds, once measured.
+    pub fn read_baseline(&self) -> Option<f64> {
+        self.read.baseline
+    }
+
+    /// The last window's read p99, when it carried evidence.
+    pub fn read_p99(&self) -> Option<f64> {
+        self.read.last_p99
+    }
+
+    /// Which latency degraded the device (`"fsync"` or `"read"`).
+    pub fn reason(&self) -> Option<&'static str> {
+        self.reason
     }
 
     /// Feed the cumulative fsync histogram and whether the engine has failed
@@ -124,8 +247,24 @@ impl DeviceMonitor {
         fsync: &HistogramSnapshot,
         io_failed: bool,
     ) -> DeviceState {
-        let window = diff(fsync, self.last.as_ref());
-        self.last = Some(fsync.clone());
+        self.observe_with_reads(now, fsync, None, io_failed)
+    }
+
+    /// Like [`observe`](Self::observe), with the data device's cumulative
+    /// read-latency histogram as a second signal.
+    pub fn observe_with_reads(
+        &mut self,
+        now: Instant,
+        fsync: &HistogramSnapshot,
+        reads: Option<&HistogramSnapshot>,
+        io_failed: bool,
+    ) -> DeviceState {
+        let learn = self.state() == DeviceState::Healthy;
+        self.fsync
+            .observe(now, fsync, self.th.baseline_samples, learn);
+        if let Some(r) = reads {
+            self.read.observe(now, r, self.th.baseline_samples, learn);
+        }
         if io_failed {
             if matches!(self.state(), DeviceState::Healthy | DeviceState::Degraded) {
                 self.life.to(DeviceState::Failed, "storage I/O failure");
@@ -135,59 +274,59 @@ impl DeviceMonitor {
         }
         match self.state() {
             DeviceState::Unknown => {
-                if fsync.count >= self.th.baseline_samples {
-                    self.baseline = p99(fsync);
+                if self.fsync.baseline.is_some() {
                     self.life
                         .to(DeviceState::Healthy, "baseline latency measured");
                     tracing::info!(
                         component = "device",
-                        baseline_p99_s = self.baseline,
+                        baseline_p99_s = self.fsync.baseline,
                         "device HEALTHY: fsync baseline measured"
                     );
                 }
+                self.state()
             }
-            DeviceState::Healthy | DeviceState::Degraded => {
-                let (Some(base), true) = (self.baseline, window.count >= self.th.window_samples)
-                else {
-                    // No evidence: an idle device counts as normal.
-                    self.slow_since = None;
-                    self.normal_since.get_or_insert(now);
-                    return self.settle(now);
-                };
-                let wp = p99(&window).unwrap_or(0.0);
-                if wp > self.th.factor * base {
-                    self.normal_since = None;
-                    self.slow_since.get_or_insert(now);
-                } else {
-                    self.slow_since = None;
-                    self.normal_since.get_or_insert(now);
-                    if self.state() == DeviceState::Healthy {
-                        self.baseline = Some(base + (wp - base) / 8.0);
-                    }
-                }
-                return self.settle(now);
-            }
-            DeviceState::Failed => {}
+            DeviceState::Healthy | DeviceState::Degraded => self.settle(now),
+            DeviceState::Failed => self.state(),
         }
-        self.state()
     }
 
     fn settle(&mut self, now: Instant) -> DeviceState {
-        let for_at_least =
-            |since: Option<Instant>, d: Duration| since.is_some_and(|t| now.duration_since(t) >= d);
+        let d = self.th.degrade_after;
         match self.state() {
-            DeviceState::Healthy if for_at_least(self.slow_since, self.th.degrade_after) => {
-                self.life
-                    .to(DeviceState::Degraded, "fsync p99 above factor × baseline");
-                tracing::warn!(
-                    component = "device",
-                    baseline_p99_s = self.baseline,
-                    "device DEGRADED: fsync p99 above {}× baseline for {:?}",
-                    self.th.factor,
-                    self.th.degrade_after
-                );
+            DeviceState::Healthy => {
+                let why = if self.fsync.slow_for(now, d) {
+                    Some((
+                        "fsync",
+                        "fsync p99 above factor × baseline",
+                        self.th.factor,
+                        self.fsync.baseline,
+                    ))
+                } else if self.read.slow_for(now, d) {
+                    Some((
+                        "read",
+                        "read p99 above 10× baseline",
+                        self.th.read_factor,
+                        self.read.baseline,
+                    ))
+                } else {
+                    None
+                };
+                if let Some((sig, note, factor, base)) = why {
+                    self.reason = Some(sig);
+                    self.life.to(DeviceState::Degraded, note);
+                    tracing::warn!(
+                        component = "device",
+                        signal = sig,
+                        baseline_p99_s = base,
+                        "device DEGRADED: {sig} p99 above {factor}× baseline for {d:?}"
+                    );
+                }
             }
-            DeviceState::Degraded if for_at_least(self.normal_since, self.th.recover_after) => {
+            DeviceState::Degraded
+                if self.fsync.normal_for(now, self.th.recover_after)
+                    && self.read.normal_for(now, self.th.recover_after) =>
+            {
+                self.reason = None;
                 self.life.to(DeviceState::Healthy, "latency normal");
                 tracing::info!(component = "device", "device HEALTHY again");
             }
@@ -247,6 +386,19 @@ impl Lifecycle {
 
     pub fn device(&self) -> DeviceState {
         lock(&self.device).state()
+    }
+
+    /// The device state and, when degraded, which latency caused it
+    /// (`"fsync"` or `"read"`), with the baselines (seconds).
+    pub fn device_health(&self) -> serde_json::Value {
+        use stratadb_common::state::State as _;
+        let m = lock(&self.device);
+        serde_json::json!({
+            "state": m.state().name(),
+            "reason": m.reason(),
+            "fsync_baseline_p99_s": m.baseline(),
+            "read_baseline_p99_s": m.read_baseline(),
+        })
     }
 
     /// Configuration loaded; opening the engine (WAL replay) next.
@@ -312,7 +464,16 @@ impl Lifecycle {
         }
         let failed = engine.failure();
         let fsync = engine.stats().wal_metrics.sync_seconds;
-        let device = lock(&self.device).observe(now, &fsync, failed.is_some());
+        // Read latency of the data directory's device (STRATA-SYS-04-024).
+        let reads = engine.data_device().and_then(|dev| {
+            engine
+                .io_device_stats()
+                .into_iter()
+                .find(|d| d.dev == dev)
+                .map(|d| d.read)
+        });
+        let device =
+            lock(&self.device).observe_with_reads(now, &fsync, reads.as_ref(), failed.is_some());
         let read_only = failed.is_some() || engine.disk_below_reserve();
         let table_ro = {
             let mut g = lock(&self.table);
@@ -421,6 +582,65 @@ mod tests {
             m.observe(at(400), &h.snapshot(), false),
             DeviceState::Failed
         );
+    }
+
+    /// STRATA-SYS-04-024: data-device reads slower than 10× their baseline
+    /// for 30 s degrade the device; page-cache-fast reads cannot set a
+    /// microsecond baseline (the 1 ms floor), so ordinary cold reads do not.
+    #[test]
+    fn slow_reads_degrade_the_device_and_cache_hits_do_not_set_the_bar() {
+        let mut m = DeviceMonitor::new(DeviceThresholds::default());
+        let fsync = Histogram::latency();
+        let reads = Histogram::stage();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let feed = |h: &Histogram, n: usize, v: f64| (0..n).for_each(|_| h.observe(v));
+        let tick = |m: &mut DeviceMonitor, s: u64| {
+            m.observe_with_reads(at(s), &fsync.snapshot(), Some(&reads.snapshot()), false)
+        };
+        // Baselines: fsync 0.5 ms; reads at 20 µs (page cache) → floored to 1 ms.
+        feed(&fsync, 64, 0.0005);
+        feed(&reads, 64, 0.000_02);
+        assert_eq!(tick(&mut m, 0), DeviceState::Healthy);
+        assert_eq!(m.read_baseline(), Some(0.001));
+        // Cold reads at 5 ms are within 10 × 1 ms: healthy for minutes.
+        for s in (10..200).step_by(10) {
+            feed(&reads, 100, 0.005);
+            assert_eq!(tick(&mut m, s), DeviceState::Healthy, "at {s} s");
+        }
+        // Too few reads in a window carry no evidence.
+        feed(&reads, 10, 1.0);
+        assert_eq!(tick(&mut m, 210), DeviceState::Healthy);
+        // Reads at 50 ms (> 10 × baseline) for 30 s: DEGRADED, by reads.
+        let mut s = 220;
+        while m.state() == DeviceState::Healthy {
+            feed(&reads, 100, 0.05);
+            tick(&mut m, s);
+            assert!(s <= 260, "degraded within 30 s of slow windows");
+            s += 10;
+        }
+        assert_eq!(m.state(), DeviceState::Degraded);
+        assert_eq!(m.reason(), Some("read"));
+        assert!(m.read_p99().unwrap() >= 0.05);
+        // Normal again for 5 minutes: HEALTHY, reason cleared.
+        let start = s;
+        while m.state() == DeviceState::Degraded {
+            feed(&reads, 100, 0.002);
+            tick(&mut m, s);
+            assert!(s <= start + 320, "recovered after 5 min of normal windows");
+            s += 10;
+        }
+        assert!(s - start >= 300);
+        assert_eq!(m.state(), DeviceState::Healthy);
+        assert_eq!(m.reason(), None);
+        // Without read samples (no per-device stats) the monitor is the
+        // fsync-only monitor.
+        let mut f = DeviceMonitor::new(DeviceThresholds::default());
+        assert_eq!(
+            f.observe(at(0), &fsync.snapshot(), false),
+            DeviceState::Healthy
+        );
+        assert_eq!(f.read_baseline(), None);
     }
 
     #[test]

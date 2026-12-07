@@ -1119,6 +1119,32 @@ async fn admin_views_and_actions_are_proxied() {
         (400, json!("unsupported"), json!("upstream"))
     );
     assert_eq!(get(s, "/api/servers/local/admin/secrets").await.status, 404);
+
+    // Object explorer and dashboard sources (pgAdmin-style UI).
+    let who = get(s, "/api/servers/local/whoami").await;
+    assert_eq!(who.status, 200, "{}", who.body);
+    assert_eq!(who.json()["tenant"], "acme");
+    assert!(who.json()["permissions"].as_array().unwrap().len() >= 5);
+    let schema = get(s, "/api/servers/local/schema").await;
+    assert_eq!(schema.status, 200, "{}", schema.body);
+    let tables = schema.json()["tables"].as_array().unwrap().clone();
+    assert_eq!(tables[0]["name"], "logs");
+    assert!(tables[0]["columns"].as_array().unwrap().len() >= 14);
+    let q = get(s, "/api/servers/local/queries").await;
+    assert_eq!(q.status, 200, "{}", q.body);
+    assert!(q.json()["queries"].is_array());
+    let b = get(s, "/api/servers/local/admin/backup").await;
+    assert_eq!(b.status, 200, "{}", b.body);
+    assert_eq!(b.json()["enabled"], true);
+    let t = get(s, "/api/servers/local/admin/throttle").await;
+    assert_eq!(t.status, 200, "{}", t.body);
+    assert!(t.json()["rate"].is_u64());
+    // The query-only token cannot see cluster views; the 403 is relayed.
+    assert_eq!(
+        get(s, "/api/servers/limited/admin/throttle").await.status,
+        403
+    );
+    assert_eq!(get(s, "/api/servers/limited/schema").await.status, 200);
     let w = get(s, "/api/servers/local/admin/workload").await.json();
     assert_eq!(w["classes"].as_array().unwrap().len(), 3);
 

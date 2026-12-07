@@ -256,6 +256,25 @@
   they give false verdicts: the A/A test found 9 of 27. CI runs only the
   smoke scenario until a dedicated runner exists. The ledger records CPU ns,
   not cycles.
+- Per-device I/O latency (ADR-0061):
+  - **Cost:** every storage system call pays about 58 ns to be timed,
+    about 10% of a fully page-cached 4 KiB read and under 1% of a device
+    read.
+  - **Degraded device:** it is reported, but nothing is placed elsewhere
+    (one data directory).
+  - **Not measured end to end:** device degradation by read latency was
+    tested with synthetic histograms only.
+- Compaction write throttle (ADR-0059):
+  - **One rate per engine:** there are no per-device rates.
+  - **Not persisted:** a live change (`PUT /admin/compaction/throttle`) is
+    lost on restart.
+  - **Only writes:** compaction reads and CPU have no budget.
+  - **Defaults before measurement:** the automatic rate is 64 MiB/s until a
+    flush of at least 4 MiB has been measured.
+  - **A small effect here:** on the development laptop (fast NVMe,
+    CPU-bound compaction), pacing lowered commit p50/p99 during compaction
+    by only 3–22%, in 3 noisy rounds. Slow or shared devices, where it
+    matters, were not measured.
 - Effective cgroup limits (ADR-0057):
   - **Read once:** CPU and memory limits are read at startup. After a
     container's limits change, restart the server; only throttling is

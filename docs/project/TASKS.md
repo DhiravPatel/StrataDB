@@ -68,6 +68,22 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
    (ADR-0027). ✅ **P1-3b** writes (segment writer, WAL, manifest, backup)
    and WAL replay routed; write-fault tests (report 2026-11-26-io-write-path).
    ☐ in-flight bounds (SYS-04-008); io_uring backend (Linux).
+   ✅ **P1-3c** Compaction write throttle (SYS-04-022, ADR-0059):
+   - a token bucket paces background rewrites in 1 MiB chunks;
+   - automatic = 50% of the flush-measured device bandwidth, ×4 when
+     the foreground is idle, live via
+     `PUT /api/v1/admin/compaction/throttle`;
+   - the pacing stops when foreground work waits for the manifest lock,
+     or at close;
+   - `stats()` no longer waits for the manifest lock.
+   ☐ CPU and read budgets for compaction (SYS-01-021);
+   `sync_file_range` (SYS-04-021).
+   ✅ **P1-3d** Per-device I/O latency (SYS-04-023, ADR-0061):
+   - read, write and flush histograms per device:
+     `strata_io_latency_seconds{device,op}`;
+   - device health also degrades on data-device read p99 above 10× its
+     baseline (floored at 1 ms) for 30 s (SYS-04-024; no placement, since
+     there is one data directory).
 4. ✅ **P1-4** `strata doctor host` VIII.2 checklist (SYS-02-*), including
    raising RLIMIT_NOFILE (SYS-02-036).
    ✅ **P1-4b** Effective cgroup v2 limits (SYS-02-027/028, ADR-0057):
@@ -295,6 +311,10 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
     dashboards rescan only new and edge segments (ADR-0045).
 11. ✅ **ARCH-09-001** Whole-query result cache: opt-in per query with a
     TTL, keyed by plan and snapshot identity (ADR-0046).
-12. ☐ **StrataStudio follow-up:** use `whoami` for permissions and
-    `schema` for the object browser, instead of probing and the fixed
-    column list.
+12. ✅ **StrataStudio workbench** (ADR-0060): a desktop-admin-tool layout
+    (menu bar, Object Explorer, selection-following Dashboard, Properties,
+    SQL, Statistics, Dependencies and Dependents tabs, and a Query Tool
+    with Data Output, Messages and Explain).
+    - The object browser uses `schema` and `whoami`.
+    - New proxies: `whoami`, `schema` and `queries`, and the backup list
+      and throttle admin views.

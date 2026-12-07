@@ -149,6 +149,9 @@ pub fn router(st: AppState) -> Router {
         .route(&format!("{srv}/health"), get(api::health))
         .route(&format!("{srv}/ready"), get(api::ready))
         .route(&format!("{srv}/version"), get(api::version))
+        .route(&format!("{srv}/whoami"), get(api::whoami))
+        .route(&format!("{srv}/schema"), get(api::schema))
+        .route(&format!("{srv}/queries"), get(api::queries))
         .route(&format!("{srv}/query"), post(api::query))
         .route(
             &format!("{srv}/query/{{id}}"),

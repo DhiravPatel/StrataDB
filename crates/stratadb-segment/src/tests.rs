@@ -638,3 +638,97 @@ fn false_negatives_are_detected() {
         vec!["ngram(body)".to_owned()]
     );
 }
+
+/// Throttled writes (STRATA-SYS-04-022) produce the same file, paced at the
+/// limiter's rate in 1 MiB chunks; a bypass lets the rest through at once.
+#[test]
+fn throttled_writes_are_identical_and_paced() {
+    use std::sync::Arc;
+    use stratadb_common::ratelimit::{Clock, ManualClock, RateLimiter, CHUNK_BYTES};
+    let dir = tempfile::tempdir().unwrap();
+    // Bodies that do not compress: about 3 MiB of segment.
+    let events: Vec<Event> = (0..3000)
+        .map(|i| {
+            let mut e = event(i);
+            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let body: String = (0..1000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    char::from(b'!' + (x % 90) as u8)
+                })
+                .collect();
+            e.body = Some(Value::String(body));
+            e
+        })
+        .collect();
+    let write_with = |name: &str, throttle: Option<&WriteThrottle<'_>>| {
+        let mut rows: Vec<RowRef<'_>> = events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| RowRef {
+                seq: i as u64,
+                idx: 0,
+                event: e,
+            })
+            .collect();
+        write_segment_throttled(
+            &*stratadb_common::io::default_io(),
+            &dir.path().join(name),
+            1,
+            &tenant(),
+            &mut rows,
+            123,
+            Vec::new(),
+            &WriteOptions::default(),
+            None,
+            throttle,
+        )
+        .unwrap()
+    };
+    let plain = write_with("a.sseg", None);
+    assert!(
+        plain.file_bytes > 2 * CHUNK_BYTES as u64,
+        "{}",
+        plain.file_bytes
+    );
+    assert!(!plain.throttle_bypassed);
+
+    let clock = Arc::new(ManualClock::default());
+    let mib = CHUNK_BYTES as u64;
+    let limiter = RateLimiter::with_clock(mib, 0, Arc::clone(&clock) as Arc<dyn Clock>);
+    let never = || false;
+    let paced = write_with(
+        "b.sseg",
+        Some(&WriteThrottle {
+            limiter: &limiter,
+            bypass: &never,
+        }),
+    );
+    let a = std::fs::read(&plain.path).unwrap();
+    assert_eq!(a, std::fs::read(&paced.path).unwrap(), "identical bytes");
+    // Paced at 1 MiB/s: the clock advanced by the file's size in seconds.
+    let want = paced.file_bytes as f64 / mib as f64;
+    let got = clock.elapsed().as_secs_f64();
+    assert!((got - want).abs() < 0.06, "{got} vs {want}");
+    let s = limiter.stats();
+    assert_eq!(s.bytes, paced.file_bytes);
+    assert_eq!(s.waits as usize, paced.file_bytes.div_ceil(mib) as usize);
+    SegmentReader::open(&paced.path).unwrap().verify().unwrap();
+
+    // A bypass on the first wait: the rest is not throttled.
+    let limiter = RateLimiter::with_clock(mib, 0, Arc::clone(&clock) as Arc<dyn Clock>);
+    let always = || true;
+    let rushed = write_with(
+        "c.sseg",
+        Some(&WriteThrottle {
+            limiter: &limiter,
+            bypass: &always,
+        }),
+    );
+    assert!(rushed.throttle_bypassed);
+    assert_eq!(limiter.stats().bytes, mib, "only the first chunk asked");
+    assert_eq!(limiter.stats().bypassed, 1);
+    assert_eq!(a, std::fs::read(&rushed.path).unwrap());
+}

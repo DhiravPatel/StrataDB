@@ -1,63 +1,48 @@
-// Per-server dashboard: health, readiness and lifecycle state; ingest and
-// query rates and latencies from /metrics; workload classes; memory
-// regions; snapshots; threads. Refreshed on an interval.
+// The server dashboard, laid out like the dashboards of desktop database
+// admin tools: line graphs of activity (queries, throughput, rows, I/O,
+// latency) over the last samples, then "Server activity" tabs with the
+// running queries (cancellable), workload classes, memory, storage,
+// snapshots and threads.
 
-import { h, replace, fmt, errorBox, loading, badge, kv, table, sparkline, storageGet, storageSet } from './dom.js';
+import { h, replace, fmt, kv, table, loading, badge, errorBox, storageGet, storageSet, toast } from './dom.js';
 import { server } from './api.js';
+import { lineChart } from './charts.js';
+import { confirmDialog } from './modal.js';
 
 const HISTORY = 60;
 
-function card(title, big, sub, extra) {
-  return h('div', { class: 'card' }, h('h3', {}, title), h('div', { class: 'big' }, big), sub ? h('div', { class: 'sub' }, sub) : null, extra || null);
-}
-
-function section(title, ...body) {
-  return h('section', { class: 'section' }, h('h2', {}, title), ...body);
-}
-
-function stateKind(st) {
-  if (!st || !st.reachable) return 'bad';
-  if (st.ready === true && st.state !== 'DEGRADED') return 'ok';
-  return 'warn';
-}
-
-function sectionError(e, what) {
-  if (e && e.status === 403) {
-    return h('div', { class: 'notice' }, `The connection's token cannot read ${what} (needs cluster.read).`);
-  }
-  return errorBox(e);
-}
-
 function meterRow(used, limit) {
-  if (!limit || !isFinite(limit) || limit <= 0) return fmt.bytes(used);
-  const m = h('meter', { min: 0, max: limit, value: Math.min(used, limit), high: limit * 0.8, optimum: 0, 'aria-label': `${fmt.bytes(used)} of ${fmt.bytes(limit)}` });
-  return h('span', { class: 'nowrap' }, m, ' ', `${fmt.bytes(used)} / ${fmt.bytes(limit)}`);
+  const pct = limit > 0 ? Math.min(1, used / limit) : 0;
+  const bar = h('span', { class: ['meter', pct > 0.9 ? 'bad' : pct > 0.7 ? 'warn' : ''] }, h('span', { class: 'meter-fill' }));
+  bar.firstChild.style.width = `${(pct * 100).toFixed(1)}%`;
+  return h('span', { class: 'meter-row' }, bar, `${fmt.bytes(used)}${limit > 0 ? ` / ${fmt.bytes(limit)}` : ''}`);
 }
 
 export function createDashboard(conn) {
   const srv = server(conn);
   const prefKey = 'strata-studio:dashboard-interval';
-  const series = { ingest: [], queries: [], qp95: [], errors: [] };
+  const s = { running: [], queued: [], qps: [], qerr: [], qrej: [], ingest: [], batches: [], scanned: [], readB: [], walB: [], p50: [], p95: [] };
   let timer = null;
   let disposed = false;
   let inflight = false;
+  let activityTab = storageGet('strata-studio:dashboard-tab', 'sessions');
 
-  const interval = h('select', { 'aria-label': 'Refresh interval' },
-    [['2000', '2 s'], ['5000', '5 s'], ['10000', '10 s'], ['30000', '30 s'], ['0', 'Paused']].map(([v, l]) => h('option', { value: v }, l)));
-  interval.value = String(storageGet(prefKey, '5000'));
+  const interval = h('select', { class: 'tool-select', 'aria-label': 'Refresh interval' },
+    [['1000', '1 s'], ['2000', '2 s'], ['5000', '5 s'], ['10000', '10 s'], ['30000', '30 s'], ['0', 'Paused']].map(([v, l]) => h('option', { value: v }, l)));
+  interval.value = String(storageGet(prefKey, '2000'));
   interval.addEventListener('change', () => { storageSet(prefKey, interval.value); schedule(); });
-  const refreshBtn = h('button', { class: 'btn small', type: 'button', onclick: () => refresh() }, 'Refresh now');
   const updated = h('span', { class: 'muted small' });
-  const body = h('div', {}, loading('Loading dashboard…'));
-  const el = h('div', {},
-    h('div', { class: 'page-head' }, h('h1', {}, `Dashboard · ${conn}`), h('span', { class: 'grow' }), updated,
-      h('label', { class: 'inline-controls' }, 'Refresh', interval), refreshBtn),
-    body);
+  const statusLine = h('div', { class: 'dash-status' });
+  const graphs = h('div', { class: 'dash-graphs' }, loading('Loading dashboard…'));
+  const activity = h('div', { class: 'dash-activity' });
+  const el = h('div', { class: 'dashboard' },
+    h('div', { class: 'dash-head' }, statusLine, h('span', { class: 'grow' }), updated, h('label', { class: 'tool-label' }, 'Refresh', interval)),
+    graphs, activity);
 
-  function push(arr, v) {
+  const push = (arr, v) => {
     arr.push(typeof v === 'number' && isFinite(v) ? v : null);
     if (arr.length > HISTORY) arr.shift();
-  }
+  };
 
   function schedule() {
     clearTimeout(timer);
@@ -65,183 +50,195 @@ export function createDashboard(conn) {
     if (!disposed && ms > 0) timer = setTimeout(refresh, ms);
   }
 
-  async function settle(p) {
-    try { return { ok: true, v: await p }; } catch (e) { return { ok: false, e }; }
-  }
+  const settle = p => p.then(v => ({ ok: true, v }), e => ({ ok: false, e }));
 
   async function refresh() {
     if (disposed || inflight) return;
     if (document.hidden) { schedule(); return; }
     inflight = true;
-    refreshBtn.disabled = true;
-    const [status, metrics, workload, memory, snapshots, threads] = await Promise.all([
-      settle(srv.status()), settle(srv.metrics()), settle(srv.admin('workload')),
-      settle(srv.admin('memory')), settle(srv.admin('snapshots')), settle(srv.admin('threads')),
+    const [status, metrics, workload, queries] = await Promise.all([
+      settle(srv.status()), settle(srv.metrics()), settle(srv.admin('workload')), settle(srv.queries()),
     ]);
     inflight = false;
-    refreshBtn.disabled = false;
     if (disposed) return;
     if (metrics.ok) {
       const r = metrics.v.rates || {};
-      push(series.ingest, r.ingest_events_per_s);
-      push(series.queries, r.queries_per_s);
-      push(series.errors, r.query_errors_per_s);
       const lat = (metrics.v.latency && metrics.v.latency.interval && metrics.v.latency.interval.query) || null;
-      push(series.qp95, lat ? lat.p95_ms : null);
+      push(s.qps, r.queries_per_s); push(s.qerr, r.query_errors_per_s); push(s.qrej, r.query_rejections_per_s);
+      push(s.ingest, r.ingest_events_per_s); push(s.batches, r.ingest_batches_per_s);
+      push(s.scanned, r.rows_scanned_per_s);
+      push(s.readB, r.segment_bytes_read_per_s); push(s.walB, r.wal_bytes_per_s);
+      push(s.p50, lat ? lat.p50_ms : null); push(s.p95, lat ? lat.p95_ms : null);
     }
-    replace(body,
-      renderHeader(status),
-      metrics.ok ? renderRates(metrics.v) : section('Throughput and latency', sectionError(metrics.e, 'metrics')),
-      h('div', { class: 'grid-2' },
-        workload.ok ? renderWorkload(workload.v) : section('Workload classes', sectionError(workload.e, 'workload')),
-        memory.ok ? renderMemory(memory.v, metrics.ok ? metrics.v : null) : section('Memory', sectionError(memory.e, 'memory'))),
-      metrics.ok ? renderStorage(metrics.v) : null,
-      snapshots.ok ? renderSnapshots(snapshots.v) : section('Snapshots', sectionError(snapshots.e, 'snapshots')),
-      threads.ok ? renderThreads(threads.v) : section('Threads', sectionError(threads.e, 'threads')));
+    if (workload.ok) { push(s.running, workload.v.running); push(s.queued, workload.v.queued); }
+    renderStatus(status);
+    renderGraphs(metrics);
+    renderActivity({ workload, queries, metrics });
     updated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
     schedule();
   }
 
-  function renderHeader(res) {
-    if (!res.ok) return h('div', { class: 'cards' }, card('Server', badge('error', 'bad'), res.e.message));
-    const s = res.v;
-    const kind = stateKind(s);
-    const v = s.version || {};
-    return h('div', { class: 'cards' },
-      card('Health', badge(s.reachable ? 'serving' : 'unreachable', s.reachable ? 'ok' : 'bad'), s.reachable ? `status checked in ${s.elapsed_ms < 1 ? '< 1' : fmt.num(s.elapsed_ms)} ms` : (s.error || '')),
-      card('Ready', badge(s.ready ? 'ready' : (s.reachable ? 'not ready' : '–'), kind), s.ready_status ? `GET /ready → ${s.ready_status}` : ''),
-      card('Lifecycle state', s.state ? badge(String(s.state), s.state === 'READY' ? 'ok' : (s.state === 'DEGRADED' ? 'warn' : 'warn')) : '–', s.engine ? `engine: ${s.engine}` : ''),
-      card('Version', v.server || '–', v.api ? `API ${v.api}${v.formats ? ` · WAL v${v.formats.wal}, segment v${v.formats.segment}` : ''}` : ''));
+  function renderStatus(res) {
+    if (!res.ok) { replace(statusLine, badge('error', 'bad'), ` ${res.e.message}`); return; }
+    const st = res.v;
+    const v = st.version || {};
+    replace(statusLine,
+      badge(st.reachable ? (st.ready ? 'Ready' : 'Not ready') : 'Unreachable', st.reachable ? (st.ready ? 'ok' : 'warn') : 'bad'),
+      st.state ? h('span', { class: 'muted' }, ` ${st.state}`) : null,
+      h('span', { class: 'muted' }, ` · ${v.server ? `StrataDB ${v.server}` : 'version unknown'}${v.api ? ` · API ${v.api}` : ''}`));
   }
 
-  function renderRates(m) {
-    const r = m.rates || {};
-    const g = m.gauges || {};
-    const win = m.interval_s ? `over the last ${m.interval_s.toFixed(1)} s` : 'waiting for a second sample';
-    const lat = m.latency || {};
-    const latRows = ['query', 'ingest', 'otlp_ingest', 'wal_sync', 'flush'].map(k => {
-      const iv = lat.interval && lat.interval[k];
-      const lt = lat.lifetime && lat.lifetime[k];
-      const use = iv && iv.count > 0 ? iv : lt;
-      return {
-        name: { query: 'Query', ingest: 'Ingest ack', otlp_ingest: 'OTLP ingest ack', wal_sync: 'WAL fsync', flush: 'Memtable flush' }[k],
-        win: use === iv && iv && iv.count > 0 ? 'interval' : 'since start',
-        count: use ? use.count : null, p50: use && use.p50_ms, p95: use && use.p95_ms, p99: use && use.p99_ms, mean: use && use.mean_ms,
-      };
-    }).filter(x => x.count !== null);
-    const q = m.queries_by_outcome || {};
-    return h('div', {},
-      section('Throughput', h('p', { class: 'muted small' }, `Rates ${win}.`),
-        h('div', { class: 'cards' },
-          card('Ingest events/s', fmt.rate(r.ingest_events_per_s), `${fmt.rate(r.ingest_batches_per_s)} batches/s · ${fmt.num(g.events_written_total)} total`, sparkline(series.ingest, 'ingest events per second')),
-          card('Queries/s', fmt.rate(r.queries_per_s), `${fmt.num(q.ok)} ok · ${fmt.num(q.invalid)} invalid · ${fmt.num(q.rejected)} rejected · ${fmt.num(q.timeout)} timeout · ${fmt.num(q.cancelled)} cancelled · ${fmt.num(q.error)} error`, sparkline(series.queries, 'queries per second')),
-          card('Query p95', fmt.ms(series.qp95[series.qp95.length - 1]), 'interval latency', sparkline(series.qp95, 'query p95 latency')),
-          card('Query errors/s', fmt.rate(r.query_errors_per_s), `${fmt.rate(r.query_rejections_per_s)} rejections/s`, sparkline(series.errors, 'query errors per second')),
-          card('Rows scanned/s', fmt.rate(r.rows_scanned_per_s), `${fmt.bytes(r.segment_bytes_read_per_s)}/s segment reads`),
-          card('WAL write', `${fmt.bytes(r.wal_bytes_per_s)}/s`, `durable seq ${fmt.num(g.wal_durable_seq)}`))),
-      section('Latency',
-        table([
-          { key: 'name', label: 'Operation' },
-          { key: 'win', label: 'Window' },
-          { key: 'count', label: 'Samples', num: true, render: x => fmt.num(x.count) },
-          { key: 'p50', label: 'p50', num: true, render: x => fmt.ms(x.p50) },
-          { key: 'p95', label: 'p95', num: true, render: x => fmt.ms(x.p95) },
-          { key: 'p99', label: 'p99', num: true, render: x => fmt.ms(x.p99) },
-          { key: 'mean', label: 'mean', num: true, render: x => fmt.ms(x.mean) },
-        ], latRows, { emptyText: 'No latency histograms yet.' }),
-        h('p', { class: 'muted small' }, 'Quantiles are interpolated from histogram buckets, as Prometheus histogram_quantile does.')));
+  function renderGraphs(metrics) {
+    const label = `${Number(interval.value) / 1000 || '–'} s samples`;
+    if (!metrics.ok) {
+      replace(graphs, errorBox(metrics.e));
+      return;
+    }
+    replace(graphs,
+      lineChart({ title: 'Server queries', series: [{ label: 'Running', values: s.running }, { label: 'Queued', values: s.queued }], samples: HISTORY, intervalLabel: label }),
+      lineChart({ title: 'Queries per second', series: [{ label: 'Total', values: s.qps }, { label: 'Errors', values: s.qerr }, { label: 'Refused', values: s.qrej }], samples: HISTORY, intervalLabel: label }),
+      lineChart({ title: 'Events in', series: [{ label: 'Events/s', values: s.ingest }, { label: 'Batches/s', values: s.batches }], samples: HISTORY, intervalLabel: label }),
+      lineChart({ title: 'Rows out', series: [{ label: 'Rows scanned/s', values: s.scanned }], samples: HISTORY, intervalLabel: label }),
+      lineChart({ title: 'Storage I/O', unit: 'bytes', series: [{ label: 'Segment reads/s', values: s.readB }, { label: 'WAL writes/s', values: s.walB }], samples: HISTORY, intervalLabel: label }),
+      lineChart({ title: 'Query latency', unit: 'ms', series: [{ label: 'p50', values: s.p50 }, { label: 'p95', values: s.p95 }], samples: HISTORY, intervalLabel: label }));
   }
 
-  function renderStorage(m) {
-    const g = m.gauges || {};
-    return section('Storage and engine',
-      g.engine_failed ? h('div', { class: 'notice warn' }, 'The storage engine reports a failure (stratadb_engine_failed = 1). Check the server logs.') : null,
-      h('div', { class: 'cards' },
-        card('Memtable', fmt.bytes(g.memtable_bytes), `${fmt.num(g.memtable_rows)} rows`),
-        card('Segments', fmt.num(g.segments), fmt.bytes(g.segment_bytes)),
-        card('Disk free', fmt.bytes(g.disk_free_bytes)),
-        card('Write stalls', fmt.num(g.write_stalls_total), `${fmt.num(g.write_rejections_total)} rejections · ${fmt.num(g.quota_rejections_total)} quota`),
-        card('Compactions', fmt.num(g.compactions_total), `${fmt.num(g.flush_failures_total)} flush failures`),
-        card('Query log drops', fmt.num(g.query_log_dropped_total), 'entries dropped (queue full)')));
+  async function cancelQuery(q) {
+    const ok = await confirmDialog({ title: 'Cancel the active query?', message: `Query ${q.query_id} (${q.state}, ${q.class}) will be cancelled.`, confirmText: 'Cancel query', danger: true });
+    if (!ok) return;
+    try {
+      await srv.cancel(q.query_id);
+      toast('Cancellation requested.', 'ok');
+      refresh();
+    } catch (e) {
+      toast(e.status === 404 ? 'The query has already finished.' : `Cancel failed: ${e.message}`, e.status === 404 ? '' : 'bad');
+    }
   }
 
-  function renderWorkload(w) {
-    const rows = (w.classes || []).map(c => c);
-    return section('Workload classes',
-      h('p', { class: 'muted small' }, `${fmt.num(w.running)} running · ${fmt.num(w.queued)} queued (queue max ${fmt.num(w.queue_max)}) · max concurrent ${fmt.num(w.max_concurrent_queries)} · CPU ${fmt.pct(w.cpu_utilization)}`),
-      table([
-        { key: 'class', label: 'Class' },
-        { key: 'slots', label: 'Slots', num: true, render: c => c.slots === c.configured_slots ? fmt.num(c.slots) : `${fmt.num(c.slots)} (of ${fmt.num(c.configured_slots)})` },
-        { key: 'running', label: 'Running', num: true },
-        { key: 'queued', label: 'Queued', num: true },
-        { key: 'admitted_total', label: 'Admitted', num: true, render: c => fmt.num(c.admitted_total) },
-        { key: 'rej', label: 'Refused', num: true, render: c => fmt.num((c.rejected_queue_full_total || 0) + (c.rejected_overloaded_total || 0) + (c.queue_timeouts_total || 0)) },
-        { key: 'demoted_total', label: 'Demoted', num: true },
-        { key: 'utilization', label: 'Utilization', num: true, render: c => c.utilization >= 0.9 ? badge(fmt.pct(c.utilization), 'bad') : fmt.pct(c.utilization) },
-        { key: 'queue_wait_p99_ms', label: 'Wait p99', num: true, render: c => fmt.ms(c.queue_wait_p99_ms) },
-      ], rows));
+  const TABS = [['sessions', 'Sessions'], ['workload', 'Workload'], ['memory', 'Memory'], ['storage', 'Storage'], ['snapshots', 'Snapshots'], ['threads', 'Threads']];
+
+  async function renderActivity({ workload, queries, metrics }) {
+    const strip = h('div', { class: 'pane-tabs', role: 'tablist' }, TABS.map(([id, label]) => {
+      const b = h('button', { class: ['pane-tab', id === activityTab ? 'active' : ''], type: 'button', role: 'tab', 'aria-selected': String(id === activityTab) }, label);
+      b.addEventListener('click', () => { activityTab = id; storageSet('strata-studio:dashboard-tab', id); renderActivity({ workload, queries, metrics }); });
+      return b;
+    }));
+    const body = h('div', { class: 'activity-body' }, loading());
+    replace(activity, h('h2', { class: 'section-title' }, 'Server activity'), strip, body);
+    try {
+      replace(body, await activityBody({ workload, queries, metrics }));
+    } catch (e) {
+      replace(body, errorBox(e));
+    }
   }
 
-  function renderMemory(mem, m) {
-    const plan = mem.plan || {};
-    const tree = mem.tree || { children: [] };
-    const rows = (tree.children || []).map(c => ({ name: c.name, used: c.used, peak: c.peak, limit: c.limit }));
-    const g = (m && m.gauges) || {};
-    return section('Memory',
-      kv([
-        ['Budget', `${fmt.bytes(plan.budget)} (${plan.source || '?'})`],
-        ['Tracked', fmt.bytes(mem.tracked_bytes)],
-        ['Resident', fmt.bytes(g.memory_resident_bytes)],
-        ['Untracked', fmt.bytes(g.memory_untracked_bytes)],
-        ['Per-query limit', fmt.bytes(plan.per_query)],
-      ]),
-      h('div', { class: 'section' }),
-      table([
-        { key: 'name', label: 'Region' },
-        { key: 'used', label: 'Used / limit', render: r => meterRow(r.used, r.limit) },
-        { key: 'peak', label: 'Peak', num: true, render: r => fmt.bytes(r.peak) },
-      ], rows, { emptyText: 'No memory regions reported.' }));
-  }
-
-  function renderSnapshots(s) {
-    const engines = Object.entries(s).filter(([, v]) => v && typeof v === 'object');
-    return section('Snapshots',
-      engines.map(([name, e]) => h('div', { class: 'section' },
-        h('h3', {}, name === 'logs' ? 'logs' : name === 'query_log' ? 'system.query_log' : name, ' ',
-          e.warn ? badge('retained data above 10% of disk', 'warn') : null),
-        h('p', { class: 'muted small' }, `${fmt.num((e.open || []).length)} open · ${fmt.num(e.obsolete_segments)} obsolete segments retained (${fmt.bytes(e.obsolete_bytes)}, ${fmt.pct(e.obsolete_ratio)} of ${fmt.bytes(e.disk_total_bytes)})`),
-        table([
-          { key: 'id', label: 'Id' },
-          { key: 'tenant', label: 'Tenant' },
-          { key: 'holder', label: 'Holder' },
-          { key: 'age_ms', label: 'Age', num: true, render: x => fmt.age(x.age_ms) },
-          { key: 'segments', label: 'Segments', num: true },
-          { key: 'obsolete_bytes_pinned', label: 'Retained bytes', num: true, render: x => fmt.bytes(x.obsolete_bytes_pinned) },
-        ], e.open || [], { emptyText: 'No open snapshots.' }))));
-  }
-
-  function renderThreads(t) {
-    const roles = Object.entries(t.by_role || {});
-    const pools = t.pools || {};
-    return section('Threads',
-      h('p', { class: 'muted small' },
-        `${fmt.num(t.registered)} registered of a budget of ${fmt.num(t.budget)} (${fmt.num(t.effective_cpus ?? t.logical_cpus)} effective of ${fmt.num(t.logical_cpus)} logical CPUs${t.cpu && t.cpu.source ? ', from ' + t.cpu.source : ''})`,
-        t.os_threads !== null && t.os_threads !== undefined ? ` · ${fmt.num(t.os_threads)} OS threads, ${fmt.num(t.untracked)} untracked` : '',
-        ' ', t.within_budget === false ? badge('over budget', 'bad') : badge('within budget', 'ok')),
-      h('div', { class: 'chips' }, roles.map(([r, n]) => badge(`${r}: ${n}`))),
-      h('div', { class: 'section' }),
-      kv([
-        ['Scan pool', pools.scan ? `${fmt.num(pools.scan.workers)} workers · ${fmt.num(pools.scan.active_tasks)} active tasks` : '–'],
-        ['Blocking pool', pools.blocking ? `${fmt.num(pools.blocking.workers)}/${fmt.num(pools.blocking.max_workers)} workers · ${fmt.num(pools.blocking.busy)} busy · ${fmt.num(pools.blocking.queued)} queued · ${fmt.num(pools.blocking.rejected)} rejected` : '–'],
-      ]),
-      h('details', {}, h('summary', {}, `All ${fmt.num((t.threads || []).length)} threads`),
-        table([
-          { key: 'name', label: 'Name' },
-          { key: 'role', label: 'Role' },
-          { key: 'cpu_seconds', label: 'CPU', num: true, render: x => fmt.ms(x.cpu_seconds * 1000) },
-          { key: 'cpu_age_ms', label: 'Sampled', num: true, render: x => `${fmt.age(x.cpu_age_ms)} ago` },
-          { key: 'affinity', label: 'Affinity' },
-        ], t.threads || [])));
+  async function activityBody({ workload, queries, metrics }) {
+    switch (activityTab) {
+      case 'sessions': {
+        if (!queries.ok) return errorBox(queries.e);
+        return table([
+          { key: 'cancel', label: '', render: q => h('button', { class: 'tool-btn small danger', type: 'button', title: 'Cancel the query', 'aria-label': `Cancel query ${q.query_id}`, onclick: () => cancelQuery(q) }, '■') },
+          { key: 'query_id', label: 'Query id' },
+          { key: 'state', label: 'State', render: q => badge(q.state, q.state === 'running' ? 'ok' : 'warn') },
+          { key: 'class', label: 'Class' },
+          { key: 'elapsed_ms', label: 'Elapsed', num: true, render: q => fmt.ms(q.elapsed_ms) },
+          { key: 'queue_position', label: 'Queue position', num: true, render: q => (q.queue_position === undefined || q.queue_position === null ? '' : fmt.num(q.queue_position)) },
+          { key: 'fingerprint', label: 'Fingerprint', render: q => h('span', { class: 'mono' }, q.fingerprint || '') },
+        ], queries.v.queries || [], { emptyText: 'No active queries for this tenant.' });
+      }
+      case 'workload': {
+        if (!workload.ok) return errorBox(workload.e);
+        const w = workload.v;
+        return [
+          h('p', { class: 'muted small' }, `${fmt.num(w.running)} running · ${fmt.num(w.queued)} queued (queue max ${fmt.num(w.queue_max)}) · max concurrent ${fmt.num(w.max_concurrent_queries)} · CPU ${fmt.pct(w.cpu_utilization)}`),
+          table([
+            { key: 'class', label: 'Class' },
+            { key: 'slots', label: 'Slots', num: true, render: c => (c.slots === c.configured_slots ? fmt.num(c.slots) : `${fmt.num(c.slots)} (of ${fmt.num(c.configured_slots)})`) },
+            { key: 'running', label: 'Running', num: true },
+            { key: 'queued', label: 'Queued', num: true },
+            { key: 'admitted_total', label: 'Admitted', num: true, render: c => fmt.num(c.admitted_total) },
+            { key: 'rej', label: 'Refused', num: true, render: c => fmt.num((c.rejected_queue_full_total || 0) + (c.rejected_overloaded_total || 0) + (c.queue_timeouts_total || 0)) },
+            { key: 'demoted_total', label: 'Demoted', num: true },
+            { key: 'utilization', label: 'Utilization', num: true, render: c => (c.utilization >= 0.9 ? badge(fmt.pct(c.utilization), 'bad') : fmt.pct(c.utilization)) },
+            { key: 'queue_wait_p99_ms', label: 'Wait p99', num: true, render: c => fmt.ms(c.queue_wait_p99_ms) },
+          ], w.classes || []),
+        ];
+      }
+      case 'memory': {
+        const mem = await srv.admin('memory');
+        const plan = mem.plan || {};
+        const g = (metrics.ok && metrics.v.gauges) || {};
+        const pool = mem.cache_pool && mem.cache_pool.stats;
+        return [
+          kv([
+            ['Budget', `${fmt.bytes(plan.budget)} (${plan.source || '?'})`],
+            ['Tracked', fmt.bytes(mem.tracked_bytes)],
+            ['Resident', fmt.bytes(g.memory_resident_bytes)],
+            ['Untracked', fmt.bytes(g.memory_untracked_bytes)],
+            ['Per-query limit', fmt.bytes(plan.per_query)],
+            pool ? ['Cache pool', `${fmt.bytes(pool.held_bytes)} held · budget ${fmt.bytes(pool.budget_bytes)} of ${fmt.bytes(pool.capacity_bytes)} · minimum ${fmt.bytes(pool.min_bytes)}`] : undefined,
+            mem.pressure ? ['Memory pressure', mem.pressure.under_pressure ? badge('under pressure', 'bad') : 'none'] : undefined,
+          ]),
+          table([
+            { key: 'name', label: 'Region' },
+            { key: 'used', label: 'Used / limit', render: r => meterRow(r.used, r.limit) },
+            { key: 'peak', label: 'Peak', num: true, render: r => fmt.bytes(r.peak) },
+          ], ((mem.tree || {}).children || []).map(c => ({ name: c.name, used: c.used, peak: c.peak, limit: c.limit })), { emptyText: 'No memory regions reported.' }),
+        ];
+      }
+      case 'storage': {
+        const g = (metrics.ok && metrics.v.gauges) || {};
+        return table([{ key: 'k', label: 'Statistic' }, { key: 'v', label: 'Value', num: true }], [
+          { k: 'Segments', v: fmt.num(g.segments) },
+          { k: 'Segment bytes', v: fmt.bytes(g.segment_bytes) },
+          { k: 'Memtable', v: `${fmt.bytes(g.memtable_bytes)} · ${fmt.num(g.memtable_rows)} rows` },
+          { k: 'Disk free', v: fmt.bytes(g.disk_free_bytes) },
+          { k: 'Compactions', v: fmt.num(g.compactions_total) },
+          { k: 'Compaction write limit', v: g.merge_write_rate_bytes === 0 ? 'unlimited' : (g.merge_write_rate_bytes !== undefined ? `${fmt.bytes(g.merge_write_rate_bytes)}/s` : '–') },
+          { k: 'Device write bandwidth', v: g.device_write_bandwidth_bytes ? `${fmt.bytes(g.device_write_bandwidth_bytes)}/s` : 'not measured yet' },
+          { k: 'Write stalls / rejections', v: `${fmt.num(g.write_stalls_total)} / ${fmt.num(g.write_rejections_total)}` },
+          { k: 'Flush failures', v: fmt.num(g.flush_failures_total) },
+          { k: 'WAL durable sequence', v: fmt.num(g.wal_durable_seq) },
+          { k: 'Query log drops', v: fmt.num(g.query_log_dropped_total) },
+          { k: 'Engine state', v: g.engine_failed ? badge('failed', 'bad') : 'healthy' },
+        ]);
+      }
+      case 'snapshots': {
+        const snaps = await srv.admin('snapshots');
+        const engines = Object.entries(snaps).filter(([, v]) => v && typeof v === 'object');
+        return engines.map(([name, e]) => h('div', { class: 'section' },
+          h('h3', {}, name === 'query_log' ? 'system.query_log' : name, ' ', e.warn ? badge('retained data above 10% of disk', 'warn') : null),
+          h('p', { class: 'muted small' }, `${fmt.num((e.open || []).length)} open · ${fmt.num(e.obsolete_segments)} obsolete segments retained (${fmt.bytes(e.obsolete_bytes)}, ${fmt.pct(e.obsolete_ratio)} of ${fmt.bytes(e.disk_total_bytes)})`),
+          table([
+            { key: 'id', label: 'Id' },
+            { key: 'holder', label: 'Holder' },
+            { key: 'age_ms', label: 'Age', num: true, render: x => fmt.age(x.age_ms) },
+            { key: 'segments', label: 'Segments', num: true },
+            { key: 'obsolete_bytes_pinned', label: 'Retained bytes', num: true, render: x => fmt.bytes(x.obsolete_bytes_pinned) },
+          ], e.open || [], { emptyText: 'No open snapshots.' })));
+      }
+      case 'threads': {
+        const t = await srv.admin('threads');
+        const pools = t.pools || {};
+        return [
+          h('p', { class: 'muted small' },
+            `${fmt.num(t.registered)} registered of a budget of ${fmt.num(t.budget)} (${fmt.num(t.effective_cpus ?? t.logical_cpus)} effective of ${fmt.num(t.logical_cpus)} logical CPUs${t.cpu && t.cpu.source ? `, from ${t.cpu.source}` : ''})`,
+            ' ', t.within_budget === false ? badge('over budget', 'bad') : badge('within budget', 'ok')),
+          kv([
+            ['Scan pool', pools.scan ? `${fmt.num(pools.scan.workers)} workers · ${fmt.num(pools.scan.active_tasks)} active tasks` : '–'],
+            ['Blocking pool', pools.blocking ? `${fmt.num(pools.blocking.workers)}/${fmt.num(pools.blocking.max_workers)} workers · ${fmt.num(pools.blocking.busy)} busy · ${fmt.num(pools.blocking.queued)} queued` : '–'],
+          ]),
+          table([
+            { key: 'name', label: 'Name' },
+            { key: 'role', label: 'Role' },
+            { key: 'cpu_seconds', label: 'CPU', num: true, render: x => fmt.ms(x.cpu_seconds * 1000) },
+            { key: 'cpu_age_ms', label: 'Sampled', num: true, render: x => `${fmt.age(x.cpu_age_ms)} ago` },
+          ], t.threads || []),
+        ];
+      }
+      default:
+        return null;
+    }
   }
 
   const onVisible = () => { if (!document.hidden) refresh(); };

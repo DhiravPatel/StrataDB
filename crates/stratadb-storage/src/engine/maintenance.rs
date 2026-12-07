@@ -226,7 +226,22 @@ impl Shared {
                     .collect();
                 let extensions = self.segment_extensions(&refs, &metas);
                 let created_ms = now_ms;
-                let ws = stratadb_segment::write_segment_io(
+                // Paced by the rewrite throttle (ADR-0059), which steps aside
+                // while a flush waits for the manifest lock held here, or
+                // when the engine closes.
+                let why = std::cell::Cell::new(None);
+                let bypass = || {
+                    let r = if self.foreground_waiting.load(Ordering::Acquire) > 0 {
+                        Some(crate::throttle::Bypass::ForegroundWaiting)
+                    } else if self.closing.load(Ordering::Acquire) {
+                        Some(crate::throttle::Bypass::Closing)
+                    } else {
+                        None
+                    };
+                    why.set(r);
+                    r.is_some()
+                };
+                let ws = stratadb_segment::write_segment_throttled(
                     &*self.opts.io_engine(),
                     &path,
                     id,
@@ -236,7 +251,14 @@ impl Shared {
                     extensions,
                     &self.segment_write_options(),
                     self.keys.as_deref(),
+                    Some(&stratadb_segment::WriteThrottle {
+                        limiter: self.merge.limiter(),
+                        bypass: &bypass,
+                    }),
                 )?;
+                if let (true, Some(w)) = (ws.throttle_bypassed, why.get()) {
+                    self.merge.record_bypass(w);
+                }
                 failpoint::hit("compaction::after_output_write")?;
                 let f = &ws.footer;
                 let entry = SegmentEntry {
@@ -576,7 +598,7 @@ impl Shared {
                 return Err(Error::invalid_input("retention max age must be positive"));
             }
         }
-        let mut man = self.manifest.lock();
+        let mut man = self.manifest_foreground();
         let mut next = man.clone();
         next.version += 1;
         match policy {

@@ -8,6 +8,7 @@ pub mod idempotency;
 pub mod manifest;
 pub mod memtable;
 pub mod scan;
+pub mod throttle;
 
 pub use engine::{
     read_backup_manifest, restore_backup, verify_backup, BackupManifest, BackupReport, CommitLevel,

@@ -1,5 +1,6 @@
-// A small SQL editor: a transparent <textarea> over a highlighted <pre>.
-// Tab / Shift+Tab indent and outdent, Ctrl/Cmd+Enter runs.
+// A small SQL editor: a transparent <textarea> over a highlighted <pre>,
+// with a line-number gutter. Tab / Shift+Tab indent and outdent,
+// Ctrl/Cmd+Enter runs; the caret position is reported for the status bar.
 
 import { h, clear } from './dom.js';
 import { KEYWORDS, FUNCTIONS } from './schema.js';
@@ -55,15 +56,30 @@ export function tokenize(src) {
   return out;
 }
 
-export function createEditor({ value = '', onRun, label = 'SQL editor' } = {}) {
+/** Highlighted SQL as nodes (for read-only views such as the SQL panel). */
+export function highlight(src) {
+  return tokenize(src).map(([cls, s]) => (cls ? h('span', { class: cls }, s) : document.createTextNode(s)));
+}
+
+export function createEditor({ value = '', onRun, onCursor, label = 'SQL editor' } = {}) {
   const code = h('code');
   const pre = h('pre', { 'aria-hidden': 'true' }, code);
+  const gutter = h('div', { class: 'gutter', 'aria-hidden': 'true' });
   const ta = h('textarea', {
     spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', autocorrect: 'off',
-    'aria-label': `${label} (Ctrl+Enter or Cmd+Enter runs)`, wrap: 'soft',
+    'aria-label': `${label} (F5 or Ctrl+Enter runs)`, wrap: 'off',
   });
   ta.value = value;
-  const el = h('div', { class: 'editor' }, pre, ta);
+  const el = h('div', { class: 'editor' }, gutter, h('div', { class: 'editor-body' }, pre, ta));
+  let lines = 0;
+
+  const cursor = () => {
+    if (!onCursor) return;
+    const before = ta.value.slice(0, ta.selectionStart);
+    const ln = before.split('\n').length;
+    const col = ta.selectionStart - before.lastIndexOf('\n');
+    onCursor(ln, col, ta.selectionEnd - ta.selectionStart);
+  };
 
   const render = () => {
     clear(code);
@@ -72,8 +88,16 @@ export function createEditor({ value = '', onRun, label = 'SQL editor' } = {}) {
     }
     // A trailing newline needs content to keep the layers' heights equal.
     code.append(document.createTextNode('\n'));
+    const n = ta.value.split('\n').length;
+    if (n !== lines) {
+      lines = n;
+      clear(gutter);
+      for (let i = 1; i <= n; i++) gutter.append(h('div', {}, String(i)));
+    }
     pre.scrollTop = ta.scrollTop;
     pre.scrollLeft = ta.scrollLeft;
+    gutter.scrollTop = ta.scrollTop;
+    cursor();
   };
 
   const lineStart = pos => ta.value.lastIndexOf('\n', pos - 1) + 1;
@@ -82,7 +106,9 @@ export function createEditor({ value = '', onRun, label = 'SQL editor' } = {}) {
   ta.addEventListener('scroll', () => {
     pre.scrollTop = ta.scrollTop;
     pre.scrollLeft = ta.scrollLeft;
+    gutter.scrollTop = ta.scrollTop;
   });
+  for (const ev of ['keyup', 'click', 'select']) ta.addEventListener(ev, cursor);
   ta.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();

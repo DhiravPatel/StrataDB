@@ -850,3 +850,25 @@ note = "result direction only and opt-in; ingest bodies are not streamed; no nat
 status = "IMPLEMENTED"
 evidence = "segment footer extension tag 4 (stratadb_segment::stats): per-field presence, nulls, types and min/max (numbers rounded to f64, exact timestamps, 64-byte string/bytes prefixes) for every top-level field and up to 256 attribute/resource keys; comparisons and IN lists prune segments (Pruned::Stats, segments_pruned_stats); soundness proptests vs the engine's comparison semantics plus exhaustive prefix-boundary cases (7 mutations caught); tests/column_stats.rs on/off equivalence; golden fixture tests/fixtures/column-stats-v1; ADR-0048"
 note = "segments are the partitions; older segments get statistics through `strata index rebuild`"
+
+# ------------------------------------------------- compaction throttle --
+[req."STRATA-SYS-04-022"]
+status = "IMPLEMENTED"
+evidence = "stratadb_common::ratelimit::RateLimiter (token bucket, live rate, bypass; manual-clock tests); stratadb_segment::write_segment_throttled (1 MiB chunks, identical bytes); stratadb_storage::throttle::MergeThrottle (automatic = 50% of the median flush-measured device write bandwidth, 8 MiB/s floor, x4 idle boost from the server's 1 s loop); [storage] merge_max_write_bytes_per_sec and live GET/PUT /api/v1/admin/compaction/throttle; a paced rewrite finishes at full speed when foreground work waits for the manifest lock or the engine closes; tests storage tests/merge_throttle.rs, server tests/merge_throttle.rs (ADR-0059, benchmarks/reports/2026-12-05-compaction-write-throttle.md)"
+note = "one rate per engine (one data device); a live change is not persisted"
+
+[req."STRATA-SYS-01-021"]
+status = "PARTIAL"
+evidence = "compaction write bandwidth token bucket (STRATA-SYS-04-022, ADR-0059)"
+note = "no CPU or read budget for compaction; compaction runs on the single maintenance thread"
+
+# ------------------------------------------------- per-device I/O latency --
+[req."STRATA-SYS-04-023"]
+status = "IMPLEMENTED"
+evidence = "crates/stratadb-common/src/io.rs: per-device read/write/flush histograms (1 us..10 s) in the PreadEngine device gates, timed around the system call after the in-flight permit; devices named from /sys/dev/block (Linux) or MAJ:MIN, bounded at 256 (+other); IoEngine::device_stats; strata_io_latency_seconds{device,op}; tests io::tests (engine_times_reads_writes_and_flushes_per_device, device_entries_are_bounded, device_numbers_decode_per_platform), server tests/io_latency.rs; cost ~58 ns per call (ADR-0061)"
+note = "the portable backend only; an io_uring backend must fill the same histograms"
+
+[req."STRATA-SYS-04-024"]
+status = "PARTIAL"
+evidence = "apps/stratadb-server/src/lifecycle.rs DeviceMonitor: data-device read p99 above 10x its baseline (floored at 1 ms) for 30 s -> DEGRADED with reason read, logged and in GET /api/v1/ready; recovers after 5 min normal; reads continue; test slow_reads_degrade_the_device_and_cache_hits_do_not_set_the_bar (ADR-0061)"
+note = "no placement away from a degraded device: one engine has one data directory"

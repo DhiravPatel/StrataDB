@@ -365,6 +365,7 @@ fn serve(r: Resolved) -> Result<()> {
         state = state.with_query_log(Arc::clone(q));
     }
     let admission = state.admission();
+    let boost_state = state.clone();
     let app = router(state);
     let net_id = std::sync::atomic::AtomicUsize::new(0);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -426,6 +427,26 @@ fn serve(r: Resolved) -> Result<()> {
                     m.pressure_tick(stratadb_common::cgroup::memory_use(), limit);
                 })
                 .await;
+            }
+        });
+        // Compaction write throttle (spec STRATA-SYS-04-022, ADR-0059): every
+        // second, boost the background rewrite rate while no query runs or
+        // waits and nothing was ingested.
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut last_events = 0u64;
+            loop {
+                tick.tick().await;
+                let s = boost_state.clone();
+                let mut last = last_events;
+                if let Ok(l) = tokio::task::spawn_blocking(move || {
+                    s.merge_boost_tick(&mut last);
+                    last
+                })
+                .await
+                {
+                    last_events = l;
+                }
             }
         });
         // Admission controller (spec STRATA-SYS-11-005): AIMD on batch

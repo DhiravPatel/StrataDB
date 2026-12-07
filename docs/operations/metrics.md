@@ -47,11 +47,16 @@ with `stratadb_wal_group_commit_records` (group size) and
 | `strata_io_read_retries_total` / `strata_io_read_errors_total` | failed reads retried once / failed after the retry (the query failed, naming the file) |
 | `strata_io_file_opens_total` / `strata_io_file_evictions_total` | opens (including reopens) and files closed to stay within the budget |
 | `strata_io_emfile_recoveries_total` | `EMFILE` on open recovered by closing cold files |
+| `strata_io_latency_seconds{device,op}` | histogram (1 µs … 10 s buckets) of storage I/O latency per device and operation: `read` (`pread`), `write` (`pwrite`) and `flush` (`fsync`/`fdatasync`). Timed around the system call after the device's in-flight permit, so queueing for the permit is not counted. `device` is the block device (`nvme0n1p2`, from `/sys/dev/block`) or `MAJ:MIN`; at most 256 devices, then `other` (ADR-0061) |
 
 A steadily rising eviction rate means the budget is small for the working set
 (raise `[storage] max_open_files` or the service's `LimitNOFILE`). Any
 `read_errors` means storage returned errors twice in a row: check the device
 and `strata doctor`.
+
+Read `strata_io_latency_seconds` per device: a p99 `read` far above its
+usual value with a steady read rate points at the device, not the queries.
+Page-cache hits make up most fast reads, so the p50 is mostly memory speed.
 
 ## Threads (spec STRATA-SYS-03-014/015)
 | Series | Meaning |
@@ -169,6 +174,16 @@ process is near its cgroup limit: raise the container's memory or lower
 `memtable_bytes`, `segment_bytes`, `wal_durable_seq`, `engine_failed` — see the
 `# HELP` text of each series.
 
+**Background rewrite throttle (ADR-0059):**
+`merge_write_rate_bytes` (the limit in force, idle boost included; 0 =
+unlimited), `merge_throttled_bytes_total`, `merge_throttle_wait_seconds_total`,
+`merge_throttle_bypass_foreground_total` (paced rewrites that finished at full
+speed because a flush, a retention change or read, or a backup waited for
+them), `merge_throttle_bypass_close_total`, and `device_write_bandwidth_bytes`
+(the median write bandwidth measured from flushes, which sets the automatic
+rate). Rising wait time with a growing segment count means the limit is too
+low for the ingest rate: raise `merge_max_write_bytes_per_sec`.
+
 ## Plan cache and estimates (ADR-0040)
 | Series | Meaning |
 |--------|---------|
@@ -215,6 +230,13 @@ Machines are `query_lifecycle`, `insert_lifecycle`, `wal_segment`,
 `merge_task`, `connection` (exported but not yet driven), `table`, `server`
 and `device`. The current server state is also in `GET /api/v1/ready`
 (`"state"`), which returns 503 while the server is starting or draining.
+`"device"` there gives the device state and, when it is `DEGRADED`, the
+`reason`:
+- `fsync`: WAL fsync p99 above 4× its baseline for 30 s;
+- `read`: data-device read p99 above 10× its baseline, never taken below
+  1 ms, for 30 s (STRATA-SYS-04-024).
+
+It recovers after 5 minutes without a slow window.
 
 Examples:
 * stuck queries: `strata_state_entities{machine="query_lifecycle",state="RUNNING"}`

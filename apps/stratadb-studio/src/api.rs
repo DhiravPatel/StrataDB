@@ -525,6 +525,22 @@ pub async fn version(State(st): State<AppState>, Path(name): Path<String>) -> Re
     get_relay(&st, &name, "/api/v1/version").await
 }
 
+/// The token's tenant and permissions (object explorer, menus).
+pub async fn whoami(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    get_relay(&st, &name, "/api/v1/whoami").await
+}
+
+/// Tables, columns and attribute keys of the token's tenant (object
+/// explorer, Properties, SQL).
+pub async fn schema(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    get_relay(&st, &name, "/api/v1/schema").await
+}
+
+/// The tenant's queued and running queries (dashboard Sessions).
+pub async fn queries(State(st): State<AppState>, Path(name): Path<String>) -> Response {
+    get_relay(&st, &name, "/api/v1/queries").await
+}
+
 /// Health, readiness and version in one call (tree status and dashboard header).
 pub async fn status(State(st): State<AppState>, Path(name): Path<String>) -> Response {
     let c = match connection(&st, &name) {
@@ -845,6 +861,8 @@ pub async fn admin_get(
         "memory" => "/api/v1/admin/memory",
         "threads" => "/api/v1/admin/threads",
         "snapshots" => "/api/v1/admin/snapshots",
+        "backup" => "/api/v1/admin/backup",
+        "throttle" => "/api/v1/admin/compaction/throttle",
         _ => return StudioError::not_found("unknown admin view").into_response(),
     };
     get_relay(&st, &name, path).await

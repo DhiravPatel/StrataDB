@@ -25,6 +25,12 @@
 //!   a path whose identity changed is an error, never a silent read of a
 //!   different file.
 //!
+//! **Per-device latency (STRATA-SYS-04-023).** Every read, write and fsync of
+//! [`PreadEngine`] is timed around the system call, after its device permit
+//! is taken (queueing for the permit is not device latency), into
+//! histograms per device and operation: [`IoEngine::device_stats`]. Devices
+//! are named from `/sys/dev/block/MAJ:MIN` on Linux, else `MAJ:MIN`.
+//!
 //! This module is the only place that reads storage files directly; the
 //! segment, storage and query crates have direct reads banned by
 //! `clippy::disallowed_methods` (their `clippy.toml`).
@@ -37,8 +43,9 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::metrics::{Histogram, HistogramSnapshot};
 use crate::{Error, ErrorKind, Result};
 
 /// An open file's identity: path, device and inode, and length at open.
@@ -149,6 +156,58 @@ pub trait IoEngine: Send + Sync + std::fmt::Debug {
     /// Drop any cached descriptor of `file` (after one-shot whole-file reads,
     /// so a later unlink frees the space immediately).
     fn forget(&self, _file: &FileRef) {}
+    /// Latency histograms per device (STRATA-SYS-04-023); empty for
+    /// backends without devices.
+    fn device_stats(&self) -> Vec<DeviceIoStats> {
+        Vec::new()
+    }
+}
+
+/// I/O latency of one device: one histogram per operation (seconds,
+/// microsecond buckets).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceIoStats {
+    /// `st_dev` of the files ([`OTHER_DEVICE`] for devices beyond the bound).
+    pub dev: u64,
+    /// The block device's name (`nvme0n1p2`), else `MAJ:MIN`.
+    pub name: String,
+    pub read: HistogramSnapshot,
+    pub write: HistogramSnapshot,
+    /// fsync / fdatasync.
+    pub flush: HistogramSnapshot,
+}
+
+/// Devices tracked separately; further devices share one entry.
+pub const MAX_DEVICES: usize = 256;
+/// The shared entry's `dev`.
+pub const OTHER_DEVICE: u64 = u64::MAX;
+
+/// (major, minor) of an `st_dev` (Linux glibc encoding; BSD/macOS
+/// encoding elsewhere).
+pub fn dev_major_minor(dev: u64) -> (u64, u64) {
+    if cfg!(target_os = "linux") {
+        (
+            ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff),
+            (dev & 0xff) | ((dev >> 12) & !0xff),
+        )
+    } else {
+        ((dev >> 24) & 0xff, dev & 0xff_ffff)
+    }
+}
+
+/// A device's display name: the block device behind `/sys/dev/block/M:m`
+/// on Linux (`nvme0n1p2`), else `M:m`.
+pub fn device_name(dev: u64) -> String {
+    if dev == OTHER_DEVICE {
+        return "other".to_owned();
+    }
+    let (maj, min) = dev_major_minor(dev);
+    let id = format!("{maj}:{min}");
+    std::fs::read_link(format!("/sys/dev/block/{id}"))
+        .ok()
+        .and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or(id)
 }
 
 /// Random-access read source (used by layered formats such as sealed
@@ -413,7 +472,7 @@ struct DeviceGates {
     waits: AtomicU64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Gate {
     /// Permits held.
     n: AtomicU64,
@@ -421,6 +480,35 @@ struct Gate {
     waiters: AtomicU64,
     lock: Mutex<()>,
     cv: std::sync::Condvar,
+    dev: u64,
+    name: String,
+    read: Histogram,
+    write: Histogram,
+    flush: Histogram,
+}
+
+impl Gate {
+    fn new(dev: u64) -> Self {
+        Self {
+            n: AtomicU64::new(0),
+            waiters: AtomicU64::new(0),
+            lock: Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+            dev,
+            name: device_name(dev),
+            read: Histogram::stage(),
+            write: Histogram::stage(),
+            flush: Histogram::stage(),
+        }
+    }
+
+    /// Time `f` (the system call) into `h`.
+    fn timed<T>(h: &Histogram, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let out = f();
+        h.observe_duration(t.elapsed());
+        out
+    }
 }
 
 impl Gate {
@@ -471,7 +559,29 @@ impl DeviceGates {
 
     fn gate(&self, dev: u64) -> Arc<Gate> {
         let mut g = self.gates.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(g.entry(dev).or_default())
+        // Bounded: devices beyond MAX_DEVICES share one entry.
+        let key = if g.contains_key(&dev) || g.len() < MAX_DEVICES {
+            dev
+        } else {
+            OTHER_DEVICE
+        };
+        Arc::clone(g.entry(key).or_insert_with(|| Arc::new(Gate::new(key))))
+    }
+
+    fn device_stats(&self) -> Vec<DeviceIoStats> {
+        let g = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v: Vec<DeviceIoStats> = g
+            .values()
+            .map(|x| DeviceIoStats {
+                dev: x.dev,
+                name: x.name.clone(),
+                read: x.read.snapshot(),
+                write: x.write.snapshot(),
+                flush: x.flush.snapshot(),
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name).then(a.dev.cmp(&b.dev)));
+        v
     }
 
     /// Wait until `gate` has room, then take a permit.
@@ -696,7 +806,7 @@ impl IoEngine for PreadEngine {
                     &self.stats,
                     |b, o| {
                         let _permit = self.gates.acquire(&gate);
-                        f.read_at(b, o)
+                        Gate::timed(&gate.read, || f.read_at(b, o))
                     },
                 )
             })
@@ -729,6 +839,10 @@ impl IoEngine for PreadEngine {
             .open(path)
             .map_err(|e| Error::io(format!("opening {} for writing", path.display()), e))?;
         self.write_file(f, path)
+    }
+
+    fn device_stats(&self) -> Vec<DeviceIoStats> {
+        self.gates.device_stats()
     }
 
     fn stats(&self) -> IoStats {
@@ -766,7 +880,7 @@ impl WriteFile for PwriteFile {
     fn write_at(&self, data: &[u8], offset: u64) -> Result<usize> {
         let _permit = self.gates.acquire(&self.gate);
         loop {
-            match self.f.write_at(data, offset) {
+            match Gate::timed(&self.gate.write, || self.f.write_at(data, offset)) {
                 Ok(n) => {
                     self.stats.writes.fetch_add(1, Ordering::Relaxed);
                     self.stats
@@ -784,8 +898,10 @@ impl WriteFile for PwriteFile {
         // Through fsutil so the power-loss recorder observes every fsync.
         let _permit = self.gates.acquire(&self.gate);
         self.stats.syncs.fetch_add(1, Ordering::Relaxed);
-        crate::fsutil::sync_file(&self.f, &self.path, data_only)
-            .map_err(|e| Error::io(format!("fsync {}", self.path.display()), e))
+        Gate::timed(&self.gate.flush, || {
+            crate::fsutil::sync_file(&self.f, &self.path, data_only)
+        })
+        .map_err(|e| Error::io(format!("fsync {}", self.path.display()), e))
     }
 
     fn set_len(&self, len: u64) -> Result<()> {
@@ -1334,6 +1450,10 @@ impl IoEngine for FaultyIo {
         self.inner.forget(file);
     }
 
+    fn device_stats(&self) -> Vec<DeviceIoStats> {
+        self.inner.device_stats()
+    }
+
     fn submit(&self, reqs: Vec<ReadReq>) -> Submission {
         let stats = &self.faults.stats;
         let results = reqs
@@ -1446,6 +1566,127 @@ impl WriteFile for FaultyWriteFile {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn device_numbers_decode_per_platform() {
+        if cfg!(target_os = "linux") {
+            // makedev(259, 2) and makedev(8, 17) in glibc's encoding.
+            let mk = |maj: u64, min: u64| {
+                ((maj & 0xfff) << 8) | ((maj & !0xfff) << 32) | (min & 0xff) | ((min & !0xff) << 12)
+            };
+            assert_eq!(dev_major_minor(mk(259, 2)), (259, 2));
+            assert_eq!(dev_major_minor(mk(8, 17)), (8, 17));
+            assert_eq!(dev_major_minor(mk(4095, 1_048_575)), (4095, 1_048_575));
+        } else {
+            assert_eq!(dev_major_minor((1 << 24) | 5), (1, 5));
+            assert_eq!(dev_major_minor(0x1000_0004), (16, 4));
+        }
+        assert_eq!(device_name(OTHER_DEVICE), "other");
+        // An id with no block device behind it is shown as MAJ:MIN.
+        let (maj, min) = dev_major_minor(0);
+        assert_eq!(device_name(0), format!("{maj}:{min}"));
+    }
+
+    /// Reads, writes and fsyncs are timed per device and operation; the
+    /// device of a real file is named.
+    #[test]
+    fn engine_times_reads_writes_and_flushes_per_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let io: Arc<dyn IoEngine> = Arc::new(PreadEngine::new(16));
+        let path = dir.path().join("f");
+        let w = io.create_new(&path).unwrap();
+        write_all_at(&*w, &[7u8; 8192], 0).unwrap();
+        w.sync(true).unwrap();
+        w.sync(false).unwrap();
+        let f = io.open(&path).unwrap();
+        for i in 0..5 {
+            let out = io.complete(io.submit(vec![ReadReq {
+                file: f.clone(),
+                offset: i * 100,
+                len: 100,
+            }]));
+            assert_eq!(out[0].as_ref().unwrap().len(), 100);
+        }
+        let devs = io.device_stats();
+        assert_eq!(devs.len(), 1, "{devs:?}");
+        let d = &devs[0];
+        assert_eq!(d.dev, std::fs::metadata(dir.path()).unwrap().dev());
+        assert!(!d.name.is_empty());
+        assert_eq!(d.read.count, 5);
+        assert!(d.write.count >= 1);
+        assert_eq!(d.flush.count, 2);
+        assert!(d.read.sum > 0.0 && d.flush.sum > 0.0);
+        // Faulty wrappers report their inner engine's devices.
+        let faulty = FaultyIo::new(Arc::clone(&io));
+        assert_eq!(faulty.device_stats().len(), 1);
+        // Backends without devices report none.
+        assert!(SimIo::new().device_stats().is_empty());
+    }
+
+    /// Cost of the per-call latency recording against a page-cached 4 KiB
+    /// read through the engine. Run with `cargo test --release -p
+    /// stratadb-common --lib io::tests::device_latency_cost -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "timing measurement"]
+    fn device_latency_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let io: Arc<dyn IoEngine> = Arc::new(PreadEngine::new(16));
+        let path = dir.path().join("f");
+        let w = io.create_new(&path).unwrap();
+        write_all_at(&*w, &vec![7u8; 1 << 20], 0).unwrap();
+        w.sync(true).unwrap();
+        let f = io.open(&path).unwrap();
+        let h = Histogram::stage();
+        let n = 200_000u64;
+        let mut timed = Vec::new();
+        let mut reads = Vec::new();
+        for _ in 0..7 {
+            let t = Instant::now();
+            for i in 0..n {
+                std::hint::black_box(Gate::timed(&h, || std::hint::black_box(i)));
+            }
+            timed.push(t.elapsed().as_nanos() as f64 / n as f64);
+            let t = Instant::now();
+            for i in 0..n / 10 {
+                let off = (i * 4096) % ((1 << 20) - 4096);
+                let out = io.complete(io.submit(vec![ReadReq {
+                    file: f.clone(),
+                    offset: off,
+                    len: 4096,
+                }]));
+                std::hint::black_box(out);
+            }
+            reads.push(t.elapsed().as_nanos() as f64 / (n / 10) as f64);
+        }
+        timed.sort_by(f64::total_cmp);
+        reads.sort_by(f64::total_cmp);
+        println!(
+            "latency recording: {:.1} ns per call; cached 4 KiB read through the engine: {:.0} ns; recording = {:.1}% of a read (medians of 7)",
+            timed[3],
+            reads[3],
+            100.0 * timed[3] / reads[3]
+        );
+    }
+
+    #[test]
+    fn device_entries_are_bounded() {
+        let g = DeviceGates::new(4);
+        for dev in 0..(MAX_DEVICES as u64 + 50) {
+            g.gate(dev);
+        }
+        let stats = g.device_stats();
+        assert_eq!(stats.len(), MAX_DEVICES + 1);
+        assert!(stats
+            .iter()
+            .any(|d| d.dev == OTHER_DEVICE && d.name == "other"));
+        // A device seen before the bound keeps its own entry.
+        assert!(Arc::ptr_eq(&g.gate(3), &g.gate(3)));
+        assert!(Arc::ptr_eq(
+            &g.gate(MAX_DEVICES as u64 + 10),
+            &g.gate(OTHER_DEVICE)
+        ));
+    }
 
     #[test]
     fn device_gate_bounds_concurrent_calls() {

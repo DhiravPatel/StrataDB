@@ -51,4 +51,4 @@ export const KEYWORDS = [
   'EXPLAIN', 'ANALYZE',
 ];
 
-export const FUNCTIONS = ['COUNT', 'MIN', 'MAX', 'SUM', 'AVG', 'TIME_BUCKET'];
+export const FUNCTIONS = ['COUNT', 'MIN', 'MAX', 'SUM', 'AVG', 'TIME_BUCKET', 'APPROX_COUNT_DISTINCT', 'APPROX_QUANTILE'];

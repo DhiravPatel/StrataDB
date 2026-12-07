@@ -194,6 +194,30 @@ pub struct WrittenSegment {
     pub file_bytes: u64,
     pub footer_crc: u32,
     pub footer: Footer,
+    /// Time spent writing and syncing the file, excluding throttle waits
+    /// (device bandwidth estimates use it).
+    pub io_time: std::time::Duration,
+    /// Time spent waiting for the write throttle.
+    pub throttle_wait: std::time::Duration,
+    /// Whether the throttle was bypassed (a flush waited, or shutdown).
+    pub throttle_bypassed: bool,
+}
+
+/// A write-rate limit for background rewrites (spec STRATA-SYS-04-022):
+/// the file is written in [`stratadb_common::ratelimit::CHUNK_BYTES`]
+/// pieces, each taking tokens from `limiter` first. `bypass` ends a wait at
+/// once (and lets the rest of the file through unthrottled).
+pub struct WriteThrottle<'a> {
+    pub limiter: &'a stratadb_common::ratelimit::RateLimiter,
+    pub bypass: &'a dyn Fn() -> bool,
+}
+
+impl std::fmt::Debug for WriteThrottle<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteThrottle")
+            .field("limiter", self.limiter)
+            .finish_non_exhaustive()
+    }
 }
 
 fn key_set(keys: BTreeSet<String>) -> KeySet {
@@ -597,6 +621,26 @@ pub fn write_segment_io(
     opts: &WriteOptions,
     keys: Option<&stratadb_crypto::Keyring>,
 ) -> Result<WrittenSegment> {
+    write_segment_throttled(
+        io, path, segment_id, tenant, rows, created_ms, extensions, opts, keys, None,
+    )
+}
+
+/// [`write_segment_io`] with an optional write-rate limit. The bytes
+/// written are identical either way; only their pacing differs.
+#[allow(clippy::too_many_arguments)]
+pub fn write_segment_throttled(
+    io: &dyn stratadb_common::io::IoEngine,
+    path: &Path,
+    segment_id: u64,
+    tenant: &TenantId,
+    rows: &mut [RowRef<'_>],
+    created_ms: i64,
+    extensions: Vec<Extension>,
+    opts: &WriteOptions,
+    keys: Option<&stratadb_crypto::Keyring>,
+    throttle: Option<&WriteThrottle<'_>>,
+) -> Result<WrittenSegment> {
     if rows.is_empty() {
         return Err(Error::internal("refusing to write an empty segment"));
     }
@@ -764,8 +808,28 @@ pub fn write_segment_io(
         let _ = f.sync(false);
         failpoint::fire("segment::torn_write", action)?;
     }
-    stratadb_common::io::write_all_at(&*f, &bytes, 0)?;
+    let mut io_time = std::time::Duration::ZERO;
+    let mut throttle_wait = std::time::Duration::ZERO;
+    let mut throttle_bypassed = false;
+    let mut off = 0usize;
+    for chunk in bytes.chunks(stratadb_common::ratelimit::CHUNK_BYTES) {
+        if let (Some(t), false) = (throttle, throttle_bypassed) {
+            let waited = std::time::Instant::now();
+            if t.limiter.acquire(chunk.len() as u64, t.bypass)
+                == stratadb_common::ratelimit::Acquired::Bypassed
+            {
+                throttle_bypassed = true;
+            }
+            throttle_wait += waited.elapsed();
+        }
+        let started = std::time::Instant::now();
+        stratadb_common::io::write_all_at(&*f, chunk, off as u64)?;
+        io_time += started.elapsed();
+        off += chunk.len();
+    }
+    let started = std::time::Instant::now();
     f.sync(false)?;
+    io_time += started.elapsed();
     drop(f);
     std::fs::rename(&tmp, path).ctx(|| format!("renaming {}", tmp.display()))?;
     let parent = path
@@ -777,6 +841,9 @@ pub fn write_segment_io(
         file_bytes: bytes.len() as u64,
         footer_crc,
         footer,
+        io_time,
+        throttle_wait,
+        throttle_bypassed,
     })
 }
 

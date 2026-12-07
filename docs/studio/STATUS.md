@@ -50,34 +50,53 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
   - **CLI:** `serve`; `connection add|list|remove|test`. Secrets are never
     taken from flags.
 - **UI:** vanilla ES modules, embedded, with no build step and no external
-  resources.
-  - **Object browser:** servers with a status dot; Dashboard, Query Tool,
-    Tables (`logs` and `system.query_log` with columns and query-log
-    attributes), Query Log and Admin.
-  - **Query tool:**
-    - a highlighted editor: Tab/Shift+Tab, auto-indent, and Ctrl/Cmd+Enter
-      to run the query or the selection;
-    - Run, Explain, Explain Analyze, and Cancel by `query_id`, with live
-      queued/running status;
-    - a paged grid (Prev/Next over fetched pages); aggregates are rerun
-      without `page_size`;
-    - timing stats and errors, including refusals with a retry countdown;
-    - CSV/JSON export;
-    - bounded per-connection history in localStorage.
-  - **Dashboard:** health, readiness, lifecycle state and version; ingest
-    and query rates with sparklines; interval latencies; storage gauges;
-    workload classes; memory regions; snapshots and retained bytes;
-    threads and pools. Refresh intervals are selectable, and refreshing
-    pauses while the tab is hidden.
+  resources. The workbench follows the layout of desktop database admin
+  tools (ADR-0060).
+  - **Menu bar:** File, Object, Tools and Help, keyboard-navigable, with
+    submenus.
+  - **Object Explorer:**
+    - **Tree:** servers with a status dot › Databases › default › Tables
+      (`logs`, `system.query_log`) › Columns, Attribute keys and Resource
+      attribute keys (from `GET /schema`); Login Roles (from `whoami`);
+      Retention; Backups (the list); Query Log; Administration.
+    - **Interaction:** the ARIA tree keyboard model, per-kind context
+      menus (right-click or Shift+F10), and a toolbar.
+    - **Layout:** a resizable splitter whose width is kept.
+  - **Browser tabs** that follow the selection: Dashboard (or Welcome),
+    Properties (property grids), SQL (highlighted StrataQL with Open in
+    Query Tool), Statistics (bounded queries: row counts, time range,
+    column presence and approximate distinct values), Dependencies and
+    Dependents.
+  - **Query Tool** (tab `default/<tenant>@<server>`, Alt+Shift+Q):
+    - **Toolbar:** Open/Save File, Execute (F5), Explain (F7), Explain
+      Analyze (Shift+F7), Stop (Esc), a rows-per-page picker, Download
+      (CSV with F8, or JSON), Clear, work class and timeout.
+    - **Upper pane:** Query (an editor with a line-number gutter) and Query
+      History.
+    - **Lower pane:** Data Output (typed column headers from the schema or
+      the values, row numbers, cell navigation and copy, a value viewer, a
+      pager), Messages and Explain.
+    - **Status bar:** total rows, state, duration and Ln/Col.
+    - **Unchanged behaviour:** query ids and cancel, paging with the
+      aggregate fallback, refusals with a countdown, and history in
+      localStorage.
+  - **Dashboard:** six line graphs (Server queries, Queries per second,
+    Events in, Rows out, Storage I/O, Query latency), then Server
+    activity tabs: Sessions (the tenant's active queries, each
+    cancellable), Workload, Memory (with the cache pool and pressure),
+    Storage (with the compaction write limit), Snapshots and Threads.
   - **Admin:** compaction, backup (explains when backups are not
     configured) and retention view/set/clear. Each action is confirmed in a
     `<dialog>`; a destructive retention needs the number of days typed.
   - **Query log browser:** filters on window, status, fingerprint, text and
     minimum duration; a top-fingerprints-by-CPU view; entry details; "open
     in Query Tool".
-  - **Quality:** light and dark themes; a responsive layout; keyboard
-    access (tabs, tree, grid cells, dialogs); empty, loading and error
-    states.
+  - **Quality:** light and dark themes in the same palette as desktop
+    admin tools; a responsive layout; keyboard access (menus, tree,
+    tabs, splitters, grid cells, dialogs); empty, loading and error
+    states. It was checked in Chrome against a live server: the tree,
+    panels, context menus, Query Tool, dashboard under load and both
+    themes, with no console errors.
 - **Tests:** `cargo test -p stratadb-studio`:
   - **Unit tests:** config, registry, auth/CSRF/host, metrics parser and
     summary, error mapping.

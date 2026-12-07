@@ -80,59 +80,71 @@ max_sessions = 1024
 ```
 
 ## Using the UI
-- **Object browser:** Servers → each server (status dot: green ready, amber
-  reachable but not ready or degraded, red unreachable) → Dashboard, Query
-  Tool, Tables, Query Log and Admin.
-  - **Tables** lists `logs` and `system.query_log` with their columns, and
-    the query log's attributes. Clicking a table opens a query tool with a
-    sample query.
-- **Query tool:**
-  - **Running:** Ctrl/Cmd+Enter runs the query, or the selection if there
-    is one. Explain and Explain Analyze prefix the statement.
-  - **Cancel:** the studio gives every run a `query_id`, so Cancel sends
-    `DELETE /api/v1/query/{id}`. While a query runs, its state (queued with
-    its position, or running) is polled.
-  - **Paging:** results come page by page (`page_size`, `next_cursor`).
-    Fetched pages are kept for Prev/Next. Aggregates and EXPLAIN cannot be
-    paginated, so they are rerun without `page_size`.
-  - **Stats:** elapsed and round trip, the queue/parse/plan/exec/cpu
-    timings, the work class (and any demotion), rows scanned and matched,
-    segments, bytes read, fingerprint and query id.
-  - **Errors and refusals:** errors show StrataDB's `error`, `code` and
-    message. A refusal (`429 TOO_MANY_QUERIES`, `503 SERVER_OVERLOADED`)
-    counts down `retry_after_ms` before enabling Retry.
-  - **Export:** CSV (formula-injection-safe) or JSON of the fetched rows,
-    made in the browser.
-  - **History:** the last 100 queries per server, kept in this browser's
-    localStorage.
-- **Dashboard:** refreshes every 2, 5, 10 or 30 s (or paused); it pauses
-  while the tab is hidden. It shows:
-  - health, readiness and the lifecycle state (`READY`, `DEGRADED`,
-    `DRAINING` and so on), and the version;
-  - ingest and query rates with sparklines;
-  - query, ingest, WAL fsync and flush latency (p50/p95/p99/mean over the
-    refresh interval, from histogram buckets);
-  - storage gauges;
-  - workload classes (slots, running, queued, refusals, utilization,
-    p99 wait);
-  - memory regions;
-  - snapshots and the bytes they retain;
-  - threads and pools.
+The workbench follows the layout of desktop database administration tools
+(ADR-0060):
 
-  Sections the token cannot read (they need `cluster.read`) say so.
-- **Admin:** compaction (`cluster.admin`), backup (`backup.create`; needs
-  the server's `--backup-dir`), and retention view/set/clear
-  (`retention.manage`).
-  - Every action asks for confirmation in an in-page dialog.
-  - Setting a retention that deletes data asks you to type the number of
-    days.
-- **Query log:** recent queries from `system.query_log`, filtered by time
-  window, status, fingerprint, text and minimum duration. A second view
-  lists the top fingerprints by CPU. Click an entry for details or to open
-  its normalized text in a query tool.
-- **Themes:** light and dark (by default, the OS setting; the toggle is
-  remembered).
-- **Responsive:** on narrow screens the browser becomes an overlay.
+- **Menu bar:**
+  - **File:** theme, Reset Layout, Log out;
+  - **Object:** Register › Server…, Refresh, Properties…, View/Edit
+    Data › All / First 100 / Last 100 Rows, Count Rows, Edit Connection…,
+    Remove Server…;
+  - **Tools:** Query Tool, Query Log, Administration, Manage Servers…;
+  - **Help:** keyboard shortcuts, About.
+- **Object Explorer** (left; drag or arrow-key the splitter to resize):
+  - **Hierarchy:** Servers › *server* (status dot: green ready, amber not
+    ready or degraded, red unreachable) › Databases › default › Tables ›
+    `logs` | `system.query_log` › Columns, Attribute keys, Resource
+    attribute keys.
+  - **Other server nodes:** Login Roles (the token's tenant and
+    permissions), Retention, Backups, Query Log and Administration.
+  - **Loading:** a server's objects load when it is expanded. Attribute
+    keys come from `GET /api/v1/schema`, most frequent first, at most 500
+    per scope.
+  - **Using it:** arrows move, ←/→ collapse or expand, Enter or
+    double-click runs the default action (a table shows its first 100
+    rows), and right-click (or Shift+F10) opens the object's menu.
+- **Browser tabs** follow the selection:
+  - **Dashboard:** the selected server's, or the Welcome page;
+  - **Properties:** grouped property grids;
+  - **SQL:** StrataQL for the object, with Open in Query Tool;
+  - **Statistics:** server gauges, table row counts and time range, and
+    column presence and approximate distinct values;
+  - **Dependencies / Dependents.**
+- **Query Tool** (Alt+Shift+Q; tab title `default/<tenant>@<server>`):
+  - **Toolbar:**
+    - Open/Save File;
+    - Execute (F5, or Ctrl/Cmd+Enter; the selection if any), Explain (F7),
+      Explain Analyze (Shift+F7), Stop (Esc);
+    - a rows-per-page picker, Download (F8 for CSV, or JSON), Clear;
+    - work class and timeout.
+  - **Upper pane:** Query (an editor with line numbers) and Query History
+    (the last 100 per server, in this browser).
+  - **Lower pane:**
+    - **Data Output:** a grid with typed column headers and row numbers.
+      Arrow keys move between cells, Ctrl+C copies one, double-click
+      shows the full value, and the pager fetches the next pages
+      (`page_size` / `next_cursor`);
+    - **Messages:** the statement, the duration and row count, and the
+      server's timing and scan details, or `ERROR: <code>: <message>`;
+    - **Explain:** the plan.
+  - **Status bar:** total rows, the state (queued with its position,
+    running, complete, failed), the duration, and Ln/Col.
+  - **Cancelling:** every run has a `query_id`. Stop, or closing the tab,
+    cancels it on the server.
+  - **Refusals:** a refusal (`429 TOO_MANY_QUERIES`, `503
+    SERVER_OVERLOADED`) counts down `retry_after_ms` before enabling
+    Retry.
+- **Dashboard:**
+  - **Graphs** over the last 60 samples: Server queries (running,
+    queued), Queries per second, Events in, Rows out, Storage I/O and
+    Query latency (p50/p95). Refresh every 1–30 s or pause; it pauses
+    while hidden.
+  - **Server activity:** tabs for Sessions (the tenant's active queries,
+    each cancellable), Workload, Memory (regions, cache pool, pressure),
+    Storage (including the compaction write limit), Snapshots and
+    Threads.
+- **Administration and Query Log** open as tabs, as before. The theme
+  follows the OS unless switched (app bar or File menu).
 
 ## Security model
 - **Tokens:**

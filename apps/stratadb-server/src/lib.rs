@@ -508,6 +508,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/query/{id}", get(get_query).delete(cancel_query))
         .route("/api/v1/metrics", get(metrics))
         .route("/api/v1/admin/compaction", post(admin_compaction))
+        .route(
+            "/api/v1/admin/compaction/throttle",
+            get(admin_compaction_throttle).put(admin_set_compaction_throttle),
+        )
         .route("/api/v1/admin/backup", post(admin_backup).get(list_backups))
         .route("/api/v1/admin/threads", get(admin_threads))
         .route("/api/v1/admin/memory", get(admin_memory))
@@ -824,6 +828,9 @@ async fn ready(State(st): State<AppState>) -> Response {
     };
     if let Some(s) = server {
         body["state"] = json!(s.name());
+    }
+    if let Some(l) = &st.lifecycle {
+        body["device"] = l.device_health();
     }
     // A draining server takes no new work (spec IX.22.7); a degraded one
     // still serves reads, so it stays ready unless the engine has failed.
@@ -2292,6 +2299,44 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
         "Compaction merges.",
         s.compactions as f64,
     );
+    // Background rewrite throttle (spec STRATA-SYS-04-022, ADR-0059).
+    let mt = &s.merge_throttle;
+    m(
+        "merge_write_rate_bytes",
+        "gauge",
+        "Write-rate limit of compaction and other background rewrites in bytes per second (0 = unlimited), boost included.",
+        mt.rate as f64,
+    );
+    m(
+        "merge_throttled_bytes_total",
+        "counter",
+        "Bytes written by background rewrites through the throttle.",
+        mt.bytes as f64,
+    );
+    m(
+        "merge_throttle_wait_seconds_total",
+        "counter",
+        "Time background rewrites waited for the write throttle.",
+        mt.wait_seconds,
+    );
+    m(
+        "merge_throttle_bypass_foreground_total",
+        "counter",
+        "Paced rewrites that wrote the rest at full speed because foreground work waited for the manifest lock.",
+        mt.bypassed_for_foreground as f64,
+    );
+    m(
+        "merge_throttle_bypass_close_total",
+        "counter",
+        "Paced rewrites that wrote the rest at full speed because the engine was closing.",
+        mt.bypassed_for_close as f64,
+    );
+    m(
+        "device_write_bandwidth_bytes",
+        "gauge",
+        "Median device write bandwidth measured from flushes (0 = not measured yet).",
+        mt.device_write_bandwidth as f64,
+    );
     m(
         "segments_deleted_total",
         "counter",
@@ -2582,6 +2627,7 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
             "# HELP strata_{name} {help}\n# TYPE strata_{name} {kind}\nstrata_{name} {v}\n"
         ));
     }
+    render_io_latency(&mut out, &st.engine.io_device_stats());
     let p = stratadb_query::scan_pool().stats();
     out.push_str(&format!(
         "# HELP strata_scan_pool_workers Threads of the shared scan worker pool.\n\
@@ -3029,6 +3075,31 @@ async fn admin_memory(State(st): State<AppState>, headers: HeaderMap) -> Respons
     .into_response()
 }
 
+/// `strata_io_latency_seconds{device,op}` (STRATA-SYS-04-023): one
+/// histogram per device and operation (`read`, `write`, `flush`), timed
+/// around the system call (microsecond buckets).
+pub fn render_io_latency(out: &mut String, devices: &[stratadb_common::io::DeviceIoStats]) {
+    if devices.is_empty() {
+        return;
+    }
+    out.push_str(
+        "# HELP strata_io_latency_seconds Storage I/O latency by device and operation (system call time, after the device's in-flight permit).\n\
+         # TYPE strata_io_latency_seconds histogram\n",
+    );
+    for d in devices {
+        let name = d.name.replace('\\', "\\\\").replace('"', "\\\"");
+        for (op, h) in [("read", &d.read), ("write", &d.write), ("flush", &d.flush)] {
+            h.render(
+                out,
+                "strata_io_latency_seconds",
+                "",
+                &format!("device=\"{name}\",op=\"{op}\""),
+                false,
+            );
+        }
+    }
+}
+
 /// Prometheus lines for the CPU plan and cgroup CPU throttling
 /// (STRATA-SYS-02-027/028). The quota and throttling series appear only
 /// when the process runs under a cgroup v2 quota / cpu controller.
@@ -3164,6 +3235,89 @@ async fn admin_threads(State(st): State<AppState>, headers: HeaderMap) -> Respon
         })).collect::<Vec<_>>(),
     }))
     .into_response()
+}
+
+/// Accepted background rewrite rates: 0 (unlimited), or 1 MiB/s to 1 TiB/s.
+pub fn validate_merge_rate(rate: Option<u64>) -> stratadb_common::Result<()> {
+    match rate {
+        None | Some(0) => Ok(()),
+        Some(r) if ((1 << 20)..=(1 << 40)).contains(&r) => Ok(()),
+        Some(_) => Err(Error::invalid_input(
+            "merge_max_write_bytes_per_sec must be 0 (unlimited) or between 1 MiB/s and 1 TiB/s",
+        )),
+    }
+}
+
+/// Whether foreground load is low enough to let background rewrites run
+/// faster (spec STRATA-SYS-04-022 "dynamic increase"): no query running or
+/// queued, and no events written since the last check.
+pub fn foreground_idle(running: usize, queued: usize, events_written_delta: u64) -> bool {
+    running == 0 && queued == 0 && events_written_delta == 0
+}
+
+impl AppState {
+    /// One idle-boost tick (the server runs it every second): boost the
+    /// rewrite rate by [`stratadb_storage::throttle::IDLE_BOOST`] while
+    /// foreground load is low, back to 1 otherwise. `last_events` carries
+    /// the event count between ticks. Returns whether it boosted.
+    pub fn merge_boost_tick(&self, last_events: &mut u64) -> bool {
+        let w = self.admission.stats();
+        let events = self.engine.stats().events_written;
+        let idle = foreground_idle(w.running, w.queued, events.saturating_sub(*last_events));
+        *last_events = events;
+        self.engine.set_merge_boost(if idle {
+            stratadb_storage::throttle::IDLE_BOOST
+        } else {
+            1.0
+        });
+        idle
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThrottleRequest {
+    /// Bytes per second; 0 = unlimited; `null` = automatic.
+    max_write_bytes_per_sec: Option<u64>,
+}
+
+/// `GET /api/v1/admin/compaction/throttle` (cluster.read): the background
+/// rewrite throttle (ADR-0059).
+async fn admin_compaction_throttle(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authenticate(&st, &headers, Permission::ClusterRead) {
+        return r;
+    }
+    Json(json!(st.engine.stats().merge_throttle)).into_response()
+}
+
+/// `PUT /api/v1/admin/compaction/throttle` (cluster.admin, audited): set the
+/// rate live (`{"max_write_bytes_per_sec": n}`; 0 = unlimited, `null` =
+/// automatic). Not persisted: a restart applies the configuration again.
+async fn admin_set_compaction_throttle(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let p = match authenticate(&st, &headers, Permission::ClusterAdmin) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let req: ThrottleRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return error_response(&Error::invalid_input(format!("invalid body: {e}"))),
+    };
+    if let Err(e) = validate_merge_rate(req.max_write_bytes_per_sec) {
+        return error_response(&e);
+    }
+    if let Err(e) = st.audit_required(
+        "admin_compaction_throttle",
+        Some(&p),
+        json!({"max_write_bytes_per_sec": req.max_write_bytes_per_sec}),
+    ) {
+        return error_response(&Error::unavailable(format!("audit log unavailable: {e}")));
+    }
+    st.engine.set_merge_write_rate(req.max_write_bytes_per_sec);
+    Json(json!(st.engine.stats().merge_throttle)).into_response()
 }
 
 async fn admin_compaction(State(st): State<AppState>, headers: HeaderMap) -> Response {

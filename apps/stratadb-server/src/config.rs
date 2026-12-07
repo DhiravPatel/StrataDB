@@ -42,6 +42,7 @@
 //! ngram_attribute_keys = []            # string attributes to index the same way
 //! column_stats = true                  # per-segment min/max/presence: pruning, top-k (ADR-0048)
 //! column_sketches = true               # per-segment NDV/common values/histograms: estimates (ADR-0049)
+//! merge_max_write_bytes_per_sec = 104857600  # compaction write limit; 0 = unlimited; default 50% of measured device bandwidth (ADR-0059)
 //!
 //! [workload]                           # query classes and admission (spec VIII.11)
 //! interactive_slots = 16    # default: limits.max_concurrent_queries
@@ -284,6 +285,10 @@ pub struct StorageSection {
     /// WAL format written: 3 (default; columnar payloads) or 2 (readable by
     /// the previous release, for a rollback window after an upgrade).
     pub wal_format_version: Option<u16>,
+    /// Write-rate limit of compaction and other background rewrites, bytes
+    /// per second (0 = unlimited; default: 50% of the measured device write
+    /// bandwidth; at least 1 MiB/s when set; ADR-0059).
+    pub merge_max_write_bytes_per_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -676,6 +681,10 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
         }
         engine.old_segments_lifetime = Duration::from_secs(secs);
     }
+    if let Some(r) = s.merge_max_write_bytes_per_sec {
+        crate::validate_merge_rate(Some(r))?;
+        engine.merge_max_write_bytes_per_sec = Some(r);
+    }
     if let Some(b) = s.column_cache_bytes {
         if b > 1 << 40 {
             return Err(Error::invalid_input(
@@ -826,6 +835,7 @@ impl Resolved {
                 "disk_reserve_ratio": self.engine.disk_reserve_ratio,
                 "old_segments_lifetime_s": self.engine.old_segments_lifetime.as_secs(),
                 "column_cache_bytes": self.engine.column_cache_bytes,
+                "merge_max_write_bytes_per_sec": self.engine.merge_max_write_bytes_per_sec,
                 "default_retention_days": self.engine.default_retention.map(|d| d.as_secs() / 86_400),
                 "bloom_attribute_keys": self.engine.bloom_attribute_keys,
                 "ngram_index": self.engine.ngram_enabled,
@@ -1044,6 +1054,30 @@ mod tests {
         );
         for bad in [1, 4] {
             assert!(r(&format!("{base}[storage]\nwal_format_version = {bad}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn merge_write_rate_setting() {
+        let r = |s: &str| resolve(&parse(s)?, &Overrides::default());
+        let base = "config_version = 1\ndata_dir = \"/d\"\n";
+        assert_eq!(r(base).unwrap().engine.merge_max_write_bytes_per_sec, None);
+        for (v, want) in [("0", Some(0)), ("104857600", Some(100 << 20))] {
+            let x = r(&format!(
+                "{base}[storage]\nmerge_max_write_bytes_per_sec = {v}\n"
+            ))
+            .unwrap();
+            assert_eq!(x.engine.merge_max_write_bytes_per_sec, want);
+            assert_eq!(
+                x.display()["storage"]["merge_max_write_bytes_per_sec"],
+                serde_json::json!(want)
+            );
+        }
+        for bad in ["1000", "2000000000000"] {
+            assert!(r(&format!(
+                "{base}[storage]\nmerge_max_write_bytes_per_sec = {bad}\n"
+            ))
+            .is_err());
         }
     }
 

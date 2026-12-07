@@ -364,7 +364,7 @@ impl Shared {
         self.flush()?;
         // Capture the manifest and pin its segments atomically w.r.t. maintenance.
         let (man, pinned): (Manifest, Vec<Arc<SegmentHandle>>) = {
-            let man = self.manifest.lock();
+            let man = self.manifest_foreground();
             let segs = self.state.lock().all_segments();
             (man.clone(), segs.iter().cloned().collect())
         };

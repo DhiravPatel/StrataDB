@@ -1,0 +1,171 @@
+# ADR-0059: Compaction write throttle with foreground bypass
+
+- **Status:** Accepted
+- **Spec references:**
+  - STRATA-SYS-04-022: compaction write bandwidth is limited by a token
+    bucket (`merge.max_write_bytes_per_sec`, default 50% of the measured
+    device write bandwidth), with a dynamic increase when foreground load
+    is low; the setting reloads live;
+  - STRATA-SYS-01-021: token-bucket I/O and CPU budget for compaction
+    (the tail cause "compaction bursts");
+  - STRATA-SYS-04-020: writers write in pieces of at least 1 MiB.
+- **Extends:** ADR-0017 (synchronous engine), §16.3 (the rewrite safety
+  protocol, unchanged).
+- **Format:** none. Throttled and unthrottled writes produce identical
+  bytes; only their pacing differs.
+
+## Context
+- **Bursts:** background rewrites (compaction, retention rewrites,
+  upgrades, index rebuilds) write their output segment in one burst: a
+  single write call, then an fsync. On a slow or shared device that burst
+  competes with WAL fsyncs and query reads.
+- **The constraint:** a rewrite holds the manifest lock from planning to
+  commit. Flushes serialize on that lock, and so do retention changes and
+  reads, and backups. So pacing the write naively would stall flushes
+  (and with them ingest backpressure) for as long as the paced write
+  lasts.
+- **Another blocker the work exposed:** `Engine::stats()` also took the
+  manifest lock. A `/metrics` scrape, and the HTTP `GET /retention`
+  handler on an async worker, would wait for the whole paced rewrite.
+
+## Decision
+### Pacing
+- **`stratadb_common::ratelimit::RateLimiter`:** a token bucket over bytes.
+  - The rate is live (0 = unlimited) and seen by waiting callers within a
+    50 ms slice.
+  - A burst allowance accumulates while idle.
+  - A caller takes its tokens at once, into debt if needed, then waits:
+    callers queue fairly, and the debt is bounded by their request size.
+  - A per-call `bypass` closure ends a wait and forgives the debt.
+  - Time comes from a `Clock`, so the tests run on a manual clock.
+- **`write_segment_throttled`:** writes the file in 1 MiB chunks, taking
+  tokens before each. It returns the write and fsync time (excluding
+  waits), the wait time, and whether it was bypassed. After a bypass the
+  rest is written unthrottled. `write_segment_io` delegates to it with no
+  throttle.
+
+### The rate (`stratadb_storage::throttle::MergeThrottle`)
+- **Setting:** `merge_max_write_bytes_per_sec` (engine option and
+  `[storage]` setting). It is `None` = automatic, `0` = unlimited, or a
+  rate of 1 MiB/s to 1 TiB/s.
+- **Automatic:** 50% of the median of the last 15 device write bandwidth
+  samples, never below 8 MiB/s.
+  - A sample is an unthrottled segment write (a flush) of at least
+    4 MiB, timed write plus fsync.
+  - The median ignores fsyncs that were fast because the kernel had
+    already written the pages back.
+  - Before any sample the rate is 64 MiB/s.
+- **Idle boost:** ×4 while no query runs or waits and no event was written
+  since the last tick. The server's 1 s loop calls
+  `AppState::merge_boost_tick` for this.
+- **Live:** `PUT /api/v1/admin/compaction/throttle` (cluster.admin,
+  audited) sets it; `GET` (cluster.read) shows it. A change is not
+  persisted.
+
+### Foreground first
+- **Who waits on the lock:** flushes, retention reads and changes, and
+  backups take the manifest lock through `Shared::manifest_foreground`.
+  It counts the waiter, and a paced rewrite holding the lock sees the
+  count in its bypass closure and writes the rest at full speed.
+- **The bound:** foreground work waits no longer for a throttled rewrite
+  than it did for an unthrottled one.
+- **Closing:** closing the engine sets a flag with the same effect, so
+  shutdown is never slowed by pacing.
+- **Counting:** bypasses are counted by reason.
+- **Flushes are never throttled.**
+
+### Monitoring never waits
+`stats()` uses `try_lock` on the manifest, falling back to the version
+and flushed-through sequence cached when it last succeeded. This is
+seeded at open.
+
+### Unchanged
+- **The rewrite protocol:** temp file, fsync, rename, directory fsync,
+  verify, one manifest commit. There is no new durability transition and
+  no crash-matrix row. A crash during a paced write leaves a `.tmp` file
+  or an orphan above `next_segment_id`, which recovery already deletes.
+- **Lock order.**
+
+## Tests
+- **`ratelimit` (manual clock):**
+  - the rate holds after the burst, exactly;
+  - idle time refills only the burst;
+  - unlimited never waits;
+  - a rate change applies to a waiting caller;
+  - a change to unlimited ends a wait;
+  - a bypass ends the wait and forgives the debt;
+  - real threads share the rate.
+- **Segment writer:** throttled output is byte-identical to unthrottled,
+  paced exactly at the rate in 1 MiB chunks, and readable. A bypass on
+  the first wait lets the rest through.
+- **`throttle`:**
+  - the automatic rate is half the median (an outlier ignored);
+  - the floor, bounded history, a fixed rate ignoring samples;
+  - the boost at least 1 (NaN-safe); unlimited stays unlimited; bypass
+    counters.
+- **`tests/merge_throttle.rs` (storage):**
+  - an 8 MiB compaction at 4 MiB/s takes at least `(bytes − burst)/rate`,
+    with every byte through the bucket and flushes unthrottled;
+  - a flush during a 64 KiB/s compaction ends the pacing: one foreground
+    bypass, and the rest unpaced;
+  - a live change to unlimited ends a wait;
+  - closing during a background paced compaction is quick, nothing is
+    lost, and nothing is quarantined;
+  - `stats()` stays responsive and cached while a paced rewrite holds
+    the lock;
+  - a retention read ends the pacing;
+  - a 5 MiB flush yields a sample and the automatic rate.
+- **Server:**
+  - the config key parses, is range-checked and appears in the
+    effective config;
+  - `GET`/`PUT /admin/compaction/throttle`: permissions, validation (400
+    for out-of-range and unknown fields), audit, live effect, `/metrics`
+    series, unlimited and back to automatic;
+  - the idle boost applies, drops with ingest, and returns.
+
+## Evidence
+Report `benchmarks/reports/2026-12-05-compaction-write-throttle.md`. The
+laptop's load average was 25–170.
+- **Behaviour:** all the tests above. While writing them, `stats()` was
+  found to hold metrics scrapes for a whole rewrite (about 12 s for an
+  unthrottled 8 MiB compaction in a debug build under load); this is
+  fixed.
+- **Foreground latency:** compaction of 123 MiB, with single-event commits
+  each waiting for the WAL fsync, measured during the compaction:
+  - throttled at 32 MiB/s, p50 was 3.92–3.99 ms and p99 9.46–11.93 ms;
+  - unthrottled, p50 was 4.18–4.74 ms and p99 12.07–13.11 ms;
+  - lower in all three rounds, but small and not established at this
+    noise. The maximum was not better.
+- **Why small:** compaction is CPU-bound here (24–47 s for 123 MiB), and
+  the NVMe absorbs the write quickly. The throttle is for slow or shared
+  devices, which were not measured.
+
+## Alternatives rejected
+- **Write the output outside the manifest lock:**
+  - the segment id is inside the file (footer);
+  - recovery quarantines an unreferenced segment below
+    `next_segment_id`;
+  - reserving ids durably would need a manifest change or quarantine
+    noise after crashes.
+  Pacing under the lock, with a bypass for anyone waiting on it, keeps the
+  durability protocol unchanged.
+- **Throttle flushes too:** flushes free memtable memory and the WAL;
+  delaying them delays ingest.
+- **Measure the device at startup with a probe write:** this writes tens
+  of MiB on every start and measures an idle device. Flushes are real
+  writes the engine does anyway.
+- **An EWMA or maximum of samples:** a single page-cache-assisted fast
+  fsync would raise the rate. The median of 15 does not move.
+- **Throttle reads and CPU of compaction (the rest of SYS-01-021):** reads
+  share the page cache and are not the burst. CPU is bounded by the
+  single maintenance thread. Both are recorded as not done.
+
+## Consequences
+- **What changes:** background rewrites take longer on fast-compacting
+  workloads when their write rate exceeds the limit. Foreground work
+  never waits for the pacing, and monitoring never waits for rewrites.
+- **Not done:**
+  - CPU and read budgets for compaction;
+  - `sync_file_range` early writeback (SYS-04-021);
+  - persisting a live change;
+  - per-device rates (one data device per engine today).

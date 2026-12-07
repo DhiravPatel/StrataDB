@@ -68,6 +68,38 @@
     queries are 10–38% faster where they evaluate computed group keys or
     aggregate arguments, with smaller gains for row outputs and top-k
     sort keys. Results are identical.
+- **Per-device I/O latency (ADR-0061).** New metric
+  `strata_io_latency_seconds{device,op}`: a latency histogram per device
+  for reads, writes and fsyncs, with devices named like `nvme0n1p2`.
+  - **Read health:** the device is reported `DEGRADED` when reads stay
+    above 10× their usual p99 (at least 10 ms) for 30 s.
+  - **`/ready`:** a `device` object with the state and the reason.
+- **StrataStudio, redesigned as a desktop-style admin workbench
+  (ADR-0060).** It follows the layout and palette of pgAdmin-style tools;
+  the code, icons and branding are its own.
+  - **Menu bar:** File, Object, Tools, Help.
+  - **Object Explorer:** a tree of servers, databases, tables, columns
+    and live attribute keys, with right-click menus (View/Edit Data,
+    Count Rows, Query Tool, …).
+  - **Browser tabs:** Dashboard, Properties, SQL, Statistics and
+    Dependencies, following the selected object.
+  - **Query Tool:** F5/F7/Shift+F7/F8, an editor with line numbers, Data
+    Output with typed columns, Messages, Explain and a status bar.
+  - **Dashboard:** live graphs and a cancellable Sessions list.
+  - **Light and dark themes.**
+- **Compaction writes are paced (ADR-0059).** Compaction, retention
+  rewrites, upgrades and index rebuilds write their output through a token
+  bucket.
+  - **Rate:** `[storage] merge_max_write_bytes_per_sec`, by default half of
+    the device write bandwidth measured from flushes. It is four times
+    that while no query runs and nothing is ingested, and it can be set
+    live with `PUT /api/v1/admin/compaction/throttle`.
+  - **Foreground first:** flushes are never paced. A paced rewrite
+    finishes at full speed as soon as a flush, backup or retention call
+    waits for it, or the server shuts down.
+  - **Metrics:** `stratadb_merge_*` and `stratadb_device_write_bandwidth_bytes`.
+- **Fixed: metrics could wait for compaction.** `/metrics` (engine
+  statistics) no longer waits while a compaction holds the manifest lock.
 - **Caches give memory back (ADR-0058).** The decoded-column, partial
   aggregate and result caches now shrink before anything fails for
   memory:

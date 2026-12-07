@@ -10,13 +10,15 @@ OpenAPI 3.1 document: [openapi.json](openapi.json) (a test asserts every documen
 | Method | Path | Permission | Notes |
 |--------|------|------------|-------|
 | GET | `/health` | none | liveness: process is serving |
-| GET | `/ready` | none | 200 when the engine is healthy and the server is `READY` or `DEGRADED`; 503 when the engine has failed (`"status":"failed"`) or the server is starting or draining (`"status":"unavailable"`). `"state"` is the server lifecycle state (spec IX.22.7) |
+| GET | `/ready` | none | 200 when the engine is healthy and the server is `READY` or `DEGRADED`; 503 when the engine has failed (`"status":"failed"`) or the server is starting or draining (`"status":"unavailable"`). `"state"` is the server lifecycle state (spec IX.22.7); `"device"` is `{state, reason, fsync_baseline_p99_s, read_baseline_p99_s}` (reason `fsync` or `read` when `DEGRADED`; ADR-0061) |
 | GET | `/version` | none | server, API and format versions |
 | POST | `/ingest/batch`, `/ingest` | `ingest` | NDJSON (default) or `application/json` object/array |
 | POST | `/query` | `query` | `{"query", "timeout_ms"?, "max_rows"?, "query_id"?, "database"?: "default", "page_size"?, "cursor"?}`; unknown fields → 400; response includes `query_id` |
 | GET / DELETE | `/query/{id}` | `query` | status / cancel a **running** query of the caller's tenant (others' ids → 404); a cancelled query fails with `cancelled` |
 | GET | `/metrics` | `cluster.read` | Prometheus text format (series: docs/operations/metrics.md) |
 | POST | `/admin/compaction` | `cluster.admin` | runs compaction passes until nothing is left to merge |
+| GET | `/admin/compaction/throttle` | `cluster.read` | the background rewrite throttle (ADR-0059): `configured` (`null` = automatic, 0 = unlimited), `base_rate`, `boost`, `rate` in force, measured `device_write_bandwidth` and `samples`, `bytes`, `waits`, `wait_seconds`, `bypassed_for_foreground`, `bypassed_for_close` |
+| PUT | `/admin/compaction/throttle` | `cluster.admin` | `{"max_write_bytes_per_sec": n \| null}`: set the rate live (0 = unlimited, 1 MiB/s–1 TiB/s, `null` = automatic); audited; not persisted (a restart applies the configuration) |
 | POST | `/admin/backup` | `backup.create` | `{"name": "<[A-Za-z0-9_-]{1,64}>"}`; requires `--backup-dir`; 409 if the name exists |
 | GET / PUT / DELETE | `/retention` | `retention.manage` | caller's tenant only; PUT `{"max_age_days": n, "hold": bool}` |
 

@@ -508,6 +508,15 @@ const GAUGES: &[(&str, &str)] = &[
     ("blocking_pool_busy", "strata_blocking_pool_busy"),
     ("blocking_pool_queued", "strata_blocking_pool_queued"),
     ("query_log_dropped_total", "strata_query_log_dropped_total"),
+    ("merge_write_rate_bytes", "stratadb_merge_write_rate_bytes"),
+    (
+        "merge_throttle_wait_seconds_total",
+        "stratadb_merge_throttle_wait_seconds_total",
+    ),
+    (
+        "device_write_bandwidth_bytes",
+        "stratadb_device_write_bandwidth_bytes",
+    ),
 ];
 
 fn latency_json(h: Option<&Histogram>) -> Value {

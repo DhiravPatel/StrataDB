@@ -210,6 +210,55 @@ P3-1..4 are **done** (ADR-0040).
 `strata-studio serve`, see `docs/studio/README.md`). Its server requests are
 done (ADR-0042).
 
+Per-device I/O latency is **done** (ADR-0061).
+- **I/O engine:** `stratadb_common::io::{DeviceIoStats, device_name,
+  dev_major_minor, MAX_DEVICES, OTHER_DEVICE}`. `Gate::new` names the
+  device and `Gate::timed` records each call; `IoEngine::device_stats`
+  (FaultyIo delegates); `Engine::{io_device_stats, data_device}`.
+- **Server:** `render_io_latency`. The `DeviceMonitor` is two `Signal`s
+  (fsync, read) with `observe_with_reads`; `Lifecycle::device_health`
+  feeds `/ready`.
+- **Next:**
+  - an io_uring backend must fill the same histograms;
+  - `oom_score_adj` (SYS-02-034);
+  - CPU and read budgets for compaction.
+
+The StrataStudio workbench is **done** (ADR-0060).
+- **New UI modules:** `icons.js` (our SVG set), `menu.js` (menu bar and
+  context menus), `charts.js` (line charts), and `browser.js`
+  (Properties, SQL, Statistics, Dependencies).
+- **Rewritten:** `main.js`, `tree.js`, `query.js`, `dashboard.js` and
+  `app.css`.
+- **Changed:** `editor.js` (gutter, `highlight`, cursor).
+- **Studio backend:** proxies `whoami`, `schema` and `queries`; admin
+  views `backup` and `throttle`; summary gauges for the throttle.
+- **Verification:** checked in Chrome against an isolated server (port
+  7391) and studio (port 7272) under load.
+- **Next:**
+  - a graphical explain;
+  - Import/Export dialogs;
+  - preferences beyond the theme.
+
+The compaction write throttle is **done** (ADR-0059).
+- **Pieces:**
+  - `stratadb_common::ratelimit` (`RateLimiter`, `Clock`, `ManualClock`);
+  - `stratadb_segment::write_segment_throttled` / `WriteThrottle`;
+  - `stratadb_storage::throttle::MergeThrottle` (`EngineStats::merge_throttle`);
+  - in `Shared`: `manifest_foreground()`, used by flush, retention read and
+    set, and backup; the `foreground_waiting` and `closing` flags; and the
+    `seen_manifest_*` caches that `stats()` uses via `try_lock`;
+  - `Engine::{set_merge_write_rate, set_merge_boost}`;
+  - in the server: `validate_merge_rate`, `foreground_idle`,
+    `AppState::merge_boost_tick` (1 s loop in `main.rs`), and the
+    `GET`/`PUT /api/v1/admin/compaction/throttle` endpoints.
+- **Tests:** storage `tests/merge_throttle.rs` (6 tests, about 60 s at
+  heavy load; plus the ignored `merge_throttle_ab`) and server
+  `tests/merge_throttle.rs`.
+- **Next:**
+  - CPU and read budgets for compaction;
+  - per-device latency histograms (SYS-04-023);
+  - `oom_score_adj` (SYS-02-034).
+
 The elastic cache pool is **done** (ADR-0058).
 - **Pieces:**
   - `ShardedLru::set_byte_budget`;

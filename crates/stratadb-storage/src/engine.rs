@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -95,6 +95,12 @@ pub struct EngineOptions {
     /// Maximum remembered keys; the oldest are evicted early beyond this.
     pub idempotency_max_keys: usize,
     pub compaction: CompactionOptions,
+    /// Write-rate limit of background rewrites (compaction, retention,
+    /// upgrades, index rebuilds) in bytes per second (spec
+    /// STRATA-SYS-04-022, ADR-0059). `None`: automatic, 50% of the measured
+    /// device write bandwidth; `Some(0)`: unlimited. Flushes are never
+    /// throttled.
+    pub merge_max_write_bytes_per_sec: Option<u64>,
     /// How long an obsolete segment (replaced by compaction, retention or
     /// an upgrade) is kept after no snapshot references it, before its file
     /// is deleted (spec STRATA-SYS-17-004 `old_parts_lifetime`, default
@@ -180,6 +186,7 @@ impl EngineOptions {
             idempotency_window: Duration::from_secs(24 * 3600),
             idempotency_max_keys: 100_000,
             compaction: CompactionOptions::default(),
+            merge_max_write_bytes_per_sec: None,
             old_segments_lifetime: Duration::from_secs(8 * 60),
             column_cache_bytes: 0,
             retention_interval: Duration::from_secs(60),
@@ -479,6 +486,8 @@ pub struct EngineStats {
     pub insert_stages: Vec<(&'static str, stratadb_common::metrics::HistogramSnapshot)>,
     /// Decoded column cache (`None` when off).
     pub column_cache: Option<stratadb_common::cache::CacheStats>,
+    /// Compaction write throttle (ADR-0059).
+    pub merge_throttle: crate::throttle::MergeThrottleStats,
 }
 
 /// A consistent, tenant-scoped read view (spec §9.4): committed segments plus
@@ -859,6 +868,18 @@ struct Shared {
     /// Memtable bytes reserved on the ingest tracker (released on flush and
     /// when the engine is dropped).
     ingest: IngestAccount,
+    /// Background rewrite write throttle (ADR-0059).
+    merge: crate::throttle::MergeThrottle,
+    /// Foreground work (flushes, retention reads and changes, backups)
+    /// waiting for the manifest lock: a throttled rewrite holding it writes
+    /// the rest of its output at full speed.
+    foreground_waiting: AtomicUsize,
+    /// Manifest version and flushed-through sequence as last seen, for
+    /// `stats()`, which never waits for the manifest lock.
+    seen_manifest_version: AtomicU64,
+    seen_flushed_through: AtomicU64,
+    /// Set when the engine starts closing (throttled rewrites stop waiting).
+    closing: AtomicBool,
 }
 
 /// Bytes this engine holds on the ingest memory tracker.
@@ -1256,6 +1277,7 @@ impl Engine {
         );
 
         let initial = State::new(active, handles);
+        let (seen_version, seen_flushed) = (manifest.version, manifest.flushed_through_seq);
         let shared = Arc::new(Shared {
             dir: dir.clone(),
             wal,
@@ -1287,6 +1309,11 @@ impl Engine {
                 tracker: opts.memory.clone(),
                 held: AtomicU64::new(0),
             },
+            merge: crate::throttle::MergeThrottle::new(opts.merge_max_write_bytes_per_sec),
+            foreground_waiting: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            seen_manifest_version: AtomicU64::new(seen_version),
+            seen_flushed_through: AtomicU64::new(seen_flushed),
             opts,
         });
         // Rows replayed from the WAL are in memory already: track them
@@ -1387,7 +1414,7 @@ impl Engine {
     }
 
     pub fn retention_policies(&self) -> BTreeMap<TenantId, RetentionPolicy> {
-        self.shared.manifest.lock().retention.clone()
+        self.shared.manifest_foreground().retention.clone()
     }
 
     /// Force a WAL sync (meaningful in `Async` mode).
@@ -1424,6 +1451,19 @@ impl Engine {
         self.shared.snapshots()
     }
 
+    /// Set the background rewrite write-rate limit live (`None`: automatic,
+    /// `Some(0)`: unlimited; ADR-0059). Writes already waiting see it
+    /// within 50 ms.
+    pub fn set_merge_write_rate(&self, bytes_per_sec: Option<u64>) {
+        self.shared.merge.set_configured(bytes_per_sec);
+    }
+
+    /// Raise the rewrite rate while foreground load is low (the server
+    /// sets [`crate::throttle::IDLE_BOOST`] when idle and 1 otherwise).
+    pub fn set_merge_boost(&self, boost: f64) {
+        self.shared.merge.set_boost(boost);
+    }
+
     /// The decoded column cache as an evictable cache, for the process's
     /// elastic cache pool (STRATA-SYS-05-008); `None` when disabled.
     pub fn column_cache_reclaimable(
@@ -1442,6 +1482,19 @@ impl Engine {
     /// Storage read-path counters (descriptor budget, retries, short reads).
     pub fn io_stats(&self) -> stratadb_common::io::IoStats {
         self.shared.opts.io_engine().stats()
+    }
+
+    /// Per-device latency histograms of the engine's I/O backend
+    /// (STRATA-SYS-04-023).
+    pub fn io_device_stats(&self) -> Vec<stratadb_common::io::DeviceIoStats> {
+        self.shared.opts.io_engine().device_stats()
+    }
+
+    /// `st_dev` of the data directory (its device's entry in
+    /// [`Engine::io_device_stats`]).
+    pub fn data_device(&self) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&self.shared.dir).ok().map(|m| m.dev())
     }
 
     /// Error message if the engine is in the failed (fail-stop) state.
@@ -1488,6 +1541,8 @@ impl Engine {
     }
 
     fn stop_background(&self) {
+        // A throttled rewrite in progress finishes at full speed.
+        self.shared.closing.store(true, Ordering::Release);
         {
             let mut g = self.shared.bg.lock();
             g.shutdown = true;
@@ -1892,10 +1947,20 @@ impl Shared {
         failpoint::hit("flush::after_freeze")
     }
 
+    /// The manifest lock for foreground work. While waiting, a throttled
+    /// rewrite holding the lock stops pacing (ADR-0059), so foreground work
+    /// waits no longer than for an unthrottled rewrite.
+    fn manifest_foreground(&self) -> parking_lot::MutexGuard<'_, Manifest> {
+        self.foreground_waiting.fetch_add(1, Ordering::AcqRel);
+        let g = self.manifest.lock();
+        self.foreground_waiting.fetch_sub(1, Ordering::AcqRel);
+        g
+    }
+
     fn flush(&self) -> Result<FlushReport> {
         self.check_healthy()?;
         let started = Instant::now();
-        let mut man = self.manifest.lock();
+        let mut man = self.manifest_foreground();
         self.freeze_active()?;
         let mut report = FlushReport {
             flushed_through_seq: man.flushed_through_seq,
@@ -1966,6 +2031,8 @@ impl Shared {
                     &self.segment_write_options(),
                     self.keys.as_deref(),
                 )?;
+                // Unthrottled: a device write-bandwidth sample.
+                self.merge.observe_write(ws.file_bytes, ws.io_time);
                 let f = &ws.footer;
                 let entry = SegmentEntry {
                     id,
@@ -2146,10 +2213,18 @@ impl Shared {
                 st.all_segments(),
             )
         };
-        let (manifest_version, flushed_through_seq) = {
-            let m = self.manifest.lock();
-            (m.version, m.flushed_through_seq)
-        };
+        // Never wait for the manifest lock here (a throttled rewrite may
+        // hold it for long): refresh the cached values when it is free.
+        if let Some(m) = self.manifest.try_lock() {
+            self.seen_manifest_version
+                .store(m.version, Ordering::Relaxed);
+            self.seen_flushed_through
+                .store(m.flushed_through_seq, Ordering::Relaxed);
+        }
+        let (manifest_version, flushed_through_seq) = (
+            self.seen_manifest_version.load(Ordering::Relaxed),
+            self.seen_flushed_through.load(Ordering::Relaxed),
+        );
         let c = &self.counters;
         // Take the dedup lock once: parking_lot mutexes are not reentrant, and
         // two `lock()` temporaries in one expression would deadlock.
@@ -2194,6 +2269,7 @@ impl Shared {
                 ("memtable_insert", self.stage_memtable.snapshot()),
             ],
             column_cache: self.column_cache.as_ref().map(|c| c.stats()),
+            merge_throttle: self.merge.stats(),
         }
     }
 }

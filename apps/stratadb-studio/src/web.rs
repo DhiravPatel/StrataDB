@@ -92,6 +92,26 @@ pub const ASSETS: &[(&str, &str, &str)] = &[
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/querylog.js"),
     ),
+    (
+        "/assets/js/icons.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/icons.js"),
+    ),
+    (
+        "/assets/js/menu.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/menu.js"),
+    ),
+    (
+        "/assets/js/charts.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/charts.js"),
+    ),
+    (
+        "/assets/js/browser.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/browser.js"),
+    ),
 ];
 
 pub const INDEX_HTML: &str = include_str!("../ui/index.html");
