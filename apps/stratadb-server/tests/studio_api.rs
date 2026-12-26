@@ -239,6 +239,13 @@ async fn studio_endpoints() {
         .collect();
     assert_eq!(names, vec!["b2", "b1"]);
     assert!(l["backups"][0]["bytes"].as_u64().unwrap() > 0);
+    // What a killed backup leaves behind is not one.
+    let root = dir.path().join("backups");
+    std::fs::rename(root.join("b2"), root.join("b2.tmp")).unwrap();
+    let (_, _, b) = req(addr, "GET", "/api/v1/admin/backup", &backup, "").await;
+    let left = j(&b)["backups"].clone();
+    assert_eq!(left.as_array().unwrap().len(), 1, "{left}");
+    assert_eq!(left[0]["name"], "b1");
     assert_eq!(
         req(addr, "GET", "/api/v1/admin/backup", &rw, "").await.0,
         403

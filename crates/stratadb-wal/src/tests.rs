@@ -887,3 +887,168 @@ mod adaptive_group_commit {
         assert_eq!(w.durable_seq(), w.last_seq());
     }
 }
+
+/// Reopening an encrypted WAL starts a new segment. The previous one is
+/// fsynced first (it may hold bytes a killed process never synced), and that
+/// is the only extra fsync.
+#[test]
+fn a_new_segment_at_open_syncs_the_previous_one_once() {
+    let kdir = tempfile::tempdir().unwrap();
+    let keys = keyring(kdir.path());
+    let dir = tempfile::tempdir().unwrap();
+    let syncs_at_open = |records: u64| {
+        let io: Arc<dyn IoEngine> = Arc::new(stratadb_common::io::PreadEngine::new(16));
+        let o = WalOptions {
+            io: Some(Arc::clone(&io)),
+            ..enc_opts(&keys)
+        };
+        let (wal, recs, _) = collect(dir.path(), o, 0).unwrap();
+        assert_eq!(recs.len() as u64, records);
+        (wal, io.stats().syncs)
+    };
+    let (wal, syncs) = syncs_at_open(0);
+    assert_eq!(syncs, 1, "the new segment's header");
+    wal.append(RecordType::EventBatch, b"one").unwrap();
+    drop(wal);
+    let (wal, syncs) = syncs_at_open(1);
+    assert_eq!(syncs, 2, "the previous segment and the new header");
+    drop(wal);
+    // The last segment is empty now: it is replaced, nothing to sync.
+    let (_, syncs) = syncs_at_open(1);
+    assert_eq!(syncs, 1);
+}
+
+/// A WAL whose last segment is empty is reopened under a new key or format
+/// version: the new segment has the same name and replaces it. Reclamation
+/// must not take it for a closed one and delete the active file.
+#[test]
+fn reclaim_never_deletes_a_segment_that_replaced_an_empty_one() {
+    let kdir = tempfile::tempdir().unwrap();
+    let keys = keyring(kdir.path());
+    let v2 = WalOptions {
+        format_version: 2,
+        ..opts(Durability::Sync)
+    };
+    for (first, then) in [
+        (enc_opts(&keys), enc_opts(&keys)),
+        (v2, opts(Durability::Sync)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        drop(collect(dir.path(), first, 0).unwrap());
+        let (wal, _, _) = collect(dir.path(), then.clone(), 0).unwrap();
+        wal.append(RecordType::EventBatch, b"flushed").unwrap();
+        wal.reclaim_through(1).unwrap();
+        wal.append(RecordType::EventBatch, b"acknowledged").unwrap();
+        drop(wal);
+        let (_, recs, _) = collect(dir.path(), then, 1).unwrap();
+        assert_eq!(recs, vec![(2, b"acknowledged".to_vec())]);
+    }
+}
+
+/// A segment that cannot be deleted stays listed and is retried; the others
+/// of the batch are still deleted, and the WAL reopens with the hole.
+#[test]
+fn reclaim_retries_a_failed_deletion_and_continues_with_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wal, _, _) = collect(dir.path(), opts(Durability::Async), 0).unwrap();
+    for i in 1..=300 {
+        wal.append(RecordType::EventBatch, &payload(i)).unwrap();
+    }
+    let segs = segment_files(dir.path());
+    assert!(segs.len() >= 4, "{segs:?}");
+    // A directory in place of the oldest segment makes its deletion fail.
+    let oldest = fs::read(&segs[0]).unwrap();
+    fs::remove_file(&segs[0]).unwrap();
+    fs::create_dir(&segs[0]).unwrap();
+    for _ in 0..2 {
+        let err = wal.reclaim_through(300).unwrap_err();
+        assert!(err.to_string().contains(segs[0].to_str().unwrap()), "{err}");
+        assert_eq!(segment_files(dir.path()), segs[segs.len() - 1..]);
+        assert_eq!(wal.stats().segments, 2, "the undeleted one and the active");
+    }
+    fs::remove_dir(&segs[0]).unwrap();
+    fs::write(&segs[0], &oldest).unwrap();
+    // Recovery accepts the oldest segment, the hole and the active one.
+    wal.sync().unwrap();
+    let (_, recs, _) = collect(dir.path(), opts(Durability::Async), 300).unwrap();
+    assert!(recs.is_empty());
+    assert_eq!(wal.reclaim_through(300).unwrap(), 1);
+    assert_eq!(segment_files(dir.path()), segs[segs.len() - 1..]);
+    assert_eq!(wal.stats().segments, 1);
+}
+
+/// The tail that recovery refuses to truncate can be inspected without
+/// changing anything, then discarded after a copy was saved.
+#[test]
+fn damaged_tail_is_inspected_saved_and_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    write_n(dir.path(), 5);
+    let keep = Wal::inspect_tail(dir.path(), None, 0).unwrap();
+    assert!(keep.is_none(), "{keep:?}");
+    let seg = last_segment(dir.path());
+    let mut data = fs::read(&seg).unwrap();
+    let mut offsets = vec![HEADER_LEN];
+    for _ in 1..=5 {
+        let at = offsets[offsets.len() - 1];
+        let f = format::parse_frame(&data[at..], format::FORMAT_VERSION).unwrap();
+        offsets.push(at + f.encoded_len());
+    }
+    data[offsets[2] + FRAME_HEADER_LEN] ^= 1; // record 3
+    fs::write(&seg, &data).unwrap();
+    let err = collect(dir.path(), opts(Durability::Sync), 0).unwrap_err();
+    assert!(err.to_string().contains("strata wal truncate-damaged"));
+
+    let t = Wal::inspect_tail(dir.path(), None, 0).unwrap().unwrap();
+    assert_eq!(t.segment, seg);
+    assert_eq!(t.offset, offsets[2] as u64);
+    assert_eq!(t.bytes, (data.len() - offsets[2]) as u64);
+    assert_eq!(t.expected_seq, 3);
+    assert_eq!(t.kind, InvalidTail::PossiblyDurableDamage);
+    let want: Vec<TailRecord> = [(4, 3), (5, 4)]
+        .map(|(seq, i)| TailRecord {
+            seq,
+            offset: offsets[i] as u64,
+            bytes: (offsets[i + 1] - offsets[i]) as u64,
+            record_type: 1,
+        })
+        .into();
+    assert_eq!(t.records().unwrap(), want);
+    assert_eq!(fs::read(&seg).unwrap(), data, "inspection changes nothing");
+
+    // Never overwrites a file, and then leaves the segment alone.
+    let other = tempfile::tempdir().unwrap();
+    let saved = other.path().join("tail");
+    fs::write(&saved, b"keep").unwrap();
+    assert_eq!(
+        t.discard(&saved).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read(&seg).unwrap(), data);
+    fs::remove_file(&saved).unwrap();
+
+    t.discard(&saved).unwrap();
+    assert_eq!(fs::read(&seg).unwrap(), data[..offsets[2]]);
+    assert_eq!(fs::read(&saved).unwrap(), data[offsets[2]..]);
+    let (wal, recs, rep) = collect(dir.path(), opts(Durability::Sync), 0).unwrap();
+    assert_eq!(recs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+    assert!(rep.truncation.is_none());
+    assert_eq!(wal.append(RecordType::EventBatch, b"next").unwrap(), 3);
+    // The inspection is stale once the file has changed.
+    assert_eq!(
+        t.discard(&other.path().join("again")).unwrap_err().kind(),
+        ErrorKind::Unavailable
+    );
+}
+
+/// Damage outside the last segment is not a tail to discard.
+#[test]
+fn inspection_refuses_damage_in_a_non_final_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    write_n(dir.path(), 200);
+    let first = segment_files(dir.path()).remove(0);
+    let mut data = fs::read(&first).unwrap();
+    data[HEADER_LEN + FRAME_HEADER_LEN] ^= 1;
+    fs::write(&first, &data).unwrap();
+    let err = Wal::inspect_tail(dir.path(), None, 0).unwrap_err();
+    assert!(err.to_string().contains("non-final"), "{err}");
+}

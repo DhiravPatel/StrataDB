@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -21,6 +21,7 @@ use stratadb_server::query_log::{QueryLog, QueryLogConfig};
 use stratadb_server::{router, AppState, ServerConfig};
 use stratadb_storage::{Durability, Engine, EngineOptions};
 use stratadb_studio::config::{Secret, StudioConfig};
+use stratadb_studio::web::{ASSETS, INDEX_HTML};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ---------------------------------------------------------------------------
@@ -192,7 +193,11 @@ async fn ingest(db: &Db, n: usize) {
             .to_string()
         })
         .collect();
-    let body = lines.join("\n");
+    ingest_text(db, &lines.join("\n")).await;
+}
+
+/// Events as the lines of an ingest request.
+async fn ingest_text(db: &Db, body: &str) {
     let mut c = tokio::net::TcpStream::connect(db.addr).await.unwrap();
     let msg = format!(
         "POST /api/v1/ingest HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -257,6 +262,7 @@ const QUERY_LOG_TOP: &str = "SELECT attributes['fingerprint'] AS fingerprint, co
        max(attributes['elapsed_us']) AS max_elapsed_us, sum(attributes['rows_scanned']) AS rows_scanned
 FROM system.query_log
 WHERE event_time >= TIMESTAMP '2000-01-01T00:00:00.000Z'
+  AND attributes['cpu_us'] >= 0
 GROUP BY attributes['fingerprint']
 ORDER BY cpu_us DESC
 LIMIT 20";
@@ -296,52 +302,14 @@ async fn embedded_ui_is_served_with_security_headers() {
         .body
         .contains(r#"<script type="module" src="/assets/js/main.js"></script>"#));
 
-    // Every embedded asset is served with its type; ES module imports all
-    // resolve to embedded files; nothing loads from another origin.
-    let names: Vec<&str> = stratadb_studio::web::ASSETS
-        .iter()
-        .map(|(p, _, _)| *p)
-        .collect();
-    for (path, ct, body) in stratadb_studio::web::ASSETS {
+    // Every embedded file is served unchanged and with its type.
+    for (path, ct, body) in ASSETS {
         let r = get(s, path).await;
         assert_eq!(r.status, 200, "{path}");
         assert_eq!(r.header("content-type").as_deref(), Some(*ct), "{path}");
         assert!(r.header("content-security-policy").is_some());
-        for line in body.lines().filter(|l| l.starts_with("import ")) {
-            let target = line
-                .rsplit_once("'./")
-                .map(|(_, t)| t.trim_end_matches("';"));
-            let target = target.unwrap_or_else(|| panic!("{path}: unexpected import {line}"));
-            assert!(
-                names.contains(&format!("/assets/js/{target}").as_str()),
-                "{path} imports a missing module: {line}"
-            );
-        }
-        // No resource from another origin (CDN): no absolute URL in a
-        // src/href/url()/import/fetch position.
-        let compact = body.replace(' ', "");
-        for needle in [
-            "src=\"http",
-            "href=\"http",
-            "url(http",
-            "url('http",
-            "url(\"http",
-            "from'http",
-            "from\"http",
-            "import('http",
-            "fetch('http",
-            "fetch(\"http",
-            "fetch(`http",
-        ] {
-            assert!(
-                !compact.contains(needle),
-                "{path} loads from another origin ({needle})"
-            );
-        }
-        assert!(!body.contains("eval("), "{path} uses eval");
-        assert!(!body.contains("innerHTML"), "{path} uses innerHTML");
+        assert!(r.body == String::from_utf8_lossy(body), "{path} differs");
     }
-    assert!(!stratadb_studio::web::INDEX_HTML.contains("://"));
     assert_eq!(get(s, "/assets/js/nope.js").await.status, 404);
 
     // API responses are JSON, never cached, with the same headers.
@@ -355,6 +323,137 @@ async fn embedded_ui_is_served_with_security_headers() {
         (r.status, r.json()["source"].clone()),
         (404, json!("studio"))
     );
+}
+
+/// The published path `spec` means in a module at `from`.
+fn resolve(from: &str, spec: &str) -> String {
+    assert!(spec.starts_with('.'), "{from} imports {spec}: not relative");
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for part in spec.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    parts.join("/")
+}
+
+/// The modules named by the `import` and `export … from` statements.
+fn imports(source: &str) -> Vec<&str> {
+    let starts = ["import ", "export {", "export *"];
+    source
+        .match_indices('\n')
+        .map(|(i, _)| &source[i + 1..])
+        .chain([source])
+        .filter(|rest| starts.iter().any(|s| rest.starts_with(s)))
+        .filter_map(|rest| rest.split(';').next()?.split('\'').nth(1))
+        .collect()
+}
+
+/// Quoted arguments that follow `before`, for example of `href=`.
+fn quoted<'a>(text: &'a str, before: &str) -> Vec<&'a str> {
+    text.split(before)
+        .skip(1)
+        .map(|rest| rest.split('"').nth(1).unwrap_or(rest))
+        .collect()
+}
+
+/// Every file below `dir`, with `/` between names.
+fn files(dir: &Path, prefix: &str, out: &mut BTreeSet<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let path = format!("{prefix}/{name}");
+        if entry.file_type().unwrap().is_dir() {
+            files(&entry.path(), &path, out);
+        } else if !name.starts_with('.') {
+            out.insert(path);
+        }
+    }
+}
+
+/// What may call `JSON.parse`: the reader of the server's answers, which
+/// keeps the digits of every number, and what the UI itself has stored.
+const JSON_PARSERS: [&str; 3] = [
+    "/assets/js/json.js",
+    "/assets/js/util.js",
+    "/assets/js/query/index.js",
+];
+
+/// Nothing is missing, nothing loads from another origin, and no file uses
+/// what the Content-Security-Policy forbids.
+#[test]
+fn embedded_ui_is_complete_and_self_contained() {
+    let names: BTreeSet<&str> = ASSETS.iter().map(|(p, _, _)| *p).collect();
+    assert_eq!(names.len(), ASSETS.len(), "an asset is listed twice");
+
+    let mut on_disk = BTreeSet::new();
+    let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
+    files(&ui, "/assets", &mut on_disk);
+    assert!(on_disk.remove("/assets/index.html"));
+    let listed: BTreeSet<String> = names.iter().map(|p| (*p).to_owned()).collect();
+    assert_eq!(on_disk, listed, "ASSETS in src/web.rs must list ui/");
+
+    for attribute in ["href=", "src="] {
+        for target in quoted(INDEX_HTML, attribute) {
+            let known = target.starts_with('#') || names.contains(target);
+            assert!(known, "index.html links to {target}");
+        }
+    }
+    assert!(!INDEX_HTML.contains("://"));
+    assert!(!INDEX_HTML.contains(" style="));
+
+    for (path, ct, body) in ASSETS {
+        if *ct == "font/ttf" {
+            assert!(body.starts_with(&[0, 1, 0, 0]), "{path} is not TrueType");
+            continue;
+        }
+        let text = std::str::from_utf8(body).unwrap();
+        if ct.starts_with("text/javascript") {
+            for spec in imports(text) {
+                let target = resolve(path, spec);
+                assert!(names.contains(target.as_str()), "{path} imports {spec}");
+            }
+            assert!(!text.contains("import("), "{path} imports dynamically");
+        }
+        if ct.starts_with("text/css") {
+            for target in quoted(text, "url(") {
+                assert!(names.contains(target), "{path} loads {target}");
+            }
+        }
+        // No resource from another origin (CDN): no absolute URL in a
+        // src/href/url()/import/fetch position.
+        let compact = text.replace(' ', "");
+        for needle in [
+            "src=\"http",
+            "href=\"http",
+            "url(http",
+            "url('http",
+            "url(\"http",
+            "from'http",
+            "from\"http",
+            "import'http",
+            "@import",
+            "fetch('http",
+            "fetch(\"http",
+            "fetch(`http",
+        ] {
+            assert!(
+                !compact.contains(needle),
+                "{path} loads from another origin ({needle})"
+            );
+        }
+        assert!(!text.contains("eval("), "{path} uses eval");
+        assert!(!text.contains("innerHTML"), "{path} uses innerHTML");
+        assert!(
+            !text.contains("JSON.parse(") || JSON_PARSERS.contains(path),
+            "{path} calls JSON.parse, which rounds large integers: use js/json.js"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -561,7 +660,8 @@ async fn connection_registry_masks_tokens_and_persists_privately() {
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains(&db.all));
 
-    // Edit without a token keeps the saved one (the proxy still works).
+    // An edit for the same server without a token keeps the saved one (the
+    // proxy still works).
     let r = send(
         s,
         "PUT",
@@ -618,6 +718,153 @@ async fn connection_registry_masks_tokens_and_persists_privately() {
         (r.status, r.json()["source"].clone()),
         (404, json!("studio"))
     );
+}
+
+/// A server that is not StrataDB: records every request and answers `{}`.
+async fn start_recorder() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let (mut c, _) = listener.accept().await.unwrap();
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut b).await {
+                        Ok(n) if n > 0 => req.extend_from_slice(&b[..n]),
+                        _ => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).into_owned();
+                log.lock().unwrap().push(text);
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_token_is_never_sent_to_a_new_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = start_db(dir.path(), ServerConfig::default()).await;
+    let data = dir.path().join("studio");
+    let s = start_studio(&data, None).await;
+    let url = format!("http://{}", db.addr);
+    assert_eq!(add_conn(s, "local", &url, &db.all).await.status, 201);
+    let (other, seen) = start_recorder().await;
+    let other_url = format!("http://{other}");
+    let file = data.join("connections.toml");
+    let before = std::fs::read(&file).unwrap();
+
+    // Another port, host or scheme without the token (or with an empty one):
+    // refused, and neither the file nor the connection changes.
+    let port = db.addr.port();
+    for patch in [
+        json!({"url": other_url}),
+        json!({"url": other_url, "token": ""}),
+        json!({"url": other_url, "tls_verify": true, "ca_file": ""}),
+        json!({"url": format!("http://localhost:{port}")}),
+        json!({"url": format!("https://{}", db.addr)}),
+    ] {
+        let r = send(s, "PUT", "/api/connections/local", patch.clone()).await;
+        assert_eq!(r.status, 400, "{patch}: {}", r.body);
+        let v = r.json();
+        assert_eq!(v["error"], "invalid_input");
+        let m = v["message"].as_str().unwrap();
+        assert!(m.contains("enter the API token again"), "{m}");
+        assert!(!r.body.contains(&db.all), "token echoed: {}", r.body);
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{patch}");
+        let r = get(s, "/api/connections/local").await;
+        assert_eq!(r.json()["url"], url, "{patch}");
+    }
+    let r = get(s, "/api/servers/local/whoami").await;
+    assert_eq!(r.status, 200, "still the saved server: {}", r.body);
+
+    // No other route pairs a saved token with an address from the request:
+    // unsaved settings need their own token, and the test of a saved
+    // connection takes no settings.
+    let draft = json!({"name": "local", "url": other_url});
+    let r = send(s, "POST", "/api/connection-test", draft.clone()).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let mut empty = draft.clone();
+    empty["token"] = json!("");
+    let r = send(s, "POST", "/api/connection-test", empty.clone()).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = send(s, "POST", "/api/connections/local/test", empty).await;
+    assert_eq!(r.json()["url"], url, "{}", r.body);
+    let r = send(s, "POST", "/api/connections", draft).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the other server was called"
+    );
+
+    // With a token the address changes, and only that token goes there.
+    let r = send(
+        s,
+        "PUT",
+        "/api/connections/local",
+        json!({"url": other_url, "token": "sdb_for_other"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["url"], other_url);
+    assert_eq!(get(s, "/api/servers/local/version").await.status, 200);
+    let got = seen.lock().unwrap().join("\n");
+    assert!(got.contains("Bearer sdb_for_other"), "{got}");
+    assert!(!got.contains(&db.all), "{got}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn weaker_tls_for_a_saved_connection_needs_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("studio");
+    let s = start_studio(&data, None).await;
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, "x").unwrap();
+    // Nothing listens there: only the settings matter.
+    let r = add_conn(s, "tls", "https://127.0.0.1:1", "sdb_saved").await;
+    assert_eq!(r.status, 201, "{}", r.body);
+    let file = data.join("connections.toml");
+    let before = std::fs::read(&file).unwrap();
+    for (patch, what) in [
+        (json!({"tls_verify": false}), "certificate verification"),
+        (json!({"ca_file": ca}), "CA file"),
+        (json!({"url": "http://127.0.0.1:1"}), "server address"),
+    ] {
+        let r = send(s, "PUT", "/api/connections/tls", patch.clone()).await;
+        assert_eq!(r.status, 400, "{patch}: {}", r.body);
+        assert!(
+            r.json()["message"].as_str().unwrap().contains(what),
+            "{patch}: {}",
+            r.body
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{patch}");
+    }
+    let r = send(
+        s,
+        "PUT",
+        "/api/connections/tls",
+        json!({"tls_verify": false, "token": "sdb_saved"}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // Turning verification back on is not weaker.
+    let r = send(
+        s,
+        "PUT",
+        "/api/connections/tls",
+        json!({"tls_verify": true}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -851,9 +1098,14 @@ async fn proxied_queries_paginate_explain_and_report_errors() {
         q("SELECT 1 FROM logs", json!({})),
     )
     .await;
+    // The UI marks the server as offline when it reads exactly these three.
     assert_eq!(
-        (r.status, r.json()["source"].clone()),
-        (502, json!("studio")),
+        (
+            r.status,
+            r.json()["source"].clone(),
+            r.json()["error"].clone()
+        ),
+        (502, json!("studio"), json!("unavailable")),
         "{}",
         r.body
     );
@@ -902,6 +1154,67 @@ async fn proxied_queries_paginate_explain_and_report_errors() {
             .any(|r| r["n"].as_u64().unwrap_or(0) >= 1),
         "{v}"
     );
+}
+
+/// JavaScript's numbers hold integers only up to 2^53, so the UI reads the
+/// digits themselves (ui/js/json.js). They must arrive as the server wrote
+/// them: the studio relays an answer without reading and writing it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_reach_the_browser_as_the_server_wrote_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = start_db(dir.path(), ServerConfig::default()).await;
+    let event = r#"{"service":"exact","body":"b","attributes":{"big":9007199254740993,"min":-9223372036854775808,"max":18446744073709551615,"one":1.0}}"#;
+    ingest_text(&db, event).await;
+    let s = start_studio(&dir.path().join("studio"), None).await;
+    add_conn(s, "local", &format!("http://{}", db.addr), &db.all).await;
+    let sql = "SELECT attributes['big'] AS big, attributes FROM logs WHERE service = 'exact'";
+    let path = "/api/servers/local/query";
+    let r = send(s, "POST", path, q(sql, json!({}))).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let text = r.body.replace(' ', "");
+    assert_eq!(text.matches(":9007199254740993").count(), 2, "{text}");
+    for number in [
+        "\"min\":-9223372036854775808",
+        "\"max\":18446744073709551615",
+        "\"one\":1.0",
+    ] {
+        assert!(text.contains(number), "{number}: {text}");
+    }
+}
+
+/// A 429 is not always a full queue. The Messages panel
+/// (ui/js/results/messages.js) blames the queue only for `TOO_MANY_QUERIES`,
+/// and says of `"retryable": false` that the query is over a limit by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_over_a_limit_is_not_reported_as_a_full_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ServerConfig {
+        max_query_rows: 2,
+        ..ServerConfig::default()
+    };
+    let db = start_db(dir.path(), cfg).await;
+    ingest(&db, 5).await;
+    let s = start_studio(&dir.path().join("studio"), None).await;
+    add_conn(s, "local", &format!("http://{}", db.addr), &db.all).await;
+    let r = send(
+        s,
+        "POST",
+        "/api/servers/local/query",
+        q("SELECT body FROM logs ORDER BY event_time", json!({})),
+    )
+    .await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    let e = r.json();
+    assert!(
+        e["message"].as_str().unwrap().contains("more than 2 rows"),
+        "{e}"
+    );
+    assert_eq!(e["error"], "resource_exhausted");
+    assert_eq!(e["retryable"], false, "{e}");
+    assert!(e.get("code").is_none(), "{e}");
+    // Nothing for the UI's countdown and its Retry button.
+    assert!(e.get("retry_after_ms").is_none(), "{e}");
+    assert!(r.header("retry-after").is_none(), "{}", r.head);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1120,7 +1433,7 @@ async fn admin_views_and_actions_are_proxied() {
     );
     assert_eq!(get(s, "/api/servers/local/admin/secrets").await.status, 404);
 
-    // Object explorer and dashboard sources (pgAdmin-style UI).
+    // What the Object Explorer and the Dashboard read.
     let who = get(s, "/api/servers/local/whoami").await;
     assert_eq!(who.status, 200, "{}", who.body);
     assert_eq!(who.json()["tenant"], "acme");

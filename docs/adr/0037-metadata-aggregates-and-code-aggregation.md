@@ -63,6 +63,9 @@
   `QueryOptions.enable_dense_groups` (rows and order are unchanged with it
   off).
 
+*Update 2026-12-26:* `time_bucket` keys are coded per batch and take part in dense
+grouping, within limits (ADR-0063).
+
 ### Group-table accounting and statistics
 - **Reserve before growing:** `GroupTable::growth_bytes(key_len)` is an
   upper bound on what the next insert allocates: the table's buckets and

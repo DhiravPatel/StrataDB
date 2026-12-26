@@ -1,32 +1,52 @@
 // Client-side export of query results (nothing is sent anywhere).
+//
+//   toCSV(columns, rows)              RFC 4180, for spreadsheets
+//   toDelimited(columns, rows, { headers, quoting, quote, separator, nulls, eol, safe })
+//   toJSON(columns, rows)
+//   download(filename, text or Blob, type)
 
-function cellText(v) {
+import { isNumber, stringify, valueAt } from './json.js';
+
+function cellText(v, nulls) {
   if (v === undefined) return '';
-  if (v === null) return '';
-  if (typeof v === 'object') return JSON.stringify(v);
-  return String(v);
+  if (v === null) return nulls;
+  return typeof v === 'object' ? stringify(v) : String(v);
 }
 
-/** RFC 4180 CSV. String cells that a spreadsheet would treat as a formula
- * are prefixed with a quote (CSV injection). */
-export function toCSV(columns, rows) {
-  const esc = (v, raw) => {
-    let s = cellText(v);
-    if (typeof raw === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
-    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+/**
+ * quoting: 'none', 'all' or 'strings'. A value that holds the separator, a
+ * quote or a line break is always quoted, else the file could not be read.
+ * nulls: the text for null, never quoted; a missing value is always empty.
+ * safe, for files: puts a ' before text that a spreadsheet would run as a
+ * formula, and quotes text that reads like the one for null.
+ */
+export function toDelimited(columns, rows, { headers = true, quoting = 'none', quote = '"', separator = ',', nulls = '', eol = '\r\n', safe = false } = {}) {
+  const field = v => {
+    const text = typeof v === 'string' || (typeof v === 'object' && v !== null && !isNumber(v));
+    let s = cellText(v, nulls);
+    if (safe && typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    const plain = v === undefined || v === null;
+    const must = !plain && (s.includes(separator) || s.includes(quote) || /[\r\n]/.test(s) || (safe && s === nulls));
+    const want = !plain && (quoting === 'all' || (quoting === 'strings' && text));
+    return must || want ? quote + s.replaceAll(quote, quote + quote) + quote : s;
   };
-  const lines = [columns.map(c => esc(c, c)).join(',')];
-  for (const r of rows) lines.push(columns.map(c => esc(r[c], r[c])).join(','));
-  return `${lines.join('\r\n')}\r\n`;
+  const lines = rows.map(r => columns.map(c => field(valueAt(r, c))).join(separator));
+  if (headers) lines.unshift(columns.map(field).join(separator));
+  return lines.join(eol);
+}
+
+/** String cells that a spreadsheet would treat as a formula are prefixed
+ * with a quote (CSV injection). options: see toDelimited. */
+export function toCSV(columns, rows, options = {}) {
+  return `${toDelimited(columns, rows, { ...options, safe: true })}\r\n`;
 }
 
 export function toJSON(columns, rows) {
-  return JSON.stringify({ columns, rows }, null, 2);
+  return stringify({ columns, rows }, 2);
 }
 
-export function download(filename, text, type) {
-  const blob = new Blob([text], { type });
-  const url = URL.createObjectURL(blob);
+export function download(filename, content, type) {
+  const url = URL.createObjectURL(content instanceof Blob ? content : new Blob([content], { type }));
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
@@ -34,10 +54,4 @@ export function download(filename, text, type) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-export function stamp() {
-  const d = new Date();
-  const p = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }

@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use stratadb_segment::StoredRow;
+use stratadb_segment::{EventRef, SegmentRows, StoredRow};
 
 use super::*;
 use crate::manifest::{ObsoleteSegment, RetentionPolicy};
@@ -67,11 +67,39 @@ pub struct CompactionReport {
 pub struct UpgradeReport {
     /// Segments per on-disk format version before the run.
     pub versions_before: BTreeMap<u16, usize>,
-    /// Segments rewritten (older format, or plaintext while encryption is on).
+    /// Segments to rewrite (older format, or plaintext while encryption is on).
+    pub segments_to_upgrade: usize,
     pub segments_upgraded: usize,
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub dry_run: bool,
+}
+
+/// What an upgrade would do, and the segments it would rewrite: older formats,
+/// and plaintext ones when `encrypt`.
+pub(super) fn upgrade_plan(
+    segs: &[Arc<SegmentHandle>],
+    encrypt: bool,
+) -> (UpgradeReport, Vec<Arc<SegmentHandle>>) {
+    let mut report = UpgradeReport {
+        dry_run: true,
+        ..Default::default()
+    };
+    let mut old = Vec::new();
+    for s in segs {
+        *report
+            .versions_before
+            .entry(s.entry.segment_format_version)
+            .or_insert(0) += 1;
+        if s.entry.segment_format_version < stratadb_segment::FORMAT_VERSION
+            || (encrypt && !s.reader.is_sealed())
+        {
+            report.segments_to_upgrade += 1;
+            report.bytes_before += s.entry.file_bytes;
+            old.push(Arc::clone(s));
+        }
+    }
+    (report, old)
 }
 
 /// Index filters of one segment.
@@ -159,7 +187,7 @@ impl Shared {
         man: &mut Manifest,
         tenant: &TenantId,
         inputs: &[Arc<SegmentHandle>],
-        keep: &dyn Fn(&Event) -> bool,
+        keep: &dyn Fn(&EventRef<'_>) -> bool,
     ) -> Result<Rewritten> {
         self.check_healthy()?;
         let mut life = Tracker::new(MergeState::Planned);
@@ -193,16 +221,22 @@ impl Shared {
         life.to(MergeState::Running, "rewriting");
         let life = &mut life;
         let out = (|| -> Result<Rewritten> {
-            let mut rows: Vec<StoredRow> = Vec::new();
+            let mut segments = Vec::with_capacity(inputs.len());
             let mut metas = Vec::new();
             for h in inputs {
-                rows.extend(h.reader.read_rows()?);
+                segments.push(SegmentRows::read(&h.reader)?);
                 if let Some(x) = h.reader.footer().extension(idempotency::EXT_IDEMPOTENCY) {
                     metas.extend(idempotency::decode_extension(&x.data)?);
                 }
             }
-            let total = rows.len() as u64;
-            rows.retain(|r| keep(&r.event));
+            let total: usize = segments.iter().map(SegmentRows::len).sum();
+            let mut rows: Vec<RowRef<'_>> = Vec::with_capacity(total);
+            rows.extend(
+                segments
+                    .iter()
+                    .flat_map(SegmentRows::iter)
+                    .filter(|r| keep(&r.event)),
+            );
             let rows_kept = rows.len() as u64;
             let now_ms = time::now_unix_millis();
             let window =
@@ -216,22 +250,14 @@ impl Shared {
             if !rows.is_empty() {
                 let id = man.next_segment_id;
                 let path = segment_path(&self.dir, tenant, id);
-                let mut refs: Vec<RowRef<'_>> = rows
-                    .iter()
-                    .map(|r| RowRef {
-                        seq: r.seq,
-                        idx: r.idx,
-                        event: &r.event,
-                    })
-                    .collect();
-                let extensions = self.segment_extensions(&refs, &metas);
+                let extensions = self.segment_extensions(&rows, &metas);
                 let created_ms = now_ms;
                 // Paced by the rewrite throttle (ADR-0059), which steps aside
                 // while a flush waits for the manifest lock held here, or
-                // when the engine closes.
+                // is due and waits for this thread, or the engine closes.
                 let why = std::cell::Cell::new(None);
                 let bypass = || {
-                    let r = if self.foreground_waiting.load(Ordering::Acquire) > 0 {
+                    let r = if self.foreground_work_waits() {
                         Some(crate::throttle::Bypass::ForegroundWaiting)
                     } else if self.closing.load(Ordering::Acquire) {
                         Some(crate::throttle::Bypass::Closing)
@@ -246,7 +272,7 @@ impl Shared {
                     &path,
                     id,
                     tenant,
-                    &mut refs,
+                    &mut rows,
                     created_ms,
                     extensions,
                     &self.segment_write_options(),
@@ -259,6 +285,9 @@ impl Shared {
                 if let (true, Some(w)) = (ws.throttle_bypassed, why.get()) {
                     self.merge.record_bypass(w);
                 }
+                // Not needed for the read-back below: free the inputs' rows.
+                drop(rows);
+                drop(segments);
                 failpoint::hit("compaction::after_output_write")?;
                 let f = &ws.footer;
                 let entry = SegmentEntry {
@@ -334,7 +363,7 @@ impl Shared {
             Ok(Rewritten {
                 output,
                 rows_kept,
-                rows_dropped: total - rows_kept,
+                rows_dropped: total as u64 - rows_kept,
             })
         })();
         if let Err(e) = &out {
@@ -406,7 +435,14 @@ impl Shared {
         Ok(gone.len())
     }
 
-    /// One compaction pass: at most one merge group per tenant.
+    /// Work that goes before a rewrite: a caller waiting for the manifest
+    /// lock, or an automatic flush that is due (ADR-0059).
+    fn foreground_work_waits(&self) -> bool {
+        self.foreground_waiting.load(Ordering::Acquire) > 0 || self.flush_due()
+    }
+
+    /// One compaction pass: at most one merge group per tenant, fewer when
+    /// foreground work waits.
     pub(super) fn compact(&self) -> Result<CompactionReport> {
         self.check_healthy()?;
         let c = &self.opts.compaction;
@@ -425,6 +461,10 @@ impl Shared {
                     .or_default()
                     .push(Arc::clone(s));
             }
+            // Longest backlog first, counted before the group limits below:
+            // passes that keep ending early still reach every tenant.
+            let mut by_tenant: Vec<_> = by_tenant.into_iter().collect();
+            by_tenant.sort_by_key(|(_, cands)| std::cmp::Reverse(cands.len()));
             let mut plan = Vec::new();
             for (tenant, mut cands) in by_tenant {
                 if cands.len() < c.min_inputs.max(2) {
@@ -450,6 +490,10 @@ impl Shared {
         };
         let mut report = CompactionReport::default();
         for (tenant, group, bytes) in plan {
+            // The next pass takes the remaining groups.
+            if report.groups > 0 && self.foreground_work_waits() {
+                break;
+            }
             // The output can be as large as the inputs until they are deleted.
             if let Err(e) = self.check_disk(bytes) {
                 Tracker::new(MergeState::Planned).to(MergeState::Skipped, "not enough disk space");
@@ -546,35 +590,27 @@ impl Shared {
     /// Rewrite every segment older than the current format (spec §30.2).
     /// Each segment is rewritten with the crash-safe `rewrite` protocol, so
     /// an interrupted upgrade leaves a consistent mix of versions.
+    ///
+    /// With encryption on, no event data may stay in the clear (ADR-0024):
+    /// 1. flush: rows only the WAL holds go to a sealed segment;
+    /// 2. rewrite plaintext segments and delete the replaced files;
+    /// 3. delete the WAL segments the durable manifest covers.
+    ///
+    /// An engine opened with a key appends to a new, encrypted WAL segment, so
+    /// step 3 leaves no plaintext one. A crash leaves a subset of the old
+    /// files; the next upgrade deletes them.
     pub(super) fn upgrade(&self, dry_run: bool) -> Result<UpgradeReport> {
         self.check_healthy()?;
+        let encrypt = self.keys.is_some();
+        if encrypt && !dry_run {
+            self.flush()?;
+        }
         let mut man = self.manifest.lock();
-        let mut report = UpgradeReport {
-            dry_run,
-            ..Default::default()
-        };
-        let old: Vec<Arc<SegmentHandle>> = {
-            let segs = self.state.lock().all_segments();
-            for s in segs.iter() {
-                *report
-                    .versions_before
-                    .entry(s.entry.segment_format_version)
-                    .or_insert(0) += 1;
-            }
-            // Older formats, and plaintext segments once encryption is on.
-            let encrypt = self.keys.is_some();
-            segs.iter()
-                .filter(|s| {
-                    s.entry.segment_format_version < stratadb_segment::FORMAT_VERSION
-                        || (encrypt && !s.reader.is_sealed())
-                })
-                .cloned()
-                .collect()
-        };
-        report.bytes_before = old.iter().map(|s| s.entry.file_bytes).sum();
+        let (mut report, old) = upgrade_plan(&self.state.lock().all_segments(), encrypt);
         if dry_run {
             return Ok(report);
         }
+        report.dry_run = false;
         for seg in old {
             // Old and new copies coexist until the old one is reclaimed.
             self.check_disk(seg.entry.file_bytes)?;
@@ -584,7 +620,33 @@ impl Shared {
             report.bytes_after += r.output.as_ref().map_or(0, |o| o.entry.file_bytes);
         }
         self.reclaim_obsolete(&mut man)?;
+        if encrypt {
+            self.seal_manifest(&mut man)?;
+            failpoint::hit("upgrade::before_wal_reclaim")?;
+            // `flush` does this only after flushing rows, and only logs that a
+            // file could not be deleted.
+            self.wal.reclaim_through(man.flushed_through_seq)?;
+            // Also when `flush` deleted them all but could not sync the directory.
+            fsutil::fsync_dir(&self.dir.join(WAL_DIR))?;
+        }
         Ok(report)
+    }
+
+    /// Commit the manifest again if the one on disk is in the clear: nothing
+    /// else was committed since encryption was turned on (an empty database).
+    fn seal_manifest(&self, man: &mut Manifest) -> Result<()> {
+        if stratadb_crypto::container::is_sealed(&crate::manifest::read_raw(&self.dir)?) {
+            return Ok(());
+        }
+        let mut next = man.clone();
+        next.version += 1;
+        if let Err(e) = next.commit_with(&self.dir, self.keys.as_deref(), &*self.opts.io_engine()) {
+            let e = Error::indeterminate(format!("manifest commit failed: {e}"));
+            self.fail(&e);
+            return Err(e);
+        }
+        *man = next;
+        Ok(())
     }
 
     pub(super) fn set_retention(
@@ -618,10 +680,21 @@ impl Shared {
         Ok(())
     }
 
-    /// Opportunistic deletion of obsolete files (background loop).
     pub(super) fn indexes(&self, verify: bool) -> Result<Vec<SegmentIndexes>> {
         self.check_healthy()?;
         let segs = self.state.lock().all_segments();
+        self.opts.segment_indexes(&segs, verify)
+    }
+}
+
+impl EngineOptions {
+    /// Index filters of `segs`, with `verify` checked against their rows and
+    /// against what these options build.
+    pub(super) fn segment_indexes(
+        &self,
+        segs: &[Arc<SegmentHandle>],
+        verify: bool,
+    ) -> Result<Vec<SegmentIndexes>> {
         let mut out = Vec::with_capacity(segs.len());
         for h in segs.iter() {
             let bloom = h.bloom();
@@ -629,15 +702,8 @@ impl Shared {
             let stats = h.column_stats();
             let sketch = h.distributions();
             let check = if verify {
-                let rows = h.reader.read_rows()?;
-                let refs: Vec<RowRef<'_>> = rows
-                    .iter()
-                    .map(|r| RowRef {
-                        seq: r.seq,
-                        idx: r.idx,
-                        event: &r.event,
-                    })
-                    .collect();
+                let rows = SegmentRows::read(&h.reader)?;
+                let refs: Vec<RowRef<'_>> = rows.iter().collect();
                 let mut false_negatives =
                     bloom.map(|b| b.false_negatives(&refs)).unwrap_or_default();
                 false_negatives.extend(ngram.map(|n| n.false_negatives(&refs)).unwrap_or_default());
@@ -683,30 +749,38 @@ impl Shared {
         }
         Ok(out)
     }
+}
 
-    pub(super) fn rebuild_indexes(&self, dry_run: bool) -> Result<IndexRebuildReport> {
-        let checked = self.indexes(true)?;
-        let mut report = IndexRebuildReport {
-            segments_checked: checked.len(),
-            dry_run,
-            ..Default::default()
-        };
-        let mut targets = BTreeSet::new();
-        for s in &checked {
-            if let Some(c) = &s.check {
-                if !c.false_negatives.is_empty() {
-                    report.segments_unsound += 1;
-                    tracing::error!(segment = s.segment_id, filters = ?c.false_negatives,
-                        "index filters miss stored values; rebuilding");
-                }
-                if !c.current {
-                    report.segments_stale += 1;
-                }
-                if !c.current || !c.false_negatives.is_empty() {
-                    targets.insert(s.segment_id);
-                }
-            }
+/// What a rebuild would do about `checked` (verified filters), and the
+/// segments it would rewrite.
+pub(super) fn rebuild_plan(checked: &[SegmentIndexes]) -> (IndexRebuildReport, BTreeSet<u64>) {
+    let mut report = IndexRebuildReport {
+        segments_checked: checked.len(),
+        dry_run: true,
+        ..Default::default()
+    };
+    let mut targets = BTreeSet::new();
+    for s in checked {
+        let Some(c) = &s.check else { continue };
+        if !c.false_negatives.is_empty() {
+            report.segments_unsound += 1;
+            tracing::error!(segment = s.segment_id, filters = ?c.false_negatives,
+                "index filters miss stored values");
         }
+        if !c.current {
+            report.segments_stale += 1;
+        }
+        if !c.current || !c.false_negatives.is_empty() {
+            targets.insert(s.segment_id);
+        }
+    }
+    (report, targets)
+}
+
+impl Shared {
+    pub(super) fn rebuild_indexes(&self, dry_run: bool) -> Result<IndexRebuildReport> {
+        let (mut report, targets) = rebuild_plan(&self.indexes(true)?);
+        report.dry_run = dry_run;
         if dry_run || targets.is_empty() {
             return Ok(report);
         }
@@ -727,6 +801,7 @@ impl Shared {
         Ok(report)
     }
 
+    /// Opportunistic deletion of obsolete files (background loop).
     pub(super) fn reclaim_obsolete_now(&self) -> Result<usize> {
         if self.state.lock().obsolete.is_empty() {
             return Ok(0);

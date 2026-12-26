@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use stratadb_common::io::PreadEngine;
 use stratadb_common::memory::{MemoryTracker, Reservation};
 use stratadb_common::{ErrorKind, TenantId};
 use stratadb_query::{execute, QueryOptions};
@@ -23,6 +24,8 @@ fn engine(dir: &Path) -> Engine {
     let mut o = EngineOptions::new(dir);
     o.background = false;
     o.wal.durability = Durability::Async;
+    // Not the shared default: tests count its reads.
+    o.io = Some(Arc::new(PreadEngine::new(64)));
     let e = Engine::open(o).unwrap();
     for s in 0..6i64 {
         let evs: Vec<Event> = (0..2000i64)
@@ -105,7 +108,9 @@ fn batch_memory_is_reserved_before_the_read() {
         enable_pruning: false,
         ..opts(&pool, 1)
     };
+    let reads = e.io_stats().reads;
     let err = execute(&snap, "SELECT count(*) FROM logs WHERE body = 'x'", &o).unwrap_err();
+    assert_eq!(e.io_stats().reads, reads);
     let msg = err.to_string();
     assert!(
         msg.contains("MEMORY_LIMIT_EXCEEDED: query/exec would exceed"),
@@ -113,6 +118,7 @@ fn batch_memory_is_reserved_before_the_read() {
     );
     assert!(msg.contains("query limit 16384 bytes"), "{msg}");
     assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
+    assert!(!err.is_retryable(), "the query's own limit");
     // The same query fits with room for a batch.
     let o = QueryOptions {
         max_memory_bytes: 4 << 20,
@@ -143,6 +149,7 @@ fn pool_limits_above_the_query_apply_and_name_the_pool() {
         msg.contains("<other>=448.0 KiB") && !msg.contains("tenant:other"),
         "{msg}"
     );
+    assert!(err.is_retryable(), "others may free the pool");
     assert_eq!(t.used(), 0);
     // Waiting: the query succeeds once the other reservation is released.
     let waiting = QueryOptions {

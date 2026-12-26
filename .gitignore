@@ -5,3 +5,5 @@
 *.profraw
 .DS_Store
 __pycache__/
+*.egg-info/
+/sdk/python/build/

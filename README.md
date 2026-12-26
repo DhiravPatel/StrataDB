@@ -2,32 +2,49 @@
 
 A self-hostable, log-native analytical database for structured logs, written in Rust.
 
-> **Status: pre-alpha (0.0.1).** The single-node storage core (WAL, flush,
-> segments, manifest, crash recovery), a first query engine, and an
-> authenticated HTTP API (TLS, audit log, OTLP/JSON, idempotent ingest),
-> compaction, retention, and verified backup/restore are implemented and tested.
-> It has **not** had an external security review, fuzzing, or production load
-> testing. Do not use for production data yet. See
+> **Status: pre-alpha (0.0.1), unreleased.** A single-node server: durable
+> storage, a query engine, an authenticated HTTP API, a web UI and three client
+> SDKs are implemented and tested. It has **not** had an external security
+> review, production load testing, or a benchmark on dedicated hardware. There is
+> no replication, so losing the machine means restoring the last backup. Do not
+> use it for data you cannot afford to lose. See
 > [docs/project/IMPLEMENTATION_STATUS.md](docs/project/IMPLEMENTATION_STATUS.md) and
 > [docs/project/KNOWN_LIMITATIONS.md](docs/project/KNOWN_LIMITATIONS.md).
 
 ## What works today
-- **Durable ingestion** through a checksummed WAL (`async` / `sync` / `group_commit`)
-  with explicit commit receipts and **bounded idempotent retries** (durable dedup keys).
-- **Crash recovery** verified by killing a real process at 19 transitions (WAL,
-  flush, segment write, manifest, reclamation, compaction) plus a power-loss model.
-- **Storage**: per-tenant columnar segments (format v2, LZ4 chunks, every byte
-  checksummed), compaction, per-tenant retention with legal hold, verified
-  backup/restore with restore drills, disk free-space reserve.
-- **StrataQL**: `SELECT … WHERE … GROUP BY … ORDER BY … LIMIT`, aggregates,
-  `time_bucket`, `LIKE/ILIKE`, `IN`, `IS [NOT] NULL|MISSING`, `EXPLAIN [ANALYZE]`,
-  time/key/severity pruning, **Bloom-filter indexes** for ids, enforced budgets, cancellation.
-- **Server**: HTTP API v1 + OTLP/HTTP JSON, TLS (rustls), API tokens with RBAC,
-  tenant isolation end to end, hash-chained audit log, Prometheus metrics,
-  TOML config, OpenAPI document.
-- **Clients**: Rust, Python and Go SDKs (conformance-tested against a real server).
-- **Quality gates**: ~190 tests, property tests, mutation fuzzing in every run,
-  cargo-fuzz targets, reproducible benchmark harness with raw results.
+- **Durable ingestion** through a checksummed WAL (`async` / `sync` / `group_commit`,
+  the default) with explicit commit receipts and **bounded idempotent retries**
+  (durable dedup keys).
+- **Crash recovery**, tested by killing a real process at 16 points (WAL, flush,
+  segment write, manifest, reclamation, compaction), with one and with several
+  concurrent writers, and by simulated power loss (lost, torn and reordered
+  unsynced writes).
+- **Storage**: per-tenant columnar segments (format v3: LZ4 chunks, frequent
+  attributes in their own columns, every byte checksummed), compaction with a write
+  throttle, per-tenant retention with legal hold, verified full backups and
+  restore, a free-space reserve, optional **encryption at rest** (AES-256-GCM).
+- **StrataQL**: `SELECT … WHERE … GROUP BY … ORDER BY … LIMIT`, aggregates
+  including `approx_count_distinct` and `approx_quantile`, `time_bucket`,
+  `LIKE/ILIKE`, `IN`, `IS [NOT] NULL|MISSING`, stable pagination,
+  `EXPLAIN [ANALYZE]`, and a `system.query_log` table. There are no joins,
+  subqueries, `HAVING`, `DISTINCT` or arithmetic.
+- **Query engine**: segments skipped by time, severity, key, column statistics,
+  Bloom filters (ids) and trigram filters (`LIKE`); vectorized filters; parallel
+  scans on a shared pool with workload classes; limits on time, memory and rows,
+  cancellation; a plan cache, and opt-in column, partial-aggregate and result
+  caches. Nothing spills to disk: a query over its memory limit fails.
+- **Server**: HTTP API v1 and OTLP/HTTP logs (protobuf and JSON), TLS (rustls),
+  API tokens with permissions, tenant isolation end to end, hash-chained audit log,
+  per-tenant quotas, Prometheus metrics, TOML config, OpenAPI document.
+- **StrataStudio**: a web UI for browsing, querying and monitoring, in the layout
+  of pgAdmin 4 ([docs/studio/README.md](docs/studio/README.md)). It has no automated
+  browser tests, and only Chromium was tried.
+- **Tools**: export (NDJSON, CSV, Parquet) and import (NDJSON, Parquet),
+  `strata doctor`, an SQL shell.
+- **Clients**: Rust, Python and Go SDKs, conformance-tested against a real server.
+  None is published to a package registry.
+- **Quality gates**: about 850 tests including property tests and mutation fuzzing
+  of all 14 fuzz targets, and a benchmark harness with committed reports.
 
 ## Quick start (local CLI)
 ```bash
@@ -52,7 +69,7 @@ curl -H "Authorization: Bearer $TOKEN" -d '{"query":"SELECT count(*) FROM logs"}
 ```
 API reference: [docs/api/http.md](docs/api/http.md) · OTLP: [docs/api/otlp.md](docs/api/otlp.md) ·
 configuration: [docs/operations/configuration.md](docs/operations/configuration.md) ·
-deployment: [docs/operations/deployment.md](docs/operations/deployment.md) · Rust SDK: `sdk/rust`.
+deployment: [docs/operations/deployment.md](docs/operations/deployment.md) · SDKs: [sdk/README.md](sdk/README.md).
 
 ## Documentation
 Full index: [docs/README.md](docs/README.md).

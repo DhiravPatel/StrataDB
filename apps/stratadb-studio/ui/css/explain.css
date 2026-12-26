@@ -1,0 +1,98 @@
+/* Explain panel (js/explain/*). Owned by the explain area. */
+
+.explain {
+  position: relative; height: 100%; background: var(--bg);
+
+  /* Colours of the pictures and of the estimate levels; no role of base.css fits. */
+  --pic-cell: light-dark(#f3ecbd, #d9cf94);
+  --pic-rule: light-dark(#cdbb68, #96873f);
+  --pic-head: light-dark(#bfe3f5, #8fc3df);
+  --pic-head-rule: light-dark(#5a9dc4, #3f789b);
+  --pic-alt: light-dark(#dcd6f6, #b9aee6);
+  --pic-alt-rule: light-dark(#8474cf, #6352b3);
+  --mild: #fcee98;
+  --warm: #e18c33;
+  --hot: #7c1911;
+}
+.explain-body { height: 100%; overflow: auto; }
+
+/* Graphical -------------------------------------------------------------- */
+.explain-graph { position: relative; height: 100%; }
+.explain-canvas { height: 100%; padding-top: 34px; overflow: auto; background: var(--bg); }
+.explain-canvas.beside { margin-right: 276px; }   /* the details do not cover the selected step */
+.explain-graph > .toolbar { position: absolute; top: 4px; left: 5px; background: var(--bg); }
+.explain-info { position: absolute; top: 4px; right: 16px; }
+.explain-drawing { display: block; }
+.explain-drawing text { fill: var(--text); font: 400 var(--fs) var(--sans); letter-spacing: var(--track); }
+.explain-line { fill: none; stroke: var(--text); }
+.explain-head { fill: var(--text); }
+.explain-touch { fill: none; stroke: transparent; stroke-width: 16px; }
+.explain-spot { fill: transparent; }
+.explain-node { cursor: pointer; outline: none; }
+.explain-node:hover .explain-spot { fill: var(--hover); }
+.explain-node.selected .explain-spot { fill: var(--selected); }
+[data-theme="high-contrast"] .explain-node:is(:hover, .selected) .explain-spot { fill: transparent; stroke: var(--selected); }
+.explain-node:focus-visible .explain-spot { stroke: var(--focus); stroke-width: 2px; }
+
+.pic-cell, .pic-head, .pic-alt { stroke-linejoin: round; }
+.pic-cell { fill: var(--pic-cell); stroke: var(--pic-rule); }
+.pic-head, .pic-pick { fill: var(--pic-head); stroke: var(--pic-head-rule); }
+.pic-alt { fill: var(--pic-alt); stroke: var(--pic-alt-rule); }
+.pic-rule { fill: none; stroke: var(--pic-rule); stroke-width: .8px; }
+.pic-pin { fill: none; stroke: var(--pic-alt-rule); stroke-width: 2px; }
+.pic-mark, .pic-go, .pic-stop, .pic-faint { fill: none; stroke-width: 1.8px; stroke-linecap: round; stroke-linejoin: round; }
+.pic-mark { stroke: var(--ic-blue); }
+.pic-go { stroke: var(--ic-green); }
+.pic-stop { stroke: var(--ic-red); stroke-dasharray: 4 3.6; }
+.pic-faint { stroke: var(--border-strong); stroke-width: 1px; }
+
+.explain-details {
+  position: absolute; top: 4px; right: 4px; width: 268px; max-height: calc(100% - 8px); display: flex; flex-direction: column;
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-menu);
+}
+.explain-details header { flex: none; display: flex; align-items: center; padding: 2px 2px 2px 8px; border-bottom: 1px solid var(--border); }
+.explain-details-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.explain-details-body { overflow: auto; }
+.explain-details table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.explain-details th { width: 38%; font-weight: 400; text-align: left; }
+.explain-details th, .explain-details td { padding: 2.5px 4px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; white-space: pre-wrap; }
+.explain-details td { border-left: 1px solid var(--border); }
+
+/* Analysis and Statistics ------------------------------------------------- */
+.explain-table { width: 100%; border: solid var(--border); border-width: 1px 0 0 1px; border-collapse: separate; border-spacing: 0; background: var(--bg); }
+.explain-table th { text-align: left; }
+.explain-table tbody th { font-weight: 400; }
+.explain-table th, .explain-table td { height: 26px; padding: 2px 8px; border: solid var(--border); border-width: 0 1px 1px 0; }
+.explain-analysis thead th { white-space: nowrap; }
+.explain-analysis thead tr:last-child th { min-width: 62px; }
+.explain-table .num { text-align: right; white-space: nowrap; }
+
+.explain-analysis { min-height: 100%; background: var(--bg); }
+.explain-analysis thead { position: sticky; top: 0; z-index: 1; background: var(--bg); }
+.explain-analysis .explain-table { border: 0; }
+.explain-table .explain-mark { min-width: 26px; padding: 0; }
+.explain-mark.on::before { content: ""; display: block; width: 10px; height: 10px; margin: auto; border-radius: 50%; background: currentColor; }
+.explain-analysis .explain-number { min-width: 42px; }
+.explain-name { width: 100%; }
+.explain-analysis tbody tr:hover { background: var(--selected); color: var(--selected-text); }
+.explain-analysis tbody tr:hover .muted { color: inherit; }
+.explain-step { display: flex; gap: 6px; }
+.explain-extra { font-size: var(--fs-small); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+.explain-table .mild { background: var(--mild); color: #222222; }
+.explain-table .warm { background: var(--warm); color: #222222; font-weight: 700; }
+.explain-table .hot { background: var(--hot); color: #ffffff; font-weight: 700; }
+.explain-other { padding: 12px 8px; }
+.explain-other pre { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.explain-statistics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 8px; padding: 8px; }
+.explain-statistics section { margin-bottom: 14px; }
+.explain-statistics h3 { padding: 2px; }
+.explain-group { background: var(--bg-subtle); }
+.explain-table .explain-group th { font-weight: 700; }
+.explain-table .explain-sub th { padding-left: 34px; }
+
+/* Text -------------------------------------------------------------------- */
+.explain-text { display: flex; flex-direction: column; height: 100%; }
+.explain-text-body { position: relative; flex: 1; min-height: 0; }
+.explain-text-body > .icon-btn { position: absolute; top: 4px; right: 16px; }
+.plan-text { height: 100%; padding: 8px; overflow: auto; font: var(--fs)/1.45 var(--mono); white-space: pre; outline-offset: -2px; }

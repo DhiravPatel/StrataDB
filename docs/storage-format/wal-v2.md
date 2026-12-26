@@ -45,7 +45,7 @@ invalid frame in the **final** segment, with expected sequence `k`
 |---|---|---|
 | no checksum-valid frame with `seq ≥ k` | `Torn` | truncate at the damage, fsync |
 | valid frames, all with `synced_through < k` | `UnsyncedReordered` | truncate at the damage, fsync; reported (`Truncation.kind`, `discarded_valid_frames = true`) |
-| a valid frame with `synced_through ≥ k` | `PossiblyDurableDamage` | fail with `Corruption` unless `ForceTruncate` |
+| a valid frame with `synced_through ≥ k` | `PossiblyDurableDamage` | fail with `Corruption` until the operator discards the tail ([runbook](../runbooks/recovery.md#damaged-wal-tail)) |
 
 v1 segments keep the v1 rule (any later valid frame ⇒ `PossiblyDurableDamage`).
 

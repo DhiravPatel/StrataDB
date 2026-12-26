@@ -1,6 +1,15 @@
-# Ingestion (current: `strata ingest`; HTTP API pending)
+# Ingestion: JSON events
 
-Input: NDJSON, one JSON object per line. Mapping (see `stratadb-schema/src/json.rs`):
+Two ways in, with the same mapping of JSON to events:
+- **HTTP:** `POST /api/v1/ingest` (or `/ingest/batch`) with NDJSON, one JSON
+  object per line, or `application/json`, one object or an array of them
+  ([http.md](http.md)).
+- **`strata ingest`:** an NDJSON file (or `-` for stdin) into a data directory
+  that no server is using. It also reads Parquet (ADR-0025).
+
+OTLP logs have a mapping of their own: [otlp.md](otlp.md).
+
+Mapping (see `crates/stratadb-schema/src/json.rs`):
 
 | JSON field | Canonical field | Rules |
 |------------|-----------------|-------|
@@ -18,5 +27,9 @@ Input: NDJSON, one JSON object per line. Mapping (see `stratadb-schema/src/json.
 
 Default limits: event ≤ 1 MiB, ≤ 1024 attribute fields, depth ≤ 8, keys ≤ 256 B,
 strings ≤ 256 KiB, event_time within [ingest − 365 d, ingest + 1 h].
-Invalid lines are reported individually (line number, error kind, message) and
-never silently dropped; valid lines are committed in batches.
+Invalid records are reported individually with error kind and message, never
+silently dropped, and do not keep the valid ones out:
+- **HTTP:** by 0-based index in the response (the first 100; all are counted).
+  The valid records of a request are committed as one atomic batch.
+- **`strata ingest`:** by line number on stderr, with exit code 3. Valid lines
+  are committed in batches of `--batch-size` (500).

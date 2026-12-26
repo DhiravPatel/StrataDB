@@ -1,256 +1,129 @@
-// The server dashboard, laid out like the dashboards of desktop database
-// admin tools: line graphs of activity (queries, throughput, rows, I/O,
-// latency) over the last samples, then "Server activity" tabs with the
-// running queries (cancellable), workload classes, memory, storage,
-// snapshots and threads.
+// The dashboard of a server or of its database: tabs of graphs and tables.
+//
+//   const view = createDashboard('local', 'server' | 'database');
+//   view.el  view.shown()  view.hidden()  view.dispose()
+//
+// Every tab is made by { id, label, create(ctx) } → { el, start(), stop(),
+// dispose?() }. Only the tab on screen runs; nothing polls while the panel or
+// the page is hidden. ctx gives a tab what it needs:
+//
+//   ctx.conn, ctx.scope
+//   ctx.source.metrics() …     reads of the server; asks at the same moment share one
+//   ctx.poll('cpu', work)      runs work at the refresh rate "cpu" of the preferences
+//   ctx.tabbed(label, defs)    a view made of tabs, for the tabs inside a tab
 
-import { h, replace, fmt, kv, table, loading, badge, errorBox, storageGet, storageSet, toast } from './dom.js';
+import { h } from './dom.js';
 import { server } from './api.js';
-import { lineChart } from './charts.js';
-import { confirmDialog } from './modal.js';
+import { settle } from './util.js';
+import { createTabs } from './ui/tabs.js';
+import { emptyState } from './ui/state.js';
+import { prefs } from './shell/prefs.js';
+import { ACTIVITY } from './dashboard/activity.js';
+import { STATE } from './dashboard/state.js';
+import { CONFIGURATION } from './dashboard/configuration.js';
+import { LOGS } from './dashboard/logs.js';
+import { SYSTEM } from './dashboard/system.js';
 
-const HISTORY = 60;
+const SHARE_MS = 400;
+const REFUSED_MS = 60000; // a token does not get a permission while the server runs
 
-function meterRow(used, limit) {
-  const pct = limit > 0 ? Math.min(1, used / limit) : 0;
-  const bar = h('span', { class: ['meter', pct > 0.9 ? 'bad' : pct > 0.7 ? 'warn' : ''] }, h('span', { class: 'meter-fill' }));
-  bar.firstChild.style.width = `${(pct * 100).toFixed(1)}%`;
-  return h('span', { class: 'meter-row' }, bar, `${fmt.bytes(used)}${limit > 0 ? ` / ${fmt.bytes(limit)}` : ''}`);
+/** Settled reads of one server. Graphs with the same rate ask together and get one answer. */
+function createSource(conn) {
+  const srv = server(conn);
+  const recent = new Map();
+  const shared = (key, read) => () => {
+    const last = recent.get(key);
+    if (last && Date.now() < last.until) return last.answer;
+    const answer = settle(read());
+    const mine = { until: Date.now() + SHARE_MS, answer };
+    recent.set(key, mine);
+    answer.then(r => { if (!r.ok && r.e.status === 403) mine.until = Date.now() + REFUSED_MS; });
+    return answer;
+  };
+  const admin = which => shared(which, () => srv.admin(which));
+  return {
+    status: shared('status', srv.status), metrics: shared('metrics', srv.metrics), families: shared('families', srv.families), queries: shared('queries', srv.queries),
+    workload: admin('workload'), memory: admin('memory'), threads: admin('threads'), snapshots: admin('snapshots'), throttle: admin('throttle'),
+  };
 }
 
-export function createDashboard(conn) {
-  const srv = server(conn);
-  const prefKey = 'strata-studio:dashboard-interval';
-  const s = { running: [], queued: [], qps: [], qerr: [], qrej: [], ingest: [], batches: [], scanned: [], readB: [], walB: [], p50: [], p95: [] };
-  let timer = null;
-  let disposed = false;
-  let inflight = false;
-  let activityTab = storageGet('strata-studio:dashboard-tab', 'sessions');
-
-  const interval = h('select', { class: 'tool-select', 'aria-label': 'Refresh interval' },
-    [['1000', '1 s'], ['2000', '2 s'], ['5000', '5 s'], ['10000', '10 s'], ['30000', '30 s'], ['0', 'Paused']].map(([v, l]) => h('option', { value: v }, l)));
-  interval.value = String(storageGet(prefKey, '2000'));
-  interval.addEventListener('change', () => { storageSet(prefKey, interval.value); schedule(); });
-  const updated = h('span', { class: 'muted small' });
-  const statusLine = h('div', { class: 'dash-status' });
-  const graphs = h('div', { class: 'dash-graphs' }, loading('Loading dashboard…'));
-  const activity = h('div', { class: 'dash-activity' });
-  const el = h('div', { class: 'dashboard' },
-    h('div', { class: 'dash-head' }, statusLine, h('span', { class: 'grow' }), updated, h('label', { class: 'tool-label' }, 'Refresh', interval)),
-    graphs, activity);
-
-  const push = (arr, v) => {
-    arr.push(typeof v === 'number' && isFinite(v) ? v : null);
-    if (arr.length > HISTORY) arr.shift();
-  };
-
-  function schedule() {
+/** Runs `work` at once and then every `seconds()` until stop(); 0 waits for now(). */
+function createPoller(seconds, work) {
+  let timer = 0;
+  let on = false;
+  let busy = false;
+  async function tick() {
     clearTimeout(timer);
-    const ms = Number(interval.value);
-    if (!disposed && ms > 0) timer = setTimeout(refresh, ms);
+    if (!on || busy) return;
+    busy = true;
+    try { await work(() => on); } finally { busy = false; }
+    const rate = seconds();
+    if (on && rate > 0) timer = setTimeout(tick, rate * 1000);
   }
-
-  const settle = p => p.then(v => ({ ok: true, v }), e => ({ ok: false, e }));
-
-  async function refresh() {
-    if (disposed || inflight) return;
-    if (document.hidden) { schedule(); return; }
-    inflight = true;
-    const [status, metrics, workload, queries] = await Promise.all([
-      settle(srv.status()), settle(srv.metrics()), settle(srv.admin('workload')), settle(srv.queries()),
-    ]);
-    inflight = false;
-    if (disposed) return;
-    if (metrics.ok) {
-      const r = metrics.v.rates || {};
-      const lat = (metrics.v.latency && metrics.v.latency.interval && metrics.v.latency.interval.query) || null;
-      push(s.qps, r.queries_per_s); push(s.qerr, r.query_errors_per_s); push(s.qrej, r.query_rejections_per_s);
-      push(s.ingest, r.ingest_events_per_s); push(s.batches, r.ingest_batches_per_s);
-      push(s.scanned, r.rows_scanned_per_s);
-      push(s.readB, r.segment_bytes_read_per_s); push(s.walB, r.wal_bytes_per_s);
-      push(s.p50, lat ? lat.p50_ms : null); push(s.p95, lat ? lat.p95_ms : null);
-    }
-    if (workload.ok) { push(s.running, workload.v.running); push(s.queued, workload.v.queued); }
-    renderStatus(status);
-    renderGraphs(metrics);
-    renderActivity({ workload, queries, metrics });
-    updated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
-    schedule();
-  }
-
-  function renderStatus(res) {
-    if (!res.ok) { replace(statusLine, badge('error', 'bad'), ` ${res.e.message}`); return; }
-    const st = res.v;
-    const v = st.version || {};
-    replace(statusLine,
-      badge(st.reachable ? (st.ready ? 'Ready' : 'Not ready') : 'Unreachable', st.reachable ? (st.ready ? 'ok' : 'warn') : 'bad'),
-      st.state ? h('span', { class: 'muted' }, ` ${st.state}`) : null,
-      h('span', { class: 'muted' }, ` · ${v.server ? `StrataDB ${v.server}` : 'version unknown'}${v.api ? ` · API ${v.api}` : ''}`));
-  }
-
-  function renderGraphs(metrics) {
-    const label = `${Number(interval.value) / 1000 || '–'} s samples`;
-    if (!metrics.ok) {
-      replace(graphs, errorBox(metrics.e));
-      return;
-    }
-    replace(graphs,
-      lineChart({ title: 'Server queries', series: [{ label: 'Running', values: s.running }, { label: 'Queued', values: s.queued }], samples: HISTORY, intervalLabel: label }),
-      lineChart({ title: 'Queries per second', series: [{ label: 'Total', values: s.qps }, { label: 'Errors', values: s.qerr }, { label: 'Refused', values: s.qrej }], samples: HISTORY, intervalLabel: label }),
-      lineChart({ title: 'Events in', series: [{ label: 'Events/s', values: s.ingest }, { label: 'Batches/s', values: s.batches }], samples: HISTORY, intervalLabel: label }),
-      lineChart({ title: 'Rows out', series: [{ label: 'Rows scanned/s', values: s.scanned }], samples: HISTORY, intervalLabel: label }),
-      lineChart({ title: 'Storage I/O', unit: 'bytes', series: [{ label: 'Segment reads/s', values: s.readB }, { label: 'WAL writes/s', values: s.walB }], samples: HISTORY, intervalLabel: label }),
-      lineChart({ title: 'Query latency', unit: 'ms', series: [{ label: 'p50', values: s.p50 }, { label: 'p95', values: s.p95 }], samples: HISTORY, intervalLabel: label }));
-  }
-
-  async function cancelQuery(q) {
-    const ok = await confirmDialog({ title: 'Cancel the active query?', message: `Query ${q.query_id} (${q.state}, ${q.class}) will be cancelled.`, confirmText: 'Cancel query', danger: true });
-    if (!ok) return;
-    try {
-      await srv.cancel(q.query_id);
-      toast('Cancellation requested.', 'ok');
-      refresh();
-    } catch (e) {
-      toast(e.status === 404 ? 'The query has already finished.' : `Cancel failed: ${e.message}`, e.status === 404 ? '' : 'bad');
-    }
-  }
-
-  const TABS = [['sessions', 'Sessions'], ['workload', 'Workload'], ['memory', 'Memory'], ['storage', 'Storage'], ['snapshots', 'Snapshots'], ['threads', 'Threads']];
-
-  async function renderActivity({ workload, queries, metrics }) {
-    const strip = h('div', { class: 'pane-tabs', role: 'tablist' }, TABS.map(([id, label]) => {
-      const b = h('button', { class: ['pane-tab', id === activityTab ? 'active' : ''], type: 'button', role: 'tab', 'aria-selected': String(id === activityTab) }, label);
-      b.addEventListener('click', () => { activityTab = id; storageSet('strata-studio:dashboard-tab', id); renderActivity({ workload, queries, metrics }); });
-      return b;
-    }));
-    const body = h('div', { class: 'activity-body' }, loading());
-    replace(activity, h('h2', { class: 'section-title' }, 'Server activity'), strip, body);
-    try {
-      replace(body, await activityBody({ workload, queries, metrics }));
-    } catch (e) {
-      replace(body, errorBox(e));
-    }
-  }
-
-  async function activityBody({ workload, queries, metrics }) {
-    switch (activityTab) {
-      case 'sessions': {
-        if (!queries.ok) return errorBox(queries.e);
-        return table([
-          { key: 'cancel', label: '', render: q => h('button', { class: 'tool-btn small danger', type: 'button', title: 'Cancel the query', 'aria-label': `Cancel query ${q.query_id}`, onclick: () => cancelQuery(q) }, '■') },
-          { key: 'query_id', label: 'Query id' },
-          { key: 'state', label: 'State', render: q => badge(q.state, q.state === 'running' ? 'ok' : 'warn') },
-          { key: 'class', label: 'Class' },
-          { key: 'elapsed_ms', label: 'Elapsed', num: true, render: q => fmt.ms(q.elapsed_ms) },
-          { key: 'queue_position', label: 'Queue position', num: true, render: q => (q.queue_position === undefined || q.queue_position === null ? '' : fmt.num(q.queue_position)) },
-          { key: 'fingerprint', label: 'Fingerprint', render: q => h('span', { class: 'mono' }, q.fingerprint || '') },
-        ], queries.v.queries || [], { emptyText: 'No active queries for this tenant.' });
-      }
-      case 'workload': {
-        if (!workload.ok) return errorBox(workload.e);
-        const w = workload.v;
-        return [
-          h('p', { class: 'muted small' }, `${fmt.num(w.running)} running · ${fmt.num(w.queued)} queued (queue max ${fmt.num(w.queue_max)}) · max concurrent ${fmt.num(w.max_concurrent_queries)} · CPU ${fmt.pct(w.cpu_utilization)}`),
-          table([
-            { key: 'class', label: 'Class' },
-            { key: 'slots', label: 'Slots', num: true, render: c => (c.slots === c.configured_slots ? fmt.num(c.slots) : `${fmt.num(c.slots)} (of ${fmt.num(c.configured_slots)})`) },
-            { key: 'running', label: 'Running', num: true },
-            { key: 'queued', label: 'Queued', num: true },
-            { key: 'admitted_total', label: 'Admitted', num: true, render: c => fmt.num(c.admitted_total) },
-            { key: 'rej', label: 'Refused', num: true, render: c => fmt.num((c.rejected_queue_full_total || 0) + (c.rejected_overloaded_total || 0) + (c.queue_timeouts_total || 0)) },
-            { key: 'demoted_total', label: 'Demoted', num: true },
-            { key: 'utilization', label: 'Utilization', num: true, render: c => (c.utilization >= 0.9 ? badge(fmt.pct(c.utilization), 'bad') : fmt.pct(c.utilization)) },
-            { key: 'queue_wait_p99_ms', label: 'Wait p99', num: true, render: c => fmt.ms(c.queue_wait_p99_ms) },
-          ], w.classes || []),
-        ];
-      }
-      case 'memory': {
-        const mem = await srv.admin('memory');
-        const plan = mem.plan || {};
-        const g = (metrics.ok && metrics.v.gauges) || {};
-        const pool = mem.cache_pool && mem.cache_pool.stats;
-        return [
-          kv([
-            ['Budget', `${fmt.bytes(plan.budget)} (${plan.source || '?'})`],
-            ['Tracked', fmt.bytes(mem.tracked_bytes)],
-            ['Resident', fmt.bytes(g.memory_resident_bytes)],
-            ['Untracked', fmt.bytes(g.memory_untracked_bytes)],
-            ['Per-query limit', fmt.bytes(plan.per_query)],
-            pool ? ['Cache pool', `${fmt.bytes(pool.held_bytes)} held · budget ${fmt.bytes(pool.budget_bytes)} of ${fmt.bytes(pool.capacity_bytes)} · minimum ${fmt.bytes(pool.min_bytes)}`] : undefined,
-            mem.pressure ? ['Memory pressure', mem.pressure.under_pressure ? badge('under pressure', 'bad') : 'none'] : undefined,
-          ]),
-          table([
-            { key: 'name', label: 'Region' },
-            { key: 'used', label: 'Used / limit', render: r => meterRow(r.used, r.limit) },
-            { key: 'peak', label: 'Peak', num: true, render: r => fmt.bytes(r.peak) },
-          ], ((mem.tree || {}).children || []).map(c => ({ name: c.name, used: c.used, peak: c.peak, limit: c.limit })), { emptyText: 'No memory regions reported.' }),
-        ];
-      }
-      case 'storage': {
-        const g = (metrics.ok && metrics.v.gauges) || {};
-        return table([{ key: 'k', label: 'Statistic' }, { key: 'v', label: 'Value', num: true }], [
-          { k: 'Segments', v: fmt.num(g.segments) },
-          { k: 'Segment bytes', v: fmt.bytes(g.segment_bytes) },
-          { k: 'Memtable', v: `${fmt.bytes(g.memtable_bytes)} · ${fmt.num(g.memtable_rows)} rows` },
-          { k: 'Disk free', v: fmt.bytes(g.disk_free_bytes) },
-          { k: 'Compactions', v: fmt.num(g.compactions_total) },
-          { k: 'Compaction write limit', v: g.merge_write_rate_bytes === 0 ? 'unlimited' : (g.merge_write_rate_bytes !== undefined ? `${fmt.bytes(g.merge_write_rate_bytes)}/s` : '–') },
-          { k: 'Device write bandwidth', v: g.device_write_bandwidth_bytes ? `${fmt.bytes(g.device_write_bandwidth_bytes)}/s` : 'not measured yet' },
-          { k: 'Write stalls / rejections', v: `${fmt.num(g.write_stalls_total)} / ${fmt.num(g.write_rejections_total)}` },
-          { k: 'Flush failures', v: fmt.num(g.flush_failures_total) },
-          { k: 'WAL durable sequence', v: fmt.num(g.wal_durable_seq) },
-          { k: 'Query log drops', v: fmt.num(g.query_log_dropped_total) },
-          { k: 'Engine state', v: g.engine_failed ? badge('failed', 'bad') : 'healthy' },
-        ]);
-      }
-      case 'snapshots': {
-        const snaps = await srv.admin('snapshots');
-        const engines = Object.entries(snaps).filter(([, v]) => v && typeof v === 'object');
-        return engines.map(([name, e]) => h('div', { class: 'section' },
-          h('h3', {}, name === 'query_log' ? 'system.query_log' : name, ' ', e.warn ? badge('retained data above 10% of disk', 'warn') : null),
-          h('p', { class: 'muted small' }, `${fmt.num((e.open || []).length)} open · ${fmt.num(e.obsolete_segments)} obsolete segments retained (${fmt.bytes(e.obsolete_bytes)}, ${fmt.pct(e.obsolete_ratio)} of ${fmt.bytes(e.disk_total_bytes)})`),
-          table([
-            { key: 'id', label: 'Id' },
-            { key: 'holder', label: 'Holder' },
-            { key: 'age_ms', label: 'Age', num: true, render: x => fmt.age(x.age_ms) },
-            { key: 'segments', label: 'Segments', num: true },
-            { key: 'obsolete_bytes_pinned', label: 'Retained bytes', num: true, render: x => fmt.bytes(x.obsolete_bytes_pinned) },
-          ], e.open || [], { emptyText: 'No open snapshots.' })));
-      }
-      case 'threads': {
-        const t = await srv.admin('threads');
-        const pools = t.pools || {};
-        return [
-          h('p', { class: 'muted small' },
-            `${fmt.num(t.registered)} registered of a budget of ${fmt.num(t.budget)} (${fmt.num(t.effective_cpus ?? t.logical_cpus)} effective of ${fmt.num(t.logical_cpus)} logical CPUs${t.cpu && t.cpu.source ? `, from ${t.cpu.source}` : ''})`,
-            ' ', t.within_budget === false ? badge('over budget', 'bad') : badge('within budget', 'ok')),
-          kv([
-            ['Scan pool', pools.scan ? `${fmt.num(pools.scan.workers)} workers · ${fmt.num(pools.scan.active_tasks)} active tasks` : '–'],
-            ['Blocking pool', pools.blocking ? `${fmt.num(pools.blocking.workers)}/${fmt.num(pools.blocking.max_workers)} workers · ${fmt.num(pools.blocking.busy)} busy · ${fmt.num(pools.blocking.queued)} queued` : '–'],
-          ]),
-          table([
-            { key: 'name', label: 'Name' },
-            { key: 'role', label: 'Role' },
-            { key: 'cpu_seconds', label: 'CPU', num: true, render: x => fmt.ms(x.cpu_seconds * 1000) },
-            { key: 'cpu_age_ms', label: 'Sampled', num: true, render: x => `${fmt.age(x.cpu_age_ms)} ago` },
-          ], t.threads || []),
-        ];
-      }
-      default:
-        return null;
-    }
-  }
-
-  const onVisible = () => { if (!document.hidden) refresh(); };
-  document.addEventListener('visibilitychange', onVisible);
-  refresh();
-
   return {
-    el,
+    start() { on = true; tick(); },
+    stop() { on = false; clearTimeout(timer); },
+    now: tick,
+  };
+}
+
+const poll = (id, work) => createPoller(() => (prefs.get('dashboard.autoRefresh') ? prefs.get(`dashboard.rate.${id}`) : 0), work);
+
+/** Tabs as one view: starts and stops the tab on screen. key: the preference that remembers it. */
+function tabbed(label, defs, ctx, key) {
+  const views = new Map();
+  let running = false;
+  let current = null;
+  const show = id => {
+    if (running && current) views.get(current).stop();
+    if (key && current) prefs.set(key, id); // not the first time: the tab may not exist here
+    current = id;
+    if (running) views.get(id).start();
+  };
+  const build = d => { const v = d.create(ctx); views.set(d.id, v); return v.el; };
+  const tabs = createTabs({ label, active: key ? prefs.get(key) : defs[0].id, tabs: defs.map(d => ({ id: d.id, label: d.label, render: () => build(d) })), onSelect: show });
+  tabs.el.classList.add('dash-tabs');
+  return {
+    el: tabs.el,
+    start() { running = true; views.get(current).start(); },
+    stop() { running = false; views.get(current).stop(); },
+    dispose() { for (const v of views.values()) { v.stop(); if (v.dispose) v.dispose(); } },
+  };
+}
+
+function tabsFor(scope) {
+  return [
+    prefs.get('dashboard.showActivity') && ACTIVITY, prefs.get('dashboard.showState') && STATE,
+    ...(scope === 'server' ? [CONFIGURATION, LOGS, SYSTEM] : []),
+  ].filter(Boolean);
+}
+
+export function createDashboard(conn, scope = 'server') {
+  const defs = tabsFor(scope);
+  if (!defs.length) return { el: emptyState('Activity and state are switched off in the preferences (Dashboards > Display).') };
+  const ctx = { conn, scope, source: createSource(conn), poll, tabbed: (label, inner) => tabbed(label, inner, ctx) };
+  const tabs = tabbed('Dashboard', defs, ctx, 'dashboard.tab');
+  let visible = false;
+  let running = false;
+
+  const update = ({ restart = false } = {}) => {
+    const want = visible && !document.hidden;
+    if (running && (!want || restart)) { running = false; tabs.stop(); }
+    if (want && !running) { running = true; tabs.start(); }
+  };
+  const onVisibility = () => update();
+  document.addEventListener('visibilitychange', onVisibility);
+  const off = prefs.subscribe('dashboard.', key => { if (key !== 'dashboard.tab') update({ restart: true }); });
+  return {
+    el: h('div', { class: 'dashboard' }, tabs.el),
+    shown() { visible = true; update(); },
+    hidden() { visible = false; update(); },
     dispose() {
-      disposed = true;
-      clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVisible);
+      visible = false;
+      update();
+      tabs.dispose();
+      off();
+      document.removeEventListener('visibilitychange', onVisibility);
     },
   };
 }

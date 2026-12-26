@@ -28,7 +28,8 @@ pub enum Role {
     /// Blocking request execution: commits that wait for fsync, query
     /// execution, admin operations (`sx-blk-NN`).
     Blk,
-    /// Background flush, WAL sync, compaction, retention (`sx-maint`).
+    /// Background flush, compaction and retention (`sx-maint`), and the WAL
+    /// sync of `async` durability (`sx-maint-wal`).
     Maint,
 }
 
@@ -56,6 +57,11 @@ impl Role {
         }
     }
 }
+
+/// Stack of every thread that parses, plans or runs queries. Set explicitly:
+/// the nesting limits of the query parser are chosen for it, and an overflow
+/// aborts the process (`crates/stratadb-query/tests/deep_queries.rs`).
+pub const STACK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Upper bound on engine threads (STRATA-SYS-03-014): `2 × logical_cpus + 32`.
 pub fn thread_budget(logical_cpus: usize) -> usize {

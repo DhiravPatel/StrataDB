@@ -312,7 +312,12 @@ fn check_backups(
     };
     let mut newest: Option<(i64, String)> = None;
     let mut bad = Vec::new();
+    let mut unfinished = Vec::new();
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if stratadb_storage::BackupManifest::unfinished(&e.path()) {
+            unfinished.push(e.file_name().to_string_lossy().into_owned());
+            continue;
+        }
         let p = e.path().join("BACKUP");
         let Ok(raw) = std::fs::read(&p) else { continue };
         match stratadb_storage::BackupManifest::decode(&raw) {
@@ -325,16 +330,24 @@ fn check_backups(
             Err(err) => bad.push(format!("{}: {err}", e.path().display())),
         }
     }
+    let leftover = if unfinished.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; unfinished: {} (delete it unless a backup is running)",
+            unfinished.join(", ")
+        )
+    };
     let Some((t, name)) = newest else {
         return r.add(
             "backups",
             "warn",
-            format!("no backups in {}", root.display()),
+            format!("no backups in {}{leftover}", root.display()),
         );
     };
     let age_ms = time::now_unix_millis() - t;
     let max_ms = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
-    let status = if !bad.is_empty() || age_ms > max_ms {
+    let status = if !bad.is_empty() || !unfinished.is_empty() || age_ms > max_ms {
         "warn"
     } else {
         "ok"
@@ -343,7 +356,7 @@ fn check_backups(
         "backups",
         status,
         format!(
-            "newest backup `{name}` is {:.1} days old (warn after {:.1}){}; verify restores with `strata backup verify`",
+            "newest backup `{name}` is {:.1} days old (warn after {:.1}){}{leftover}; verify restores with `strata backup verify`",
             age_ms as f64 / DAY_MS as f64,
             max_ms as f64 / DAY_MS as f64,
             if bad.is_empty() { String::new() } else { format!("; unreadable: {}", bad.join("; ")) }
@@ -351,7 +364,9 @@ fn check_backups(
     );
 }
 
-/// Read every segment and check its filters for false negatives.
+/// Read every segment and check its filters and column statistics (the footer
+/// extensions that let a query skip it) for false negatives, like
+/// `strata indexes verify`.
 fn check_indexes_deep(
     dir: &Path,
     man: &Manifest,
@@ -370,7 +385,7 @@ fn check_indexes_deep(
                 .map(|x| stratadb_segment::RowRef {
                     seq: x.seq,
                     idx: x.idx,
-                    event: &x.event,
+                    event: (&x.event).into(),
                 })
                 .collect();
             let mut fns = Vec::new();
@@ -383,6 +398,11 @@ fn check_indexes_deep(
             if let Some(x) = f.extension(stratadb_segment::ngram::EXT_NGRAM) {
                 fns.extend(
                     stratadb_segment::ngram::NgramSet::decode(&x.data)?.false_negatives(&refs),
+                );
+            }
+            if let Some(x) = f.extension(stratadb_segment::stats::EXT_STATS) {
+                fns.extend(
+                    stratadb_segment::stats::StatsSet::decode(&x.data)?.false_negatives(&refs),
                 );
             }
             Ok(fns)
@@ -402,7 +422,7 @@ fn check_indexes_deep(
         r.add(
             "indexes",
             "ok",
-            format!("{checked} segments: no filter misses a stored value"),
+            format!("{checked} segments: no filter or column statistic misses a stored value"),
         );
     } else {
         r.add(
@@ -519,6 +539,7 @@ pub fn run(dir: &Path, key: Option<&dyn stratadb_crypto::KeyProvider>, opts: &Op
 
     // Encryption at rest (ADR-0024). WAL framing and checksums are checked
     // without the key; manifest and segment contents need it.
+    let key = key.or(cfg.as_ref().and_then(|c| c.engine.encryption.as_deref()));
     let keys = match (stratadb_crypto::Keyring::exists(dir), key) {
         (false, None) => {
             r.add("encryption", "ok", "not enabled");
@@ -537,17 +558,23 @@ pub fn run(dir: &Path, key: Option<&dyn stratadb_crypto::KeyProvider>, opts: &Op
             r.add(
                 "encryption",
                 "warn",
-                "encrypted (KEYRING present); pass --key-file to verify the manifest and segments",
+                "encrypted (KEYRING present); pass --key-file, or --config with [encryption] \
+                 key_file, to verify the manifest and segments",
             );
             return r;
         }
         (true, Some(k)) => match stratadb_crypto::Keyring::load(dir, k) {
             Ok(Some(ring)) => {
+                let (status, left) = match crate::plaintext_left(dir) {
+                    Ok(left) if left.is_empty() => ("ok", String::new()),
+                    Ok(left) => ("warn", format!("; {}", crate::plaintext_warning(&left))),
+                    Err(e) => ("warn", format!("; looking for plaintext files: {e}")),
+                };
                 r.add(
                     "encryption",
-                    "ok",
+                    status,
                     format!(
-                        "enabled; key-encryption key {}, data keys {:?}, active {}",
+                        "enabled; key-encryption key {}, data keys {:?}, active {}{left}",
                         ring.kek_id(),
                         ring.dek_ids(),
                         ring.active().0

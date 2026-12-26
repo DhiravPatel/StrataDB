@@ -17,7 +17,10 @@
 
 pub mod bloom;
 mod columns;
+pub mod index_input;
 pub mod ngram;
+mod rows;
+pub mod select;
 pub mod sketch;
 pub mod stats;
 
@@ -27,9 +30,10 @@ use std::path::{Path, PathBuf};
 use stratadb_common::checksum::crc32c;
 use stratadb_common::codec::{Decoder, Encoder};
 use stratadb_common::{failpoint, fsutil, Error, IoResultExt, Result, TenantId};
-use stratadb_schema::{Event, Severity};
+use stratadb_schema::{Event, Severity, Value};
 
 pub use columns::{ColumnData, ColumnId, Encoding, RawValues};
+pub use rows::SegmentRows;
 
 pub const MAGIC: [u8; 8] = *b"STRSEG\r\n";
 /// Segment format written by this build (RFC-0001 v2 compression, RFC-0002 v3
@@ -89,13 +93,54 @@ pub const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
 /// Distinct attribute keys recorded in the footer before giving up (overflow).
 pub const MAX_TRACKED_KEYS: usize = 1024;
 
+/// An event borrowed field by field. The segment writer and the index
+/// builders take rows in this form, so that flush and compaction can hand
+/// over memtable chunks and decoded columns without building an [`Event`]
+/// per row.
+#[derive(Debug, Clone, Copy)]
+pub struct EventRef<'a> {
+    pub event_time: i64,
+    pub ingest_time: i64,
+    pub tenant_id: &'a TenantId,
+    pub service: Option<&'a str>,
+    pub severity: Severity,
+    pub severity_text: Option<&'a str>,
+    pub body: Option<&'a Value>,
+    pub trace_id: Option<&'a str>,
+    pub span_id: Option<&'a str>,
+    pub event_id: Option<&'a str>,
+    pub attributes: &'a BTreeMap<String, Value>,
+    pub resource_attributes: &'a BTreeMap<String, Value>,
+    pub schema_version: u32,
+}
+
+impl<'a> From<&'a Event> for EventRef<'a> {
+    fn from(e: &'a Event) -> Self {
+        Self {
+            event_time: e.event_time,
+            ingest_time: e.ingest_time,
+            tenant_id: &e.tenant_id,
+            service: e.service.as_deref(),
+            severity: e.severity,
+            severity_text: e.severity_text.as_deref(),
+            body: e.body.as_ref(),
+            trace_id: e.trace_id.as_deref(),
+            span_id: e.span_id.as_deref(),
+            event_id: e.event_id.as_deref(),
+            attributes: &e.attributes,
+            resource_attributes: &e.resource_attributes,
+            schema_version: e.schema_version,
+        }
+    }
+}
+
 /// A row to be written: WAL sequence number, index within that WAL record,
 /// and the event.
 #[derive(Debug, Clone, Copy)]
 pub struct RowRef<'a> {
     pub seq: u64,
     pub idx: u32,
-    pub event: &'a Event,
+    pub event: EventRef<'a>,
 }
 
 /// A row read back from a segment.
@@ -220,12 +265,57 @@ impl std::fmt::Debug for WriteThrottle<'_> {
     }
 }
 
-fn key_set(keys: BTreeSet<String>) -> KeySet {
+fn key_set(keys: &[(&str, usize)]) -> KeySet {
     if keys.len() > MAX_TRACKED_KEYS {
         KeySet::Overflow
     } else {
-        KeySet::Exact(keys)
+        KeySet::Exact(keys.iter().map(|(k, _)| (*k).to_owned()).collect())
     }
+}
+
+/// Keys to shred (RFC-0002), sorted: the most frequent ones (ties by name)
+/// among those in at least 1/[`SHRED_MIN_FRACTION_DIV`] of `rows`.
+fn hot_keys<'a>(keys: &[(&'a str, usize)], rows: usize) -> Vec<&'a str> {
+    let mut v: Vec<(&str, usize)> = keys
+        .iter()
+        .filter(|(_, c)| c * SHRED_MIN_FRACTION_DIV >= rows)
+        .copied()
+        .collect();
+    v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    v.truncate(MAX_SHREDDED_PER_SCOPE);
+    let mut hot: Vec<&str> = v.into_iter().map(|(k, _)| k).collect();
+    hot.sort_unstable();
+    hot
+}
+
+/// The keys of one scope, those of them that got their own column
+/// (RFC-0002), and the attribute columns.
+fn attribute_columns<'a>(
+    rows: &[RowRef<'a>],
+    scope: Scope,
+    shred: bool,
+) -> Result<(KeySet, Vec<&'a str>, columns::AttributeColumns)> {
+    let keys = columns::ScopeKeys::collect(rows, scope)?;
+    let hot = match shred {
+        true => hot_keys(keys.counts(), rows.len()),
+        false => Vec::new(),
+    };
+    let columns = columns::encode_attributes(rows, scope, &keys, &hot);
+    Ok((key_set(keys.counts()), hot, columns))
+}
+
+/// Order rows by `(event_time, seq, idx)`; equal rows keep their order.
+fn sort_rows(rows: &mut [RowRef<'_>]) {
+    let key = |r: &RowRef<'_>| (r.event.event_time, r.seq, r.idx);
+    if rows.is_sorted_by_key(key) {
+        return;
+    }
+    // A row is large: sort the keys and move each row once. The stable sort
+    // merges the sorted runs of a rewrite's inputs instead of starting over.
+    let mut order: Vec<_> = rows.iter().enumerate().map(|(i, r)| (key(r), i)).collect();
+    order.sort();
+    let sorted: Vec<RowRef<'_>> = order.iter().map(|(_, i)| rows[*i]).collect();
+    rows.copy_from_slice(&sorted);
 }
 
 fn encode_keyset(e: &mut Encoder, k: &KeySet) {
@@ -494,6 +584,13 @@ pub mod fuzz_hooks {
         columns::decode_column(id, enc, bytes, rows)
     }
 
+    /// Validate a column chunk without decoding it (no CRC check).
+    pub fn check_column(column_id: u16, encoding: u8, bytes: &[u8], rows: usize) -> Result<()> {
+        let id = ColumnId::from_u16(column_id).ok_or_else(|| Error::unsupported("column id"))?;
+        let enc = Encoding::from_u8(encoding).ok_or_else(|| Error::unsupported("encoding"))?;
+        columns::check_column(id, enc, bytes, rows)
+    }
+
     /// Project a `Map`-encoded chunk onto `keys` (no CRC check).
     pub fn project_map_keys(
         bytes: &[u8],
@@ -644,13 +741,14 @@ pub fn write_segment_throttled(
     if rows.is_empty() {
         return Err(Error::internal("refusing to write an empty segment"));
     }
-    if let Some(r) = rows.iter().find(|r| &r.event.tenant_id != tenant) {
+    if let Some(r) = rows.iter().find(|r| r.event.tenant_id != tenant) {
         return Err(Error::internal(format!(
             "segment for tenant {tenant} received a row of tenant {}",
             r.event.tenant_id
         )));
     }
-    rows.sort_by_key(|r| (r.event.event_time, r.seq, r.idx));
+    sort_rows(rows);
+    let rows = &*rows;
 
     let mut body = Encoder::with_capacity(rows.len() * 128);
     body.put_raw(&MAGIC);
@@ -683,39 +781,20 @@ pub fn write_segment_throttled(
             raw_len,
         )
     };
-    // Hot keys per scope (RFC-0002).
-    let hot = |resource: bool| -> BTreeSet<String> {
-        if !opts.shred {
-            return BTreeSet::new();
-        }
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for r in rows.iter() {
-            let m = if resource {
-                &r.event.resource_attributes
-            } else {
-                &r.event.attributes
-            };
-            for k in m.keys() {
-                *counts.entry(k.as_str()).or_insert(0) += 1;
-            }
-        }
-        let mut v: Vec<(&str, usize)> = counts
-            .into_iter()
-            .filter(|(_, c)| c * SHRED_MIN_FRACTION_DIV >= rows.len())
-            .collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        v.into_iter()
-            .take(MAX_SHREDDED_PER_SCOPE)
-            .map(|(k, _)| k.to_owned())
-            .collect()
-    };
-    let (hot_attr, hot_res) = (hot(false), hot(true));
+    let (attribute_keys, hot_attr, mut attr_columns) =
+        attribute_columns(rows, Scope::Attributes, opts.shred)?;
+    let (resource_keys, hot_res, mut res_columns) =
+        attribute_columns(rows, Scope::Resource, opts.shred)?;
 
+    let map_column = |c: &mut columns::AttributeColumns| {
+        let (raw, missing) = std::mem::take(&mut c.map);
+        (Encoding::Map, raw, missing)
+    };
     let mut metas = Vec::new();
     for id in ColumnId::ALL {
         let (encoding, raw, missing) = match id {
-            ColumnId::Attributes => columns::encode_map_excluding(rows, false, &hot_attr),
-            ColumnId::ResourceAttributes => columns::encode_map_excluding(rows, true, &hot_res),
+            ColumnId::Attributes => map_column(&mut attr_columns),
+            ColumnId::ResourceAttributes => map_column(&mut res_columns),
             _ => columns::encode_column(id, rows),
         };
         let (offset, len, crc, compression, raw_len) = put_chunk(&mut body, raw);
@@ -731,13 +810,15 @@ pub fn write_segment_throttled(
         });
     }
     let mut shredded = Vec::new();
-    for (scope, keys) in [(Scope::Attributes, &hot_attr), (Scope::Resource, &hot_res)] {
-        for key in keys {
-            let (raw, missing) = columns::encode_shredded(rows, scope == Scope::Resource, key);
+    for (scope, keys, columns) in [
+        (Scope::Attributes, hot_attr, attr_columns.shredded),
+        (Scope::Resource, hot_res, res_columns.shredded),
+    ] {
+        for (key, (raw, missing)) in keys.into_iter().zip(columns) {
             let (offset, len, crc, compression, raw_len) = put_chunk(&mut body, raw);
             shredded.push(ShreddedColumn {
                 scope,
-                key: key.clone(),
+                key: key.to_owned(),
                 offset,
                 len,
                 crc,
@@ -748,44 +829,40 @@ pub fn write_segment_throttled(
         }
     }
 
-    let mut attr_keys = BTreeSet::new();
-    let mut res_keys = BTreeSet::new();
-    let mut severity_counts = BTreeMap::new();
-    for r in rows.iter() {
-        if attr_keys.len() <= MAX_TRACKED_KEYS {
-            attr_keys.extend(r.event.attributes.keys().cloned());
-        }
-        if res_keys.len() <= MAX_TRACKED_KEYS {
-            res_keys.extend(r.event.resource_attributes.keys().cloned());
-        }
-        *severity_counts
-            .entry(r.event.severity.as_u8())
-            .or_insert(0u64) += 1;
+    let first = &rows[0];
+    let (mut min_event_time, mut max_event_time) = (first.event.event_time, first.event.event_time);
+    let (mut min_seq, mut max_seq) = (first.seq, first.seq);
+    let mut min_schema_version = first.event.schema_version;
+    let mut max_schema_version = min_schema_version;
+    let mut severities = [0u64; 256];
+    for r in rows {
+        min_event_time = min_event_time.min(r.event.event_time);
+        max_event_time = max_event_time.max(r.event.event_time);
+        min_seq = min_seq.min(r.seq);
+        max_seq = max_seq.max(r.seq);
+        min_schema_version = min_schema_version.min(r.event.schema_version);
+        max_schema_version = max_schema_version.max(r.event.schema_version);
+        severities[usize::from(r.event.severity.as_u8())] += 1;
     }
     let footer = Footer {
         segment_id,
         tenant_id: tenant.clone(),
         row_count: rows.len() as u64,
-        min_event_time: rows.iter().map(|r| r.event.event_time).min().unwrap_or(0),
-        max_event_time: rows.iter().map(|r| r.event.event_time).max().unwrap_or(0),
-        min_seq: rows.iter().map(|r| r.seq).min().unwrap_or(0),
-        max_seq: rows.iter().map(|r| r.seq).max().unwrap_or(0),
-        min_schema_version: rows
-            .iter()
-            .map(|r| r.event.schema_version)
-            .min()
-            .unwrap_or(0),
-        max_schema_version: rows
-            .iter()
-            .map(|r| r.event.schema_version)
-            .max()
-            .unwrap_or(0),
+        min_event_time,
+        max_event_time,
+        min_seq,
+        max_seq,
+        min_schema_version,
+        max_schema_version,
         created_ms,
         columns: metas,
         shredded,
-        attribute_keys: key_set(attr_keys),
-        resource_keys: key_set(res_keys),
-        severity_counts,
+        attribute_keys,
+        resource_keys,
+        severity_counts: (0u8..=255)
+            .zip(severities)
+            .filter(|(_, n)| *n > 0)
+            .collect(),
         extensions,
     };
     let fbytes = encode_footer(&footer);
@@ -875,6 +952,48 @@ impl Source {
             }
         }
     }
+}
+
+/// Where a stored chunk is and what it must contain.
+#[derive(Debug, Clone, Copy)]
+struct ChunkRef {
+    offset: u64,
+    len: u64,
+    crc: u32,
+    compression: u8,
+    raw_len: u64,
+}
+
+impl From<&ColumnMeta> for ChunkRef {
+    fn from(c: &ColumnMeta) -> Self {
+        Self {
+            offset: c.offset,
+            len: c.len,
+            crc: c.crc,
+            compression: c.compression,
+            raw_len: c.raw_len,
+        }
+    }
+}
+
+impl From<&ShreddedColumn> for ChunkRef {
+    fn from(c: &ShreddedColumn) -> Self {
+        Self {
+            offset: c.offset,
+            len: c.len,
+            crc: c.crc,
+            compression: c.compression,
+            raw_len: c.raw_len,
+        }
+    }
+}
+
+/// The numbers of one row whose range is narrower than their column's.
+struct RowNumbers {
+    seq: u64,
+    idx: u32,
+    severity: Severity,
+    schema_version: u32,
 }
 
 /// Read access to one segment file. Opening validates header, trailer and
@@ -1027,37 +1146,54 @@ impl SegmentReader {
         matches!(self.file, Source::Sealed(_))
     }
 
+    fn loc(&self) -> String {
+        self.path.display().to_string()
+    }
+
     /// Read one stored chunk, verify its CRC, and decompress it (bounded).
-    fn read_chunk(
-        &self,
-        what: &str,
-        offset: u64,
-        len: u64,
-        crc: u32,
-        comp: u8,
-        raw_len: u64,
-    ) -> Result<Vec<u8>> {
-        let loc = self.path.display().to_string();
-        let len = usize::try_from(len).map_err(|_| Error::corruption(&loc, "chunk too big"))?;
-        let mut buf = self.file.read_vec(offset, len)?;
-        if crc32c(&buf) != crc {
-            return Err(Error::corruption(&loc, format!("{what} checksum mismatch")));
-        }
-        if comp == compression::LZ4 {
-            let raw_len = usize::try_from(raw_len)
-                .map_err(|_| Error::corruption(&loc, "raw length too big"))?;
-            let raw = lz4_flex::block::decompress(&buf, raw_len).map_err(|e| {
-                Error::corruption(&loc, format!("{what}: decompression failed: {e}"))
-            })?;
-            if raw.len() != raw_len {
-                return Err(Error::corruption(
-                    &loc,
-                    format!("{what}: decompressed length mismatch"),
-                ));
-            }
-            buf = raw;
-        }
+    fn read_chunk(&self, what: &str, chunk: ChunkRef) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.read_chunk_into(what, chunk, &mut buf)?;
         Ok(buf)
+    }
+
+    /// [`Self::read_chunk`] into `buf`, whose allocation is reused.
+    fn read_chunk_into(&self, what: &str, chunk: ChunkRef, buf: &mut Vec<u8>) -> Result<()> {
+        let bad = |detail: String| Error::corruption(self.loc(), detail);
+        let len = usize::try_from(chunk.len).map_err(|_| bad("chunk too big".into()))?;
+        let stored = self.file.read_vec(chunk.offset, len)?;
+        if crc32c(&stored) != chunk.crc {
+            return Err(bad(format!("{what} checksum mismatch")));
+        }
+        if chunk.compression != compression::LZ4 {
+            *buf = stored;
+            return Ok(());
+        }
+        let raw_len =
+            usize::try_from(chunk.raw_len).map_err(|_| bad("raw length too big".into()))?;
+        if buf.capacity() < raw_len {
+            *buf = vec![0; raw_len];
+        } else {
+            // Old contents are overwritten below, or the chunk is rejected.
+            buf.resize(raw_len, 0);
+        }
+        let n = lz4_flex::block::decompress_into(&stored, buf)
+            .map_err(|e| bad(format!("{what}: decompression failed: {e}")))?;
+        if n != raw_len {
+            return Err(bad(format!("{what}: decompressed length mismatch")));
+        }
+        Ok(())
+    }
+
+    /// Directory entry of column `id`.
+    fn column_meta(&self, id: ColumnId) -> Result<&ColumnMeta> {
+        self.footer
+            .column(id)
+            .ok_or_else(|| Error::corruption(self.loc(), format!("missing column {id:?}")))
+    }
+
+    fn rows(&self) -> usize {
+        self.footer.row_count as usize
     }
 
     /// Values of one shredded key, or `None` if the key is not shredded here.
@@ -1070,7 +1206,7 @@ impl SegmentReader {
             return Ok(None);
         };
         let what = format!("shredded {key:?}");
-        let buf = self.read_chunk(&what, c.offset, c.len, c.crc, c.compression, c.raw_len)?;
+        let buf = self.read_chunk(&what, c.into())?;
         columns::decode_column(
             ColumnId::Body,
             Encoding::OptValue,
@@ -1091,7 +1227,7 @@ impl SegmentReader {
             return Ok(None);
         };
         let what = format!("shredded {key:?}");
-        let buf = self.read_chunk(&what, c.offset, c.len, c.crc, c.compression, c.raw_len)?;
+        let buf = self.read_chunk(&what, c.into())?;
         columns::index_opt_values(buf, self.footer.row_count as usize)
             .map(Some)
             .map_err(|e| Error::corruption(self.path.display().to_string(), format!("{what}: {e}")))
@@ -1126,10 +1262,7 @@ impl SegmentReader {
                 Scope::Attributes => ColumnId::Attributes,
                 Scope::Resource => ColumnId::ResourceAttributes,
             };
-            let meta = self
-                .footer
-                .column(id)
-                .ok_or_else(|| Error::corruption(&loc, format!("missing column {id:?}")))?;
+            let meta = self.column_meta(id)?;
             if meta.encoding != Encoding::Map {
                 return Err(Error::corruption(
                     &loc,
@@ -1137,14 +1270,7 @@ impl SegmentReader {
                 ));
             }
             let what = format!("column {id:?}");
-            let buf = self.read_chunk(
-                &what,
-                meta.offset,
-                meta.len,
-                meta.crc,
-                meta.compression,
-                meta.raw_len,
-            )?;
+            let buf = self.read_chunk(&what, meta.into())?;
             bytes += meta.len;
             let cols = columns::project_map_keys(&buf, rows, &residual)
                 .map_err(|e| Error::corruption(&loc, format!("{what}: {e}")))?;
@@ -1164,45 +1290,95 @@ impl SegmentReader {
     /// Read, checksum, and decode one column chunk. Attribute map columns are
     /// returned **complete** (shredded keys merged back in).
     pub fn read_column(&self, id: ColumnId) -> Result<ColumnData> {
-        let loc = self.path.display().to_string();
-        let meta = self
-            .footer
-            .column(id)
-            .ok_or_else(|| Error::corruption(&loc, format!("missing column {id:?}")))?;
+        let meta = self.column_meta(id)?;
         let what = format!("column {id:?}");
-        let buf = self.read_chunk(
-            &what,
-            meta.offset,
-            meta.len,
-            meta.crc,
-            meta.compression,
-            meta.raw_len,
-        )?;
-        let data = columns::decode_column(id, meta.encoding, &buf, self.footer.row_count as usize)
-            .map_err(|e| Error::corruption(&loc, format!("{what}: {e}")))?;
+        let buf = self.read_chunk(&what, meta.into())?;
+        let mut keys = Vec::new();
+        for c in self.shredded_in(id) {
+            keys.push((
+                c.key.as_str(),
+                self.read_chunk(&format!("shredded {:?}", c.key), c.into())?,
+            ));
+        }
+        let data = if keys.is_empty() {
+            columns::decode_column(id, meta.encoding, &buf, self.rows())
+        } else {
+            columns::decode_maps_merged(id, meta.encoding, &buf, self.rows(), &keys)
+                .map(|m| ColumnData::Maps(std::sync::Arc::new(m)))
+        };
+        data.map_err(|e| Error::corruption(self.loc(), format!("{what}: {e}")))
+    }
+
+    /// The shredded keys of map column `id` (none for other columns), sorted.
+    fn shredded_in(&self, id: ColumnId) -> Vec<&ShreddedColumn> {
         let scope = match id {
             ColumnId::Attributes => Scope::Attributes,
             ColumnId::ResourceAttributes => Scope::Resource,
-            _ => return Ok(data),
+            _ => return Vec::new(),
         };
-        let mut maps = data.into_maps()?;
-        for c in self.footer.shredded.iter().filter(|c| c.scope == scope) {
-            let vals = self.read_shredded(scope, &c.key)?.unwrap_or_default();
-            for (m, v) in maps.iter_mut().zip(vals) {
-                if let Some(v) = v {
-                    if m.insert(c.key.clone(), v).is_some() {
-                        return Err(Error::corruption(
-                            &loc,
-                            format!("key {:?} both shredded and in the map", c.key),
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(ColumnData::Maps(std::sync::Arc::new(maps)))
+        let mut v: Vec<&ShreddedColumn> = self
+            .footer
+            .shredded
+            .iter()
+            .filter(|c| c.scope == scope)
+            .collect();
+        v.sort_by(|a, b| a.key.cmp(&b.key));
+        v
     }
 
-    /// Materialize every row (all columns). Used by recovery tooling, verify,
+    /// Read and checksum the chunks behind column `id` and check that they
+    /// decode, without keeping any value: fails exactly when
+    /// [`Self::read_column`] does. `buf` is scratch space.
+    fn check_column(&self, id: ColumnId, buf: &mut Vec<u8>) -> Result<()> {
+        let meta = self.column_meta(id)?;
+        let what = format!("column {id:?}");
+        self.read_chunk_into(&what, meta.into(), buf)?;
+        let in_chunk = |what: &str, e: Error| Error::corruption(self.loc(), format!("{what}: {e}"));
+        let shredded = self.shredded_in(id);
+        if shredded.is_empty() {
+            return columns::check_column(id, meta.encoding, buf, self.rows())
+                .map_err(|e| in_chunk(&what, e));
+        }
+        let keys: Vec<&str> = shredded.iter().map(|c| c.key.as_str()).collect();
+        // A shredded key may be in the map chunk too, if not in the same row.
+        let in_map = columns::check_maps(id, meta.encoding, buf, self.rows(), &keys)
+            .map_err(|e| in_chunk(&what, e))?;
+        for (i, c) in shredded.into_iter().enumerate() {
+            let what = format!("shredded {:?}", c.key);
+            self.read_chunk_into(&what, c.into(), buf)?;
+            let at: Vec<usize> = in_map
+                .iter()
+                .filter(|(key, _)| *key == i)
+                .map(|(_, row)| *row)
+                .collect();
+            if columns::check_opt_values(buf, self.rows(), &at).map_err(|e| in_chunk(&what, e))? {
+                return Err(in_chunk(&what, columns::stored_twice(&c.key)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Range-check the numbers of row `i`, as decoded from their columns.
+    #[inline]
+    fn row_numbers(
+        &self,
+        i: usize,
+        seq: i64,
+        idx: i64,
+        severity: u8,
+        schema_version: i64,
+    ) -> Result<RowNumbers> {
+        let bad = |what: &str| Error::corruption(self.loc(), what);
+        Ok(RowNumbers {
+            severity: Severity::from_u8(severity)
+                .ok_or_else(|| bad(&format!("invalid severity at row {i}")))?,
+            seq: u64::try_from(seq).map_err(|_| bad("negative seq"))?,
+            idx: u32::try_from(idx).map_err(|_| bad("bad idx"))?,
+            schema_version: u32::try_from(schema_version).map_err(|_| bad("bad schema version"))?,
+        })
+    }
+
+    /// Materialize every row (all columns). Used by recovery tooling,
     /// compaction and the v0 query path.
     pub fn read_rows(&self) -> Result<Vec<StoredRow>> {
         let n = self.footer.row_count as usize;
@@ -1222,7 +1398,6 @@ impl SegmentReader {
         let body = take(ColumnId::Body)?.into_values()?;
         let attrs = take(ColumnId::Attributes)?.into_maps()?;
         let res = take(ColumnId::ResourceAttributes)?.into_maps()?;
-        let loc = || self.path.display().to_string();
         let mut out = Vec::with_capacity(n);
         let mut service = service.into_iter();
         let mut sev_text = sev_text.into_iter();
@@ -1233,18 +1408,17 @@ impl SegmentReader {
         let mut attrs = attrs.into_iter();
         let mut res = res.into_iter();
         for i in 0..n {
-            let sev = Severity::from_u8(severity[i])
-                .ok_or_else(|| Error::corruption(loc(), format!("invalid severity at row {i}")))?;
-            let missing = || Error::corruption(loc(), "column shorter than row_count");
+            let num = self.row_numbers(i, seq[i], idx[i], severity[i], schema[i])?;
+            let missing = || Error::corruption(self.loc(), "column shorter than row_count");
             out.push(StoredRow {
-                seq: u64::try_from(seq[i]).map_err(|_| Error::corruption(loc(), "negative seq"))?,
-                idx: u32::try_from(idx[i]).map_err(|_| Error::corruption(loc(), "bad idx"))?,
+                seq: num.seq,
+                idx: num.idx,
                 event: Event {
                     event_time: event_time[i],
                     ingest_time: ingest_time[i],
                     tenant_id: self.footer.tenant_id.clone(),
                     service: service.next().ok_or_else(missing)?,
-                    severity: sev,
+                    severity: num.severity,
                     severity_text: sev_text.next().ok_or_else(missing)?,
                     body: body.next().ok_or_else(missing)?,
                     trace_id: trace.next().ok_or_else(missing)?,
@@ -1252,8 +1426,7 @@ impl SegmentReader {
                     event_id: event_id.next().ok_or_else(missing)?,
                     attributes: attrs.next().ok_or_else(missing)?,
                     resource_attributes: res.next().ok_or_else(missing)?,
-                    schema_version: u32::try_from(schema[i])
-                        .map_err(|_| Error::corruption(loc(), "bad schema version"))?,
+                    schema_version: num.schema_version,
                 },
             });
         }
@@ -1261,11 +1434,38 @@ impl SegmentReader {
     }
 
     /// Full integrity verification: every chunk checksum, every decode, and
-    /// footer statistics recomputed from data.
+    /// footer statistics recomputed from data. Fails exactly when
+    /// [`Self::read_rows`] would, or when its rows contradict the footer or
+    /// are out of order; but only the values compared here are materialized.
     pub fn verify(&self) -> Result<()> {
-        let rows = self.read_rows()?;
-        let loc = self.path.display().to_string();
+        let loc = self.loc();
         let f = &self.footer;
+        let ints = |id| self.read_column(id)?.into_ints();
+        // Chunks are read, and rows checked, in the order of `read_rows`.
+        let mut buf = Vec::new();
+        let event_time = ints(ColumnId::EventTime)?;
+        self.check_column(ColumnId::IngestTime, &mut buf)?;
+        let seq = ints(ColumnId::Seq)?;
+        let idx = ints(ColumnId::Idx)?;
+        let schema = ints(ColumnId::SchemaVersion)?;
+        let severity = self.read_column(ColumnId::Severity)?.into_u8s()?;
+        for id in [
+            ColumnId::Service,
+            ColumnId::SeverityText,
+            ColumnId::TraceId,
+            ColumnId::SpanId,
+            ColumnId::EventId,
+            ColumnId::Body,
+            ColumnId::Attributes,
+            ColumnId::ResourceAttributes,
+        ] {
+            self.check_column(id, &mut buf)?;
+        }
+        let mut rows = Vec::with_capacity(self.rows());
+        for i in 0..self.rows() {
+            let n = self.row_numbers(i, seq[i], idx[i], severity[i], schema[i])?;
+            rows.push((event_time[i], n.seq, n.idx));
+        }
         let bad = |what: &str| {
             Err(Error::corruption(
                 &loc,
@@ -1275,20 +1475,17 @@ impl SegmentReader {
         if rows.len() as u64 != f.row_count {
             return bad("row_count");
         }
-        let min_t = rows.iter().map(|r| r.event.event_time).min().unwrap_or(0);
-        let max_t = rows.iter().map(|r| r.event.event_time).max().unwrap_or(0);
+        let min_t = rows.iter().map(|r| r.0).min().unwrap_or(0);
+        let max_t = rows.iter().map(|r| r.0).max().unwrap_or(0);
         if min_t != f.min_event_time || max_t != f.max_event_time {
             return bad("time bounds");
         }
-        let min_s = rows.iter().map(|r| r.seq).min().unwrap_or(0);
-        let max_s = rows.iter().map(|r| r.seq).max().unwrap_or(0);
+        let min_s = rows.iter().map(|r| r.1).min().unwrap_or(0);
+        let max_s = rows.iter().map(|r| r.1).max().unwrap_or(0);
         if min_s != f.min_seq || max_s != f.max_seq {
             return bad("sequence bounds");
         }
-        if !rows.windows(2).all(|w| {
-            (w[0].event.event_time, w[0].seq, w[0].idx)
-                < (w[1].event.event_time, w[1].seq, w[1].idx)
-        }) {
+        if !rows.windows(2).all(|w| w[0] < w[1]) {
             return Err(Error::corruption(
                 &loc,
                 "rows not strictly sorted by (event_time, seq, idx)",
@@ -1300,3 +1497,5 @@ impl SegmentReader {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod writer_tests;

@@ -19,3 +19,31 @@ Verification: `strata-server audit-verify --data-dir D` recomputes the chain.
 Limits: tamper-evident, not tamper-proof (a writer can rewrite the whole
 file; tail truncation is only detectable against an externally recorded
 latest seq/hash). Ship the log off-host for stronger guarantees. No rotation yet.
+
+## Update 2026-12-25: bounded, non-blocking security events
+Every failed login used to append and fsync its record on an async network
+thread, before the failed-login limiter was applied, so an unauthenticated
+client could grow the log without limit and stall the network threads.
+
+- **Limiter first.** Failed logins within the limit (50 per second, all
+  clients together) get an `auth_failure` record each. The rest, answered
+  429, are counted: about once a second one `auth_failure_suppressed` record
+  gives `count`, `from` and `to`.
+- **Denials** (`permission_denied`) get the same limit for their records;
+  the answer stays 403. Those over it are counted per token and permission
+  in `permission_denied_suppressed` (up to 1024 pairs; then per event only).
+- **No disk wait on network threads.** The server writes through one
+  `Auditor`. Security events are queued in memory (at most 1024; further
+  ones are counted) and appended in batches, one fsync per batch, by one job
+  at a time on the `sx-blk` pool. A failed write is undone (the file gets
+  its old length back, so the chain stays intact and nothing is written
+  twice) and retried every second.
+- **Administrative actions** still wait for their own record and are refused
+  (503) if it is not durable, or if the pool has no room for the write. It
+  is written after every security event accepted before it.
+- **Shutdown** writes everything queued and counted before `server_stop`.
+
+Cost: a 401 or 403 is sent before its record is durable. A crash can lose
+up to about a second of events and counts; more if the log could not be
+written. The record layout and the hash chain are unchanged. An attacker can
+still add about 50 records per second, and the log is still not rotated.

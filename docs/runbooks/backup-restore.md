@@ -8,6 +8,11 @@
 Copy the backup to a **different failure domain** (another disk/host). A
 backup on the same disk does not protect against disk loss.
 
+A backup is assembled in `<name>.tmp` and renamed when complete. If the process
+is killed on the way, that directory stays: it is not listed as a backup, and
+`strata doctor --config` names it. Run the backup again with the same name to
+replace it, or delete it when no backup is running.
+
 ## Verify (do this regularly)
 `strata backup verify /backups/2026-11-21` — checks every SHA-256, segment
 checksum, and manifest reference. Non-zero exit = do not rely on it.

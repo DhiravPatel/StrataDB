@@ -1,18 +1,29 @@
 // Client for the studio's JSON API. State-changing requests carry the CSRF
 // header; a studio 401 (session expired) raises an app-wide event.
 
+import { parse, plain } from './json.js';
+
+/** StrataDB puts the kind of an error in front of the message too: "not_found: no such query". */
+function withoutKind(body) {
+  const { error, message } = body || {};
+  const kind = `${error}: `;
+  return typeof message === 'string' && message.startsWith(kind) ? { ...body, message: message.slice(kind.length) } : body || {};
+}
+
 export class ApiError extends Error {
-  constructor(status, body) {
-    super((body && body.message) || `HTTP ${status}`);
-    this.name = (body && (body.code || body.error)) || 'error';
+  constructor(status, answer) {
+    const body = withoutKind(answer);
+    super(body.message || `HTTP ${status}`);
+    this.name = body.code || body.error || 'error';
     this.status = status;
-    this.body = body || {};
+    this.body = body;
   }
 }
 
 const CSRF = { 'X-Strata-Studio': '1' };
 
-export async function request(method, path, body, { signal } = {}) {
+/** read: how the text of an answer becomes data. */
+export async function request(method, path, body, { signal, read = JSON.parse } = {}) {
   const headers = { Accept: 'application/json' };
   const init = { method, headers, credentials: 'same-origin', signal, cache: 'no-store' };
   if (method !== 'GET' && method !== 'HEAD') {
@@ -30,9 +41,11 @@ export async function request(method, path, body, { signal } = {}) {
     throw new ApiError(0, { error: 'unavailable', message: 'Cannot reach the studio backend. Is strata-studio still running?', source: 'studio' });
   }
   let data = null;
+  let readable = true;
   const text = await resp.text();
   if (text) {
-    try { data = JSON.parse(text); } catch { data = { error: 'internal', message: text.slice(0, 500) }; }
+    try { data = read(text); readable = data !== null && typeof data === 'object'; } catch { readable = false; }
+    if (!readable) data = { error: 'internal', message: text.slice(0, 500) };
   }
   if (!resp.ok) {
     if (resp.status === 401 && data && data.source === 'studio') {
@@ -40,6 +53,7 @@ export async function request(method, path, body, { signal } = {}) {
     }
     throw new ApiError(resp.status, data);
   }
+  if (!readable) throw new ApiError(502, { error: 'bad_gateway', message: 'The server sent an answer that the studio cannot read.', source: 'studio' });
   return data;
 }
 
@@ -57,6 +71,12 @@ export const studio = {
   testUnsaved: c => request('POST', '/api/connection-test', c),
 };
 
+/** An answer whose rows keep every digit of their numbers (js/json.js). */
+function exactRows(text) {
+  const { rows, ...rest } = parse(text);
+  return { ...plain(rest), rows };
+}
+
 export function server(name) {
   const base = `/api/servers/${enc(name)}`;
   return {
@@ -67,6 +87,8 @@ export function server(name) {
     schema: () => request('GET', `${base}/schema`),
     queries: () => request('GET', `${base}/queries`),
     query: (body, opts) => request('POST', `${base}/query`, body, opts),
+    /** For rows that are shown or saved, not computed with. */
+    queryExact: (body, opts) => request('POST', `${base}/query`, body, { ...opts, read: exactRows }),
     queryStatus: id => request('GET', `${base}/query/${enc(id)}`),
     cancel: id => request('DELETE', `${base}/query/${enc(id)}`),
     metrics: () => request('GET', `${base}/metrics`),

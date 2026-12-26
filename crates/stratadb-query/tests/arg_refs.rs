@@ -96,7 +96,7 @@ fn engine(dir: &std::path::Path) -> Engine {
             .unwrap();
         e.flush().unwrap();
     }
-    // Memtable rows: plain (not dictionary) string columns.
+    // Memtable rows: shared column vectors.
     e.write_batch(&tenant(), (6000..7000).map(event).collect())
         .unwrap();
     e

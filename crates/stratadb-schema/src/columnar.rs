@@ -16,14 +16,15 @@
 //! is bounded by [`DecodeLimits`] and the input size, and requires the input
 //! to be fully consumed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use stratadb_common::codec::{Decoder, Encoder};
+use stratadb_common::codec::{Decoder, MAX_VARINT_LEN};
 use stratadb_common::{Error, Result, TenantId};
 
-use crate::codec::{decode_map, decode_value, encode_map, encode_value, DecodeLimits};
-use crate::column::EventColumns;
+use crate::codec::{decode_map, decode_value, tag, DecodeLimits};
+use crate::column::{EventColumns, StrColumn};
 use crate::event::{Event, Severity};
+use crate::value::Value;
 
 /// Encoding version (first byte).
 pub const VERSION: u8 = 1;
@@ -49,133 +50,430 @@ pub fn encode_batch(events: &[Event]) -> Result<Vec<u8>> {
 /// [`encode_batch`] with an explicit compression threshold (tests,
 /// benchmarks).
 pub fn encode_batch_with(events: &[Event], compress_threshold: usize) -> Result<Vec<u8>> {
+    encode_sized(events, compress_threshold).map(|(bytes, _)| bytes)
+}
+
+/// [`encode_batch`], and the sum of the events' [`Event::approx_size`]: the
+/// encoder visits every value anyway, so sizing costs no second walk over
+/// the maps.
+pub fn encode_batch_sized(events: &[Event]) -> Result<(Vec<u8>, usize)> {
+    encode_sized(events, COMPRESS_THRESHOLD)
+}
+
+fn encode_sized(events: &[Event], compress_threshold: usize) -> Result<(Vec<u8>, usize)> {
     let first = events
         .first()
         .ok_or_else(|| Error::invalid_input("columnar batch needs at least one event"))?;
-    if events.iter().any(|e| e.tenant_id != first.tenant_id) {
+    let tenant = first.tenant_id.as_str();
+    if events.iter().any(|e| !same(e.tenant_id.as_str(), tenant)) {
         return Err(Error::invalid_input(
             "a columnar batch holds events of one tenant",
         ));
     }
-    let mut b = Encoder::with_capacity(events.len() * 128);
-    b.put_str(first.tenant_id.as_str());
+    let mut size = events.len() * (std::mem::size_of::<Event>() + tenant.len());
+    let mut b = Out::with_capacity(events.len() * 256);
+    b.str(tenant);
     let mut prev = 0i64;
     for e in events {
-        b.put_ivarint(e.event_time.wrapping_sub(prev));
+        b.ivarint(e.event_time.wrapping_sub(prev));
         prev = e.event_time;
     }
     prev = 0;
     for e in events {
-        b.put_ivarint(e.ingest_time.wrapping_sub(prev));
+        b.ivarint(e.ingest_time.wrapping_sub(prev));
         prev = e.ingest_time;
     }
-    for e in events {
-        b.put_u8(e.severity.as_u8());
+    for (d, e) in b.take(events.len()).iter_mut().zip(events) {
+        *d = e.severity.as_u8();
     }
     for e in events {
-        b.put_uvarint(u64::from(e.schema_version));
+        b.uvarint(u64::from(e.schema_version));
     }
-    put_dict(&mut b, events, |e| e.service.as_deref());
-    put_dict(&mut b, events, |e| e.severity_text.as_deref());
-    for f in [
-        (|e: &Event| e.trace_id.as_deref()) as fn(&Event) -> Option<&str>,
-        |e| e.span_id.as_deref(),
-        |e| e.event_id.as_deref(),
-    ] {
-        for e in events {
-            match f(e) {
-                None => b.put_uvarint(0),
-                Some(s) => {
-                    b.put_uvarint(s.len() as u64 + 1);
-                    b.put_raw(s.as_bytes());
-                }
-            }
-        }
-    }
+    size += put_dict(&mut b, events, |e| e.service.as_deref());
+    size += put_dict(&mut b, events, |e| e.severity_text.as_deref());
+    size += put_strs(&mut b, events, |e| e.trace_id.as_deref());
+    size += put_strs(&mut b, events, |e| e.span_id.as_deref());
+    size += put_strs(&mut b, events, |e| e.event_id.as_deref());
     for e in events {
         match &e.body {
-            None => b.put_u8(0),
+            None => b.u8(0),
             Some(v) => {
-                b.put_u8(1);
-                encode_value(&mut b, v);
+                b.u8(1);
+                size += b.value(v);
             }
         }
     }
     for e in events {
-        encode_map(&mut b, &e.attributes);
+        size += b.map(&e.attributes);
     }
     for e in events {
-        encode_map(&mut b, &e.resource_attributes);
+        size += b.map(&e.resource_attributes);
     }
-    let body = b.into_inner();
+    let body = b.written();
 
-    let mut out = Encoder::with_capacity(body.len() / 2 + 16);
-    out.put_u8(VERSION);
-    let compressed = (body.len() >= compress_threshold)
-        .then(|| lz4_flex::block::compress(&body))
-        .filter(|c| c.len() < body.len());
-    out.put_u8(if compressed.is_some() { FLAG_LZ4 } else { 0 });
-    out.put_uvarint(events.len() as u64);
-    match compressed {
-        Some(c) => {
-            out.put_uvarint(body.len() as u64);
-            out.put_raw(&c);
+    let header = |flags, room| {
+        let mut out = Out::with_capacity(2 + 2 * MAX_VARINT_LEN + room);
+        out.u8(VERSION);
+        out.u8(flags);
+        out.uvarint(events.len() as u64);
+        out
+    };
+    if body.len() >= compress_threshold {
+        // Compressed straight behind the header, so the output is not copied.
+        let room = lz4_flex::block::get_maximum_output_size(body.len());
+        let mut out = header(FLAG_LZ4, room);
+        out.uvarint(body.len() as u64);
+        out.buf.resize(out.at + room, 0);
+        let n = lz4_flex::block::compress_into(body, &mut out.buf[out.at..])
+            .map_err(|e| Error::internal(format!("LZ4: {e}")))?;
+        if n < body.len() {
+            out.at += n;
+            return Ok((out.finish(), size));
         }
-        None => out.put_raw(&body),
     }
-    Ok(out.into_inner())
+    let mut out = header(0, body.len());
+    out.raw(body);
+    Ok((out.finish(), size))
+}
+
+/// Whether two strings are equal; short ones (service names, tenants) are
+/// compared inline.
+#[inline]
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        0..=3 => a.iter().zip(b).all(|(x, y)| x == y),
+        4..=7 => a.first_chunk::<4>() == b.first_chunk() && a.last_chunk::<4>() == b.last_chunk(),
+        8..=16 => a.first_chunk::<8>() == b.first_chunk() && a.last_chunk::<8>() == b.last_chunk(),
+        _ => a == b,
+    }
+}
+
+/// Copy `src` into `dst` (equal lengths). Keys and most values are a few
+/// bytes long: up to 32 bytes are copied as two (overlapping) fixed-size
+/// blocks instead of through a `memcpy` call.
+#[inline]
+fn copy(dst: &mut [u8], src: &[u8]) {
+    #[inline]
+    fn ends<const N: usize>(dst: &mut [u8], src: &[u8]) {
+        if let (Some(a), Some(b)) = (src.first_chunk::<N>(), src.last_chunk::<N>()) {
+            if let Some(d) = dst.first_chunk_mut::<N>() {
+                *d = *a;
+            }
+            if let Some(d) = dst.last_chunk_mut::<N>() {
+                *d = *b;
+            }
+        }
+    }
+    match src.len() {
+        0..=3 => dst.iter_mut().zip(src).for_each(|(d, s)| *d = *s),
+        4..=7 => ends::<4>(dst, src),
+        8..=16 => ends::<8>(dst, src),
+        17..=32 => ends::<16>(dst, src),
+        _ => dst.copy_from_slice(src),
+    }
+}
+
+/// The batch being encoded: `buf[..at]` is written, the rest is zeroed room.
+/// Room is zeroed a few KiB at a time, just before it is written.
+/// Writes the same bytes as [`Encoder`](stratadb_common::codec::Encoder) and
+/// the value codec, but checks for room once per value rather than once per
+/// byte run. The value writers return the value's `approx_size`.
+struct Out {
+    buf: Vec<u8>,
+    at: usize,
+}
+
+/// Longest string whose length prefix is one byte.
+const SHORT: usize = 0x7f;
+
+/// Bytes zeroed at once.
+const ROOM: usize = 4096;
+
+impl Out {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(n),
+            at: 0,
+        }
+    }
+
+    fn written(&self) -> &[u8] {
+        &self.buf[..self.at]
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.buf.truncate(self.at);
+        self.buf
+    }
+
+    /// The next `n` bytes to write, already counted as written.
+    #[inline]
+    fn take(&mut self, n: usize) -> &mut [u8] {
+        let from = self.at;
+        self.at += n;
+        if self.at > self.buf.len() {
+            self.grow();
+        }
+        &mut self.buf[from..from + n]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        self.buf.reserve(self.at - self.buf.len());
+        let room = self.buf.capacity().min(self.buf.len() + ROOM);
+        self.buf.resize(self.at.max(room), 0);
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.take(1)[0] = v;
+    }
+
+    #[inline]
+    fn raw(&mut self, b: &[u8]) {
+        copy(self.take(b.len()), b);
+    }
+
+    #[inline]
+    fn uvarint(&mut self, mut v: u64) {
+        if v < 0x80 {
+            return self.u8(v as u8);
+        }
+        let from = self.at;
+        let mut n = 0;
+        for d in self.take(MAX_VARINT_LEN) {
+            n += 1;
+            *d = v as u8 & 0x7f;
+            v >>= 7;
+            if v == 0 {
+                break;
+            }
+            *d |= 0x80;
+        }
+        self.at = from + n;
+    }
+
+    #[inline]
+    fn ivarint(&mut self, v: i64) {
+        self.uvarint(((v << 1) ^ (v >> 63)) as u64);
+    }
+
+    #[inline]
+    fn str(&mut self, s: &str) {
+        if s.len() <= SHORT {
+            let d = self.take(1 + s.len());
+            d[0] = s.len() as u8;
+            copy(&mut d[1..], s.as_bytes());
+        } else {
+            self.bytes(s.as_bytes());
+        }
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.uvarint(b.len() as u64);
+        self.raw(b);
+    }
+
+    fn value(&mut self, v: &Value) -> usize {
+        std::mem::size_of::<Value>()
+            + match v {
+                Value::String(s) => {
+                    if s.len() <= SHORT {
+                        let d = self.take(2 + s.len());
+                        d[0] = tag::STRING;
+                        d[1] = s.len() as u8;
+                        copy(&mut d[2..], s.as_bytes());
+                    } else {
+                        self.u8(tag::STRING);
+                        self.bytes(s.as_bytes());
+                    }
+                    s.len()
+                }
+                Value::Int(i) => {
+                    self.u8(tag::INT);
+                    self.ivarint(*i);
+                    0
+                }
+                Value::Float(f) => {
+                    let d = self.take(9);
+                    d[0] = tag::FLOAT;
+                    d[1..].copy_from_slice(&f.to_bits().to_le_bytes());
+                    0
+                }
+                Value::Null => {
+                    self.u8(tag::NULL);
+                    0
+                }
+                Value::Bool(b) => {
+                    self.u8(if *b { tag::TRUE } else { tag::FALSE });
+                    0
+                }
+                Value::UInt(u) => {
+                    self.u8(tag::UINT);
+                    self.uvarint(*u);
+                    0
+                }
+                Value::Timestamp(t) => {
+                    self.u8(tag::TIMESTAMP);
+                    self.ivarint(*t);
+                    0
+                }
+                Value::Bytes(b) => {
+                    self.u8(tag::BYTES);
+                    self.bytes(b);
+                    b.len()
+                }
+                Value::List(items) => {
+                    self.u8(tag::LIST);
+                    self.uvarint(items.len() as u64);
+                    items.iter().map(|v| self.value(v)).sum()
+                }
+                Value::Map(m) => {
+                    self.u8(tag::MAP);
+                    self.map(m)
+                }
+            }
+    }
+
+    fn map(&mut self, m: &BTreeMap<String, Value>) -> usize {
+        self.uvarint(m.len() as u64);
+        let mut size = 0;
+        for (k, v) in m {
+            self.str(k);
+            size += k.len() + 32 + self.value(v);
+        }
+        size
+    }
+}
+
+/// Optional strings, one per row: 0 = missing, else the length + 1 and the
+/// bytes. Returns their total length.
+fn put_strs(b: &mut Out, events: &[Event], f: impl Fn(&Event) -> Option<&str>) -> usize {
+    let mut total = 0;
+    for e in events {
+        match f(e) {
+            None => b.u8(0),
+            Some(s) => {
+                b.uvarint(s.len() as u64 + 1);
+                b.raw(s.as_bytes());
+                total += s.len();
+            }
+        }
+    }
+    total
 }
 
 /// Dictionary column: distinct values in first-seen order, then one code per
-/// row (0 = missing, k = dictionary entry k - 1).
-fn put_dict(b: &mut Encoder, events: &[Event], f: impl Fn(&Event) -> Option<&str>) {
-    // Log batches repeat values and have few distinct ones: check the
-    // previous row's value, then scan a small dictionary; hash only when it
-    // grows past `SMALL`.
+/// row (0 = missing, k = dictionary entry k - 1). Returns the total length
+/// of the rows' values.
+fn put_dict(b: &mut Out, events: &[Event], f: impl Fn(&Event) -> Option<&str>) -> usize {
+    let mut dict = Dictionary::default();
+    let mut total = 0;
+    let codes: Vec<u32> = events
+        .iter()
+        .map(|e| {
+            f(e).map_or(0, |s| {
+                total += s.len();
+                dict.code(s)
+            })
+        })
+        .collect();
+    b.uvarint(dict.values.len() as u64);
+    for s in &dict.values {
+        b.str(s);
+    }
+    if dict.values.len() <= SHORT {
+        for (d, c) in b.take(codes.len()).iter_mut().zip(&codes) {
+            *d = *c as u8;
+        }
+    } else {
+        for c in codes {
+            b.uvarint(u64::from(c));
+        }
+    }
+    total
+}
+
+/// Distinct strings in first-seen order; [`Dictionary::code`] numbers them
+/// from 1. A batch has at most `u32::MAX` rows, so codes fit.
+struct Dictionary<'a> {
+    values: Vec<&'a str>,
+    /// Log batches have few distinct values and repeat them: the code last
+    /// seen for a cheap hash of the string, checked first.
+    recent: [u32; 128],
+    /// All codes, once there are more than [`Self::SMALL`] values to scan.
+    codes: HashMap<&'a str, u32>,
+}
+
+impl Default for Dictionary<'_> {
+    fn default() -> Self {
+        Self {
+            values: Vec::new(),
+            recent: [0; 128],
+            codes: HashMap::new(),
+        }
+    }
+}
+
+impl<'a> Dictionary<'a> {
     const SMALL: usize = 16;
-    let mut dict: Vec<&str> = Vec::new();
-    let mut codes: HashMap<&str, u64> = HashMap::new();
-    let mut per_row = Vec::with_capacity(events.len());
-    let mut last: Option<(&str, u64)> = None;
-    for e in events {
-        let code = match f(e) {
-            None => 0,
-            Some(s) => match last {
-                Some((l, c)) if l == s => c,
-                _ => {
-                    let c = if dict.len() <= SMALL {
-                        match dict.iter().position(|d| *d == s) {
-                            Some(i) => i as u64 + 1,
-                            None => {
-                                dict.push(s);
-                                if dict.len() > SMALL {
-                                    codes.extend(
-                                        dict.iter().enumerate().map(|(i, d)| (*d, i as u64 + 1)),
-                                    );
-                                }
-                                dict.len() as u64
-                            }
-                        }
-                    } else {
-                        *codes.entry(s).or_insert_with(|| {
-                            dict.push(s);
-                            dict.len() as u64
-                        })
-                    };
-                    last = Some((s, c));
-                    c
-                }
-            },
-        };
-        per_row.push(code);
+
+    #[inline]
+    fn code(&mut self, s: &'a str) -> u32 {
+        let b = s.as_bytes();
+        let ends = b.len() as u32
+            | u32::from(b.first().copied().unwrap_or(0)) << 8
+            | u32::from(b.last().copied().unwrap_or(0)) << 16;
+        let slot = (ends.wrapping_mul(0x9E37_79B1) >> 25) as usize;
+        let c = self.recent[slot];
+        if c != 0 && same(self.values[c as usize - 1], s) {
+            return c;
+        }
+        let c = self.find_or_add(s);
+        self.recent[slot] = c;
+        c
     }
-    b.put_uvarint(dict.len() as u64);
-    for s in &dict {
-        b.put_str(s);
+
+    fn find_or_add(&mut self, s: &'a str) -> u32 {
+        if self.values.len() <= Self::SMALL {
+            if let Some(i) = self.values.iter().position(|d| same(d, s)) {
+                return i as u32 + 1;
+            }
+            self.values.push(s);
+            if self.values.len() > Self::SMALL {
+                self.codes = (1..).zip(&self.values).map(|(c, d)| (*d, c)).collect();
+            }
+            return self.values.len() as u32;
+        }
+        *self.codes.entry(s).or_insert_with(|| {
+            self.values.push(s);
+            self.values.len() as u32
+        })
     }
-    for c in per_row {
-        b.put_uvarint(c);
+}
+
+/// Most distinct values [`dictionary`] encodes.
+const MAX_SHARED_DICT: usize = 64;
+
+/// `values` as a dictionary-encoded column, when they repeat few distinct
+/// values (services, severity texts): predicates and group keys are then
+/// evaluated once per distinct value. `None` when a plain column is better.
+pub fn dictionary<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Option<StrColumn> {
+    let mut dict = Dictionary::default();
+    let mut codes = Vec::with_capacity(values.size_hint().0);
+    for v in values {
+        codes.push(v.map_or(0, |s| dict.code(s)));
+        if dict.values.len() > MAX_SHARED_DICT {
+            return None;
+        }
     }
+    let values = dict.values.into_iter().map(str::to_owned).collect();
+    StrColumn::from_dict(values, codes).ok()
 }
 
 /// Decode a batch encoded by [`encode_batch`] into rows; the input must be
@@ -362,9 +660,143 @@ fn get_dict(b: &mut Decoder<'_>, n: usize, lim: &DecodeLimits) -> Result<Vec<Opt
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::Value;
+    use crate::codec::{encode_map, encode_value};
     use proptest::prelude::*;
-    use std::collections::BTreeMap;
+    use stratadb_common::codec::Encoder;
+
+    /// The encoder as first released (record types 3 and 4 were written by
+    /// it): the bytes the current one must reproduce.
+    fn reference_encode(events: &[Event], compress_threshold: usize) -> Result<Vec<u8>> {
+        let first = events
+            .first()
+            .ok_or_else(|| Error::invalid_input("columnar batch needs at least one event"))?;
+        if events.iter().any(|e| e.tenant_id != first.tenant_id) {
+            return Err(Error::invalid_input(
+                "a columnar batch holds events of one tenant",
+            ));
+        }
+        let mut b = Encoder::with_capacity(events.len() * 128);
+        b.put_str(first.tenant_id.as_str());
+        let mut prev = 0i64;
+        for e in events {
+            b.put_ivarint(e.event_time.wrapping_sub(prev));
+            prev = e.event_time;
+        }
+        prev = 0;
+        for e in events {
+            b.put_ivarint(e.ingest_time.wrapping_sub(prev));
+            prev = e.ingest_time;
+        }
+        for e in events {
+            b.put_u8(e.severity.as_u8());
+        }
+        for e in events {
+            b.put_uvarint(u64::from(e.schema_version));
+        }
+        put_dict(&mut b, events, |e| e.service.as_deref());
+        put_dict(&mut b, events, |e| e.severity_text.as_deref());
+        for f in [
+            (|e: &Event| e.trace_id.as_deref()) as fn(&Event) -> Option<&str>,
+            |e| e.span_id.as_deref(),
+            |e| e.event_id.as_deref(),
+        ] {
+            for e in events {
+                match f(e) {
+                    None => b.put_uvarint(0),
+                    Some(s) => {
+                        b.put_uvarint(s.len() as u64 + 1);
+                        b.put_raw(s.as_bytes());
+                    }
+                }
+            }
+        }
+        for e in events {
+            match &e.body {
+                None => b.put_u8(0),
+                Some(v) => {
+                    b.put_u8(1);
+                    encode_value(&mut b, v);
+                }
+            }
+        }
+        for e in events {
+            encode_map(&mut b, &e.attributes);
+        }
+        for e in events {
+            encode_map(&mut b, &e.resource_attributes);
+        }
+        let body = b.into_inner();
+
+        let mut out = Encoder::with_capacity(body.len() / 2 + 16);
+        out.put_u8(VERSION);
+        let compressed = (body.len() >= compress_threshold)
+            .then(|| lz4_flex::block::compress(&body))
+            .filter(|c| c.len() < body.len());
+        out.put_u8(if compressed.is_some() { FLAG_LZ4 } else { 0 });
+        out.put_uvarint(events.len() as u64);
+        match compressed {
+            Some(c) => {
+                out.put_uvarint(body.len() as u64);
+                out.put_raw(&c);
+            }
+            None => out.put_raw(&body),
+        }
+        Ok(out.into_inner())
+    }
+
+    /// Dictionary column: distinct values in first-seen order, then one code per
+    /// row (0 = missing, k = dictionary entry k - 1).
+    fn put_dict(b: &mut Encoder, events: &[Event], f: impl Fn(&Event) -> Option<&str>) {
+        // Log batches repeat values and have few distinct ones: check the
+        // previous row's value, then scan a small dictionary; hash only when it
+        // grows past `SMALL`.
+        const SMALL: usize = 16;
+        let mut dict: Vec<&str> = Vec::new();
+        let mut codes: HashMap<&str, u64> = HashMap::new();
+        let mut per_row = Vec::with_capacity(events.len());
+        let mut last: Option<(&str, u64)> = None;
+        for e in events {
+            let code = match f(e) {
+                None => 0,
+                Some(s) => match last {
+                    Some((l, c)) if l == s => c,
+                    _ => {
+                        let c = if dict.len() <= SMALL {
+                            match dict.iter().position(|d| *d == s) {
+                                Some(i) => i as u64 + 1,
+                                None => {
+                                    dict.push(s);
+                                    if dict.len() > SMALL {
+                                        codes.extend(
+                                            dict.iter()
+                                                .enumerate()
+                                                .map(|(i, d)| (*d, i as u64 + 1)),
+                                        );
+                                    }
+                                    dict.len() as u64
+                                }
+                            }
+                        } else {
+                            *codes.entry(s).or_insert_with(|| {
+                                dict.push(s);
+                                dict.len() as u64
+                            })
+                        };
+                        last = Some((s, c));
+                        c
+                    }
+                },
+            };
+            per_row.push(code);
+        }
+        b.put_uvarint(dict.len() as u64);
+        for s in &dict {
+            b.put_str(s);
+        }
+        for c in per_row {
+            b.put_uvarint(c);
+        }
+    }
 
     fn arb_value() -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
@@ -419,6 +851,66 @@ mod tests {
             for threshold in [usize::MAX, 0] {
                 let bytes = encode_batch_with(&evs, threshold).unwrap();
                 prop_assert_eq!(&decode_batch(&bytes, &lim).unwrap(), &evs);
+            }
+        }
+
+        /// The WAL bytes never change, and the size reported along the way
+        /// is the memtable's charge.
+        #[test]
+        fn encoding_equals_the_reference(
+            mut evs in proptest::collection::vec(arb_event(), 1..12),
+            // Across the inline copy sizes, the one-byte length prefix and
+            // the encoder's room.
+            lens in proptest::collection::vec(prop_oneof![0usize..300, 3000usize..9000], 1..12),
+        ) {
+            for (e, n) in evs.iter_mut().zip(lens) {
+                let s: String = ('a'..='z').cycle().take(n).collect();
+                e.span_id = Some(s.clone());
+                e.attributes.insert(s.clone(), Value::Bytes(s.clone().into_bytes()));
+                e.attributes.insert("long".into(), Value::String(s));
+            }
+            for threshold in [usize::MAX, 0, 4096] {
+                let (bytes, size) = encode_sized(&evs, threshold).unwrap();
+                prop_assert_eq!(&bytes, &reference_encode(&evs, threshold).unwrap());
+                prop_assert_eq!(size, evs.iter().map(Event::approx_size).sum::<usize>());
+            }
+        }
+
+        #[test]
+        fn inline_compare_and_copy_equal_the_library(
+            a in proptest::collection::vec(any::<u8>(), 0..70),
+            b in "[ab]{0,20}",
+            c in "[ab]{0,20}",
+        ) {
+            let mut d = vec![0; a.len()];
+            copy(&mut d, &a);
+            prop_assert_eq!(&d, &a);
+            prop_assert_eq!(same(&b, &c), b == c);
+            prop_assert!(same(&b, &b.clone()));
+            for i in 0..b.len() {
+                let mut x = b.clone().into_bytes();
+                x[i] = b'c';
+                prop_assert!(!same(&b, std::str::from_utf8(&x).unwrap()));
+            }
+        }
+
+        #[test]
+        fn dictionaries_hold_the_values(vals in proptest::collection::vec(proptest::option::of("[a-d]{0,3}"), 0..300)) {
+            let distinct: std::collections::BTreeSet<_> = vals.iter().flatten().collect();
+            match dictionary(vals.iter().map(Option::as_deref)) {
+                Some(c) => {
+                    prop_assert!(distinct.len() <= MAX_SHARED_DICT);
+                    prop_assert_eq!(c.to_options(), vals.clone());
+                    // Every entry is used and distinct, in first-seen order.
+                    let (dict, codes) = c.dict().unwrap();
+                    prop_assert_eq!(dict.len(), distinct.len());
+                    let mut next = 1;
+                    for &c in codes {
+                        prop_assert!(c <= next);
+                        next += u32::from(c == next);
+                    }
+                }
+                None => prop_assert!(distinct.len() > MAX_SHARED_DICT),
             }
         }
 
@@ -510,7 +1002,8 @@ mod tests {
 
     #[test]
     fn dictionaries_of_any_size_round_trip() {
-        for distinct in [1, 2, 16, 17, 40, 1000] {
+        // 128 distinct values are the first with codes of two bytes.
+        for distinct in [1, 2, 16, 17, 40, 127, 128, 129, 1000] {
             let mut evs = events(1000);
             for (i, e) in evs.iter_mut().enumerate() {
                 e.service = (i % 7 != 0).then(|| format!("svc-{}", (i * 31) % distinct));
@@ -521,7 +1014,23 @@ mod tests {
                 evs,
                 "{distinct}"
             );
+            assert_eq!(b, reference_encode(&evs, COMPRESS_THRESHOLD).unwrap());
         }
+    }
+
+    #[test]
+    fn incompressible_batches_stay_plain() {
+        let mut evs = events(2);
+        let mut x = 1u64;
+        let noise = std::iter::repeat_with(|| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 56) as u8
+        });
+        evs[0].body = Some(Value::Bytes(noise.take(COMPRESS_THRESHOLD * 2).collect()));
+        let b = encode_batch(&evs).unwrap();
+        assert_eq!(b[1], 0, "compression would not make it smaller");
+        assert_eq!(b, reference_encode(&evs, COMPRESS_THRESHOLD).unwrap());
+        assert_eq!(decode_batch(&b, &DecodeLimits::default()).unwrap(), evs);
     }
 
     #[test]

@@ -116,7 +116,8 @@ ADR-0023). Pages follow the total order `ORDER BY keys…, then commit order
 (seq, idx)`; without `ORDER BY`, commit order. Pages never overlap; every row
 visible to the first page is returned exactly once (unless retention removes it
 meanwhile); rows committed after the first page are excluded; `LIMIT` caps the
-total across pages. Aggregates and `EXPLAIN` cannot be paginated. A cursor is
+total across pages. Aggregates and `EXPLAIN` cannot be paginated (over HTTP a
+`page_size` is ignored for them). A cursor is
 valid only with the same tenant and query text (surrounding whitespace ignored).
 
 ## Parallel execution
@@ -130,13 +131,16 @@ set of segments). Budgets apply to the whole query.
 ## Budgets (QueryOptions)
 Timeout (default 30 s) → `timeout`; cancellation → `cancelled`; rows scanned
 (100 M), result rows (100 k; add `LIMIT`), memory (256 MiB embedded; the
-server uses `[memory] max_query_memory_bytes`) → `resource_exhausted`. No
+server uses `[memory] max_query_memory_bytes`) → `resource_exhausted`, not
+retryable, because the same query would meet the same limit again. No
 partial results are returned in v0.
 
 Memory counts the result rows and aggregation groups held, plus the column
 batch being scanned. The batch is reserved before it is read, from the
 source's metadata. A query is also limited by its tenant's
-`query_memory_bytes` quota and by the server's query pool (ADR-0030).
+`query_memory_bytes` quota and by the server's query pool (ADR-0030). Those
+are shared, so a refusal there is retryable, unless the query by itself is over
+the limit.
 
 ## EXPLAIN
 `EXPLAIN` plans without scanning: columns read, time range, required keys,
@@ -144,3 +148,8 @@ severity set, segments pruned per reason. `EXPLAIN ANALYZE` executes and adds
 rows scanned/matched, segment bytes read, peak memory estimate, and elapsed
 time. Pruning never changes results (property-tested against an unpruned run
 and an independent reference evaluator).
+
+When a source is read in stages (ADR-0063), `EXPLAIN` adds the line
+`read in stages: ...`: filter columns first, then the rest for the rows that are
+left. `EXPLAIN ANALYZE` adds `Late materialization: N of M row(s) read in full`.
+Results are the same either way.

@@ -56,6 +56,16 @@ class Conformance(unittest.TestCase):
         self.assertNotIn(TOKEN, repr(self.c))
         self.assertFalse(self.c.cancel_query("not-running"))
 
+    def test_a_result_over_the_row_limit_is_not_retried(self):
+        self.c.ingest([{"service": "many", "body": "x"} for _ in range(3)])
+        attempts = []
+        c = Client(URL, TOKEN, base_backoff=0.001, max_backoff=0.002, on_attempt=lambda *a: attempts.append(a[2]))
+        with self.assertRaises(ServerError) as e:
+            c.query("SELECT body FROM logs WHERE service = 'many'", max_rows=2)
+        self.assertEqual((e.exception.status, e.exception.kind, e.exception.retryable),
+                         (429, "resource_exhausted", False))
+        self.assertEqual(attempts, [429])
+
     def test_transport_retries_are_bounded(self):
         c = Client("http://127.0.0.1:9", "t", max_retries=2, base_backoff=0.001, max_backoff=0.002, timeout=1)
         with self.assertRaises(RetriesExhausted) as e:

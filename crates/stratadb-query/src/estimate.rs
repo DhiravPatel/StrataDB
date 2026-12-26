@@ -133,14 +133,8 @@ pub fn dampened_and(sels: &mut [f64]) -> f64 {
 
 fn flatten<'e>(e: &'e Expr, and: bool, out: &mut Vec<&'e Expr>) {
     match e {
-        Expr::And(l, r) if and => {
-            flatten(l, and, out);
-            flatten(r, and, out);
-        }
-        Expr::Or(l, r) if !and => {
-            flatten(l, and, out);
-            flatten(r, and, out);
-        }
+        Expr::And(v) if and => v.iter().for_each(|x| flatten(x, and, out)),
+        Expr::Or(v) if !and => v.iter().for_each(|x| flatten(x, and, out)),
         other => out.push(other),
     }
 }
@@ -162,10 +156,7 @@ impl TableNdv {
     fn of(filter: &Expr, views: &[View<'_>]) -> Self {
         fn fields(e: &Expr, out: &mut std::collections::BTreeSet<StatField>) {
             match e {
-                Expr::And(l, r) | Expr::Or(l, r) => {
-                    fields(l, out);
-                    fields(r, out);
-                }
+                Expr::And(v) | Expr::Or(v) => v.iter().for_each(|x| fields(x, out)),
                 Expr::Not(x) => fields(x, out),
                 Expr::InList { expr, .. } => {
                     if let Expr::Column(c) = expr.as_ref() {

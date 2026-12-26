@@ -18,7 +18,7 @@ Durability semantics: [durability.md](durability.md). Data directory layout:
   MANIFEST                  authoritative segment list + WAL boundary
   wal/wal-<base_seq:020>.log
   segments/<tenant>/seg-<id:020>.sseg
-  quarantine/               unreferenced segments moved aside (never auto-deleted)
+  quarantine/               unreferenced segments and discarded WAL tails (never auto-deleted)
 ```
 Files are created `0600`, directories `0700`. Symlinks in data directories are ignored.
 All integers are little-endian. All checksums are CRC-32C (Castagnoli).

@@ -130,6 +130,7 @@ fn the_row_bound_holds_and_a_failing_sink_stops_the_scan() {
     };
     let err = execute(&snap, "SELECT body FROM logs", &o).unwrap_err();
     assert!(err.to_string().contains("more than 10000 rows"), "{err}");
+    assert!(!err.is_retryable());
     let sent: usize = blocks.lock().unwrap().iter().map(Vec::len).sum();
     assert!(sent <= 10_000, "{sent}");
     // The sink fails on the first block (the client went away): the query

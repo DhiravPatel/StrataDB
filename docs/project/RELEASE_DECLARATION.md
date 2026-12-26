@@ -12,17 +12,21 @@ and where the archived benchmark artifacts are.
 | Highest level whose mechanisms exist | L0 (measurement system: harness, manifests, ledger, open-loop load and regression detection exist), *not achieved* |
 | Why L0 is not achieved | L0 must pass on HW-REF-1. No HW-REF-1 runner exists, CI has no dedicated runner (STRATA-SYS-19-006), and "all VIII.1 stage metrics exported" is partial (no schema-resolution or partition-routing stages, because those stages do not exist yet) |
 | Hardware used for all published numbers | HW-REF-7: shared developer laptop, Apple M4, 10 cores, macOS |
-| Correctness, durability and isolation tests | `scripts/check.sh`: all passing, none skipped (see IMPLEMENTATION_STATUS.md for the count) |
-| Archived artifacts | `benchmarks/reports/` (raw JSON next to every report); P0 runs: `benchmarks/reports/2026-11-26-p0-measurement-system/` |
+| Correctness, durability and isolation tests | all passing in the nightly run of 2026-12-25 on Linux; the 39 ignored tests are measurements (29), writers of golden files and fuzz seeds (8) and checks that need a Linux cgroup (2) |
+| Archived artifacts | `benchmarks/reports/`. 18 of the 42 reports have no raw data committed: all from 2026-11-28 on, and 2026-11-27-string-kernels. P0 runs: `benchmarks/reports/2026-11-26-p0-measurement-system/` |
 
 ### Unmet targets
 Every VIII.1 numeric budget is unverified, because the budgets are defined
 for HW-REF-1. The HW-REF-7 measurements in
 `benchmarks/reports/2026-11-26-p0-measurement-system.md` are informational.
 On the INSERT path they show:
-- `wal_encode` is above its HW-REF-1 budget: the row-oriented event codec,
-  where the spec expects a columnar WAL payload (STRATA-SYS-07-002).
+- `wal_encode` is above its HW-REF-1 budget. That run used the row-oriented
+  event codec; the WAL has written the columnar payload the spec expects since
+  v3 (STRATA-SYS-07-002, ADR-0031).
 - `group_commit_wait` is dominated by the laptop's fsync latency.
+
+Its query times do not describe the server: the run had vectorized filters and
+key projection off (docs/benchmarks/harness.md, Correction).
 
 Requirement-level status, with the gaps and reasons, is in
 `docs/project/PERF_INVENTORY.md`.

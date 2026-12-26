@@ -11,6 +11,9 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
       `0700` directory; a looser mode is tightened on load.
     - Tokens are masked (`token_set`) in every response and in `Debug`
       output, never logged, and never put in URLs.
+    - A saved token stays with its server: changing the address, or
+      weakening or replacing the certificate check of an `https` server,
+      needs the token again. The edit form says so as soon as it applies.
     - URLs are normalized. Credentials, paths and queries in URLs are
       refused. A CA file can be set per connection, and TLS verification can
       be turned off per connection.
@@ -50,53 +53,38 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
   - **CLI:** `serve`; `connection add|list|remove|test`. Secrets are never
     taken from flags.
 - **UI:** vanilla ES modules, embedded, with no build step and no external
-  resources. The workbench follows the layout of desktop database admin
-  tools (ADR-0060).
-  - **Menu bar:** File, Object, Tools and Help, keyboard-navigable, with
-    submenus.
-  - **Object Explorer:**
-    - **Tree:** servers with a status dot › Databases › default › Tables
-      (`logs`, `system.query_log`) › Columns, Attribute keys and Resource
-      attribute keys (from `GET /schema`); Login Roles (from `whoami`);
-      Retention; Backups (the list); Query Log; Administration.
-    - **Interaction:** the ARIA tree keyboard model, per-kind context
-      menus (right-click or Shift+F10), and a toolbar.
-    - **Layout:** a resizable splitter whose width is kept.
-  - **Browser tabs** that follow the selection: Dashboard (or Welcome),
-    Properties (property grids), SQL (highlighted StrataQL with Open in
-    Query Tool), Statistics (bounded queries: row counts, time range,
-    column presence and approximate distinct values), Dependencies and
-    Dependents.
-  - **Query Tool** (tab `default/<tenant>@<server>`, Alt+Shift+Q):
-    - **Toolbar:** Open/Save File, Execute (F5), Explain (F7), Explain
-      Analyze (Shift+F7), Stop (Esc), a rows-per-page picker, Download
-      (CSV with F8, or JSON), Clear, work class and timeout.
-    - **Upper pane:** Query (an editor with a line-number gutter) and Query
-      History.
-    - **Lower pane:** Data Output (typed column headers from the schema or
-      the values, row numbers, cell navigation and copy, a value viewer, a
-      pager), Messages and Explain.
-    - **Status bar:** total rows, state, duration and Ln/Col.
-    - **Unchanged behaviour:** query ids and cancel, paging with the
-      aggregate fallback, refusals with a countdown, and history in
-      localStorage.
-  - **Dashboard:** six line graphs (Server queries, Queries per second,
-    Events in, Rows out, Storage I/O, Query latency), then Server
-    activity tabs: Sessions (the tenant's active queries, each
-    cancellable), Workload, Memory (with the cache pool and pressure),
-    Storage (with the compaction write limit), Snapshots and Threads.
-  - **Admin:** compaction, backup (explains when backups are not
-    configured) and retention view/set/clear. Each action is confirmed in a
-    `<dialog>`; a destructive retention needs the number of days typed.
-  - **Query log browser:** filters on window, status, fingerprint, text and
-    minimum duration; a top-fingerprints-by-CPU view; entry details; "open
-    in Query Tool".
-  - **Quality:** light and dark themes in the same palette as desktop
-    admin tools; a responsive layout; keyboard access (menus, tree,
-    tabs, splitters, grid cells, dialogs); empty, loading and error
-    states. It was checked in Chrome against a live server: the tree,
-    panels, context menus, Query Tool, dashboard under load and both
-    themes, with no console errors.
+  resources. It follows pgAdmin 4 in layout, wording, look and shortcuts
+  ([ADR-0062](../adr/0062-studio-pgadmin-parity.md), which also lists the
+  deliberate differences).
+  - **Shell:** app bar, workspaces, one dock for all tabs (close, reorder,
+    split, maximise, reset), breadcrumbs, Quick Search, and preferences with
+    a shortcut editor. Themes: system, light, dark and high contrast.
+  - **Object Explorer:** servers with their databases, tables, columns and
+    attribute keys (from `GET /schema`), the login role (from `whoami`),
+    retention, backups, the query log and administration; an object filter,
+    Search Objects, and menus per object. Keyboard model of an ARIA tree.
+  - **Panels** that follow the selection: Dashboard, Properties, SQL,
+    Statistics, Dependencies, Dependents and Processes.
+  - **Dashboard:** Activity, State, Configuration, Logs and System. It polls
+    only while it is on screen.
+  - **Query Tool:** scripts, query at the cursor, completion, find and
+    replace, formatting, macros, files, history, several tabs that survive a
+    reload, and cancelling on the server.
+  - **Data Output:** pages, ranges, selection, copy options, sorting of the
+    shown page, filters by selection, a value viewer, the Graph Visualiser,
+    and saving the whole result as CSV or JSON. Numbers keep all their
+    digits.
+  - **Explain:** diagram, analysis, statistics and text.
+  - **Dialogs:** Register and Properties of servers (with a connection test),
+    Backup, Export Data, Maintenance (compaction), Retention. A destructive
+    retention needs the number of days typed.
+  - **Query Log:** filters on window, status, fingerprint, text and minimum
+    duration; the most expensive queries by CPU time; details.
+  - **How it was checked:** by scripts in headless Chromium on macOS against
+    live servers, in light and dark, at 1440, 1280 and 1024 px, with values
+    compared to the answers of the API, hostile data, failing servers,
+    expired sessions and forced colours. These scripts are not in the
+    repository.
 - **Tests:** `cargo test -p stratadb-studio`:
   - **Unit tests:** config, registry, auth/CSRF/host, metrics parser and
     summary, error mapping.
@@ -104,7 +92,8 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
     StrataDB server (with the query log enabled) and the studio, both on
     ephemeral ports. They cover:
     - the registry: masking, persistence across restarts, 0600/0700 modes,
-      edits keeping the token;
+      edits keeping the token, and edits refused without it (nothing is
+      saved, and the new address is never called);
     - connection probes;
     - queries: pagination, EXPLAIN, errors, studio-side validation, a bad
       token, an unreachable server;
@@ -116,19 +105,28 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
       backups disabled, retention);
     - auth: login, cookies, logout and throttling;
     - CSRF and `Host` checks, body limits;
+    - numbers beyond 2^53 arriving in the browser as the server wrote them;
     - UI assets: headers, CSP, no inline script, module imports resolving,
-      no external origins.
+      no external origins, and no `JSON.parse` on answers of a server (it
+      rounds large integers).
 
 ## Known limitations
 - **No JS unit tests:** the repository has no JS toolchain. The UI is
   checked through Rust tests (assets, headers, imports, and the SQL it
-  generates) and by hand against a local `strata-server`.
-- **Fixed schema:** columns are hard-coded from the StrataQL grammar. Only
-  the query log's attributes are known; `logs` attribute keys are not
-  discoverable (see the schema request below).
-- **Token permissions:** they are probed without side effects for `query`,
-  `cluster.read` and `retention.manage` only. `cluster.admin` and
-  `backup.create` show up only when used (see the whoami request below).
+  generates) and with browser scripts outside the repository.
+- **Browsers:** only Chromium on macOS was tried. Firefox, Safari, other
+  operating systems, a real screen reader, touch and zoom were not.
+- **Field borders** are as light as in the reference and miss the contrast
+  that WCAG 1.4.11 asks for; the high contrast theme has strong ones.
+- **Attribute keys:** the number at a key counts all rows of the segments
+  that hold it, so it is an upper bound. At most 500 keys per scope are
+  listed, from flushed segments only.
+- **Connection test:** it probes `query`, `cluster.read` and
+  `retention.manage` without side effects. `cluster.admin` and
+  `backup.create` show once the server is connected (`whoami`).
+- **Work in progress is not listed by the server:** the Processes panel knows
+  only what this page started, and a reload empties it. Backups and
+  compactions cannot be stopped.
 - **One tenant per connection:** a connection is one token, so one tenant.
   Studio users are not separated: anyone who can log in to the studio can
   use every saved connection. There is no per-user registry and no roles.
@@ -143,8 +141,11 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
   aggregates and answer `"paginated": false`, so those queries run once.
   Older servers reject it with 400; the studio then retries without it, and
   the failed first attempt appears in `system.query_log`.
-- **Export** covers the rows fetched so far, not the whole result. Page
-  through, or raise the page size, to export more.
+- **Saving a result** covers at most 50,000 rows, the most that the grid
+  holds. Export Data... of a table writes up to its row limit, with at most
+  5 minutes for each page of 2,000 rows.
+- **Cancelling a large sort** can take seconds after the server has accepted
+  it; the status bar then says that the cancellation was requested.
 - **Lifetime-only metrics:** the dashboard rates come from the studio's own
   previous scrape, so a new dashboard shows rates only after the second
   refresh, and several studios each keep their own baseline.
@@ -154,9 +155,7 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
 ## Server changes requested
 **Status: all five are implemented** in `strata-server` (ADR-0042, tests in
 `apps/stratadb-server/tests/studio_api.rs`, documented in
-`docs/api/http.md`). The schema endpoint lists keys from flushed segments
-only. Adopting `whoami` and `schema` in the UI, instead of probing and the
-hard-coded column list, is the next studio task.
+`docs/api/http.md`), and the UI uses them.
 
 The original requests are kept below for reference.
 

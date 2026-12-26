@@ -22,6 +22,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "macros", "time"] }
+# Connection limits (`net::serve`): `axum::serve` sets no header timeout. Both
+# already axum dependencies.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 subtle = "2.6"

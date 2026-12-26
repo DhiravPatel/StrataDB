@@ -24,7 +24,14 @@ pub const FILE_MODE: u32 = 0o600;
 pub const DIR_MODE: u32 = 0o700;
 
 /// Fsync a directory so that entries created, renamed, or removed in it are durable.
+/// The empty path is the current directory: it is what [`Path::parent`]
+/// returns for a bare relative name.
 pub fn fsync_dir(dir: &Path) -> Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     #[cfg(feature = "simfs")]
     crate::simfs::dir_sync(dir, false);
     let f = File::open(dir).ctx(|| format!("opening directory {} for fsync", dir.display()))?;
@@ -75,16 +82,15 @@ pub fn create_dir_durable(dir: &Path) -> Result<()> {
         }
     }
     if let Some(parent) = dir.parent() {
-        if !parent.as_os_str().is_empty() {
-            fsync_dir(parent)?;
-        }
+        fsync_dir(parent)?;
     }
     Ok(())
 }
 
-/// Path of the temporary sibling used by [`atomic_write`].
+/// Path of the temporary sibling used by [`atomic_write`]. A trailing slash is
+/// dropped: `dir/.tmp` would be inside `dir`, not beside it.
 pub fn tmp_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
+    let mut s = path.components().as_path().as_os_str().to_owned();
     s.push(".tmp");
     PathBuf::from(s)
 }
@@ -207,5 +213,7 @@ mod tests {
     fn fsync_dir_works_on_this_platform() {
         let dir = tempfile::tempdir().unwrap();
         fsync_dir(dir.path()).unwrap();
+        // The parent of a bare relative name.
+        fsync_dir(Path::new("name").parent().unwrap()).unwrap();
     }
 }

@@ -19,15 +19,17 @@ availability of ingestion and queries.
 | Path traversal via tenant/segment names | Tenant alphabet `[A-Za-z0-9_-]`; segment paths derived, never read from manifest; symlinks ignored (implemented, tested) |
 | Malicious/corrupt persisted bytes | CRC-32C everywhere; bounded decoders that never panic or over-allocate (implemented, property-tested); fuzzing pending |
 | Silent data loss from corruption | Fail-closed recovery; quarantine instead of delete (implemented, tested) |
-| Malicious queries (CPU/memory) | Parser length/depth/IN limits; timeouts, cancellation, row/result/memory budgets; LIKE without regex backtracking blowup (implemented, tested) |
+| Malicious queries (CPU/memory/stack) | Parser length/depth/IN limits, which also keep every accepted query within half a thread's stack; timeouts, cancellation, row/result/memory budgets; LIKE without regex backtracking blowup (implemented, tested) |
 | Oversized events/batches | Validation limits; WAL record size limit (implemented); HTTP body limits (pending server) |
 | Unauthenticated access | Bearer API tokens on every data endpoint; no default credentials; health/ready/version reveal no data (implemented, tested) |
 | Token theft from disk | Only SHA-256 verifiers stored, file 0600; constant-time compare (implemented, tested) |
 | Network interception | TLS 1.2/1.3 via rustls; non-loopback bind requires TLS or an explicit insecure flag (implemented, tested) |
 | Slow-handshake DoS | handshake timeout 10 s, ≤ 256 concurrent handshakes (implemented) |
+| Slow or silent clients | Open connections capped; limits on the time for a request head (75 s), a request body (120 s) and a client that takes no response data (30 s); disconnects cancel their queries (implemented, tested). No per-client connection limit |
 | Repudiation / forged audit records | hash-chained audit log, fail-closed for admin actions (implemented, tested); tamper-evident only |
 | Disk exhaustion | free-space reserve pauses writes with retryable 429; compaction/backup check space first (implemented, tested) |
 | Credential stuffing | Global failed-auth limiter → 429 (implemented; per-client limiting pending) |
+| Audit log flooding by failed logins | At most 50 records/s plus one count per second; written off the network threads (implemented, tested; ADR-0022). No rotation yet |
 | Information leakage via errors | Corruption/I/O/internal errors replaced by a generic message; details logged server-side (implemented) |
 | Request floods | Body cap 8 MiB, ingest/query semaphores → 429 (implemented, tested) |
 | Credential leakage in logs | Tokens are never logged; plaintext printed only once at creation; `AppState` Debug omits token data |

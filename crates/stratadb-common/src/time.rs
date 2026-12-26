@@ -65,12 +65,17 @@ fn bad(s: &str, why: &str) -> Error {
     Error::invalid_input(format!("invalid RFC 3339 timestamp {s:?}: {why}"))
 }
 
+/// Value of 1..=9 ASCII digits.
 fn digits(b: &[u8], s: &str) -> Result<u32> {
-    if b.is_empty() || !b.iter().all(u8::is_ascii_digit) {
-        return Err(bad(s, "expected digits"));
+    let mut v = 0;
+    for c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(bad(s, "expected digits"));
+        }
+        v = v * 10 + u32::from(d);
     }
-    Ok(b.iter()
-        .fold(0u32, |acc, &c| acc * 10 + u32::from(c - b'0')))
+    Ok(v)
 }
 
 /// Parse an RFC 3339 timestamp (e.g. `2026-11-20T10:30:00.123Z`) into Unix nanoseconds.
@@ -212,6 +217,9 @@ mod tests {
             "2026-11-20T10:30:00.Z",
             "2026-11-20T10:30:00.1234567890Z",
             "2026-11-20T10:30:00+5:30",
+            // The bytes next to the digits.
+            "2026-11-20T10:30:0:Z",
+            "2026-11-20T10:30:0/Z",
             "9999-12-31T00:00:00Z",
             "２０２６-11-20T10:30:00Z",
         ] {

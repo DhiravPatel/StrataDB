@@ -14,10 +14,12 @@
 //! - **Boost.** The server raises the rate ([`MergeThrottle::set_boost`])
 //!   while foreground load is low (no queries running or queued, and no
 //!   ingest in the last interval), by [`IDLE_BOOST`].
-//! - **Bypass.** A throttled write stops waiting when a flush waits for the
-//!   manifest lock that the rewrite holds, or when the engine closes. The
-//!   rest of the file is written at full speed, so a throttled compaction
-//!   never delays a flush or shutdown longer than an unthrottled one did.
+//! - **Bypass.** A throttled write stops waiting when an automatic flush is
+//!   due (it runs on the thread that is busy with the rewrite), when a flush
+//!   or other caller waits for the manifest lock that the rewrite holds, or
+//!   when the engine closes. The rest of the file is written at full speed,
+//!   so pacing never delays a flush or shutdown; the rewrite itself still
+//!   does, for as long as an unthrottled one would.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +46,7 @@ pub const IDLE_BOOST: f64 = 4.0;
 /// Why a throttled write stopped waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bypass {
+    /// A flush is due, or a caller waits for the manifest lock.
     ForegroundWaiting,
     Closing,
 }

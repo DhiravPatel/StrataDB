@@ -514,9 +514,9 @@ mod parquet_tests {
                 "resource_attributes"
             ]
         );
-        let ts = format!("{:?}", schema.column(0).logical_type());
+        let ts = format!("{:?}", schema.column(0).logical_type_ref());
         assert!(ts.contains("Timestamp") && ts.contains("NANOS"), "{ts}");
-        assert!(format!("{:?}", schema.column(9).logical_type()).contains("Json"));
+        assert!(format!("{:?}", schema.column(9).logical_type_ref()).contains("Json"));
 
         // Import into B; NDJSON exports of A and B are identical.
         let o = strata(&["ingest", "--data-dir", &db, "--tenant", "t", "--file", &pq]);

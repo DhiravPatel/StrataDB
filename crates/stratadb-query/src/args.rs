@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 
 use stratadb_common::{Error, Result};
 use stratadb_schema::column::{ColumnData, ColumnId, Scope, StrColumn};
+use stratadb_schema::text::TextColumn;
 use stratadb_schema::{Severity, Value};
 use stratadb_storage::scan::{str_hash, value_hash};
 
@@ -138,6 +139,8 @@ pub(crate) enum ArgSrc<'b> {
         hashes: Vec<Option<u64>>,
     },
     Strs(&'b StrColumn),
+    /// A string column or attribute key held as text.
+    Text(&'b TextColumn),
     /// Severity codes; the value is the severity's name.
     Severity(&'b [u8]),
     Values(&'b [Datum]),
@@ -162,6 +165,7 @@ impl<'b> ArgSrc<'b> {
                 ),
             },
             ArgSrc::Strs(v) => v.get(i).map_or(ArgRef::Missing, ArgRef::Str),
+            ArgSrc::Text(v) => v.get(i).map_or(ArgRef::Missing, ArgRef::Str),
             ArgSrc::Severity(v) => {
                 ArgRef::Str(Severity::from_u8(v[i]).unwrap_or_default().as_str())
             }
@@ -190,6 +194,7 @@ impl<'b> ArgSrc<'b> {
         Ok(match self {
             ArgSrc::Dict { codes, .. } => codes[i] != 0,
             ArgSrc::Strs(v) => v.get(i).is_some(),
+            ArgSrc::Text(v) => v.get(i).is_some(),
             ArgSrc::Severity(_) => true,
             ArgSrc::Values(v) => countable(v[i].as_ref()),
             ArgSrc::Map(m, k) => countable(m[i].get(*k)),
@@ -225,6 +230,7 @@ impl<'b> ArgSrc<'b> {
                 }
             }
             ArgSrc::Strs(v) => v.get(i).map(str_hash),
+            ArgSrc::Text(v) => v.get(i).map(str_hash),
             ArgSrc::Severity(v) => Some(str_hash(
                 Severity::from_u8(v[i]).unwrap_or_default().as_str(),
             )),
@@ -252,6 +258,9 @@ impl<'a> Batch<'a> {
             _ => None,
         };
         if let Some(id) = str_col {
+            if let Some(t) = self.text.cols.get(id) {
+                return Ok(ArgSrc::Text(t));
+            }
             return match self.col(id)? {
                 ColumnData::Strs(v) => Ok(match v.dict() {
                     Some((dict, codes)) => ArgSrc::Dict {
@@ -275,7 +284,9 @@ impl<'a> Batch<'a> {
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
                 };
-                if let Some(col) = self.shredded.get(scope, k) {
+                if let Some(t) = self.text.keys.get(scope, k) {
+                    ArgSrc::Text(t)
+                } else if let Some(col) = self.shredded.get(scope, k) {
                     ArgSrc::Values(col)
                 } else if self.raw.get(scope, k).is_some() {
                     // Encoded values: decoding is what evaluation does.
@@ -287,9 +298,12 @@ impl<'a> Batch<'a> {
                     }
                 }
             }
-            ColumnRef::Body => match self.col(ColumnId::Body)? {
-                ColumnData::Values(v) => ArgSrc::Values(v),
-                _ => return Err(Error::internal("expected value column")),
+            ColumnRef::Body => match self.text.cols.get(ColumnId::Body) {
+                Some(t) => ArgSrc::Text(t),
+                None => match self.col(ColumnId::Body)? {
+                    ColumnData::Values(v) => ArgSrc::Values(v),
+                    _ => return Err(Error::internal("expected value column")),
+                },
             },
             ColumnRef::Severity => match self.col(ColumnId::Severity)? {
                 ColumnData::U8s(v) => ArgSrc::Severity(v),
@@ -374,9 +388,10 @@ mod tests {
         Batch {
             len: n,
             tenant: t,
-            cols,
+            cols: cols.into_iter().collect(),
             shredded,
             raw: Default::default(),
+            text: Default::default(),
         }
     }
 

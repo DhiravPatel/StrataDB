@@ -67,7 +67,7 @@ fn build() -> StatsSet {
         .map(|(i, e)| RowRef {
             seq: 1,
             idx: i as u32,
-            event: e,
+            event: e.into(),
         })
         .collect();
     StatsSet::build(&rows)

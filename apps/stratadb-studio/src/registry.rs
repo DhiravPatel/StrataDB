@@ -7,7 +7,9 @@
 //!   (created `0600`), `fsync`, `rename` over the old one, `fsync` the
 //!   directory. A crash leaves either the old or the new registry;
 //! - tokens are never returned by [`Registry::list`] (only `token_set`), never
-//!   logged ([`Connection`]'s `Debug` masks them) and never put in URLs.
+//!   logged ([`Connection`]'s `Debug` masks them) and never put in URLs;
+//! - a saved token stays with the server it was entered for: a change that
+//!   could show it to another party needs the token again.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -81,7 +83,10 @@ impl From<&Connection> for ConnectionView {
 }
 
 /// A change to an existing connection; `None` fields are kept. A new token
-/// can be set but the old one is never read back.
+/// can be set but the old one is never read back. The token is required when
+/// the server address changes or the TLS trust of an `https` server is
+/// weakened or replaced: whoever edits a connection may not know its token,
+/// and must not be able to send it to a server of their choice.
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionPatch {
@@ -178,6 +183,17 @@ pub fn validate_token(token: &str) -> Result<()> {
     Ok(())
 }
 
+/// A normalized URL without its scheme's default port, so that
+/// `https://db` and `https://db:443` compare as the same origin.
+fn origin(url: &str) -> &str {
+    let default_port = if url.starts_with("https://") {
+        ":443"
+    } else {
+        ":80"
+    };
+    url.strip_suffix(default_port).unwrap_or(url)
+}
+
 fn validate_ca_file(p: &Path) -> Result<()> {
     if !p.is_absolute() {
         return Err(StudioError::invalid("CA file must be an absolute path"));
@@ -214,14 +230,34 @@ impl Connection {
         })
     }
 
+    /// What in `next` could show this connection's token to someone who
+    /// cannot see it now: another address, or an `https` server that no
+    /// longer has to prove its identity in the way it does today.
+    fn token_exposure(&self, next: &Self) -> Option<&'static str> {
+        if origin(&self.url) != origin(&next.url) {
+            return Some("change the server address");
+        }
+        // The TLS settings do nothing over plain HTTP, and a connection that
+        // accepts any certificate cannot get weaker.
+        if !next.url.starts_with("https://") || !self.tls_verify {
+            return None;
+        }
+        if !next.tls_verify {
+            return Some("turn off TLS certificate verification");
+        }
+        (self.ca_file != next.ca_file).then_some("change the CA file")
+    }
+
     fn apply(&mut self, p: ConnectionPatch) -> Result<()> {
         let mut next = self.clone();
+        let mut token_given = false;
         if let Some(u) = p.url {
             next.url = normalize_url(&u)?;
         }
         if let Some(t) = p.token.filter(|t| !t.is_empty()) {
             validate_token(&t)?;
             next.token = t;
+            token_given = true;
         }
         if let Some(v) = p.tls_verify {
             next.tls_verify = v;
@@ -233,6 +269,15 @@ impl Connection {
                 let path = PathBuf::from(s);
                 validate_ca_file(&path)?;
                 next.ca_file = Some(path);
+            }
+        }
+        if !token_given {
+            if let Some(change) = self.token_exposure(&next) {
+                return Err(StudioError::invalid(format!(
+                    "enter the API token again to {change}: the saved token is only sent \
+                     to {} as it is set up now (nothing was saved)",
+                    self.url
+                )));
             }
         }
         *self = next;
@@ -544,7 +589,7 @@ mod tests {
         r.update(
             "local",
             ConnectionPatch {
-                url: Some("http://127.0.0.1:7071".into()),
+                url: Some("http://127.0.0.1:7070/".into()),
                 tls_verify: Some(false),
                 ..ConnectionPatch::default()
             },
@@ -555,7 +600,7 @@ mod tests {
         let c = r2.get("local").unwrap();
         assert_eq!(
             (c.url.as_str(), c.token.as_str(), c.tls_verify),
-            ("http://127.0.0.1:7071", "sdb_tok1", false)
+            ("http://127.0.0.1:7070", "sdb_tok1", false)
         );
         // Masked list.
         let listed = serde_json::to_string(&r2.list()).unwrap();
@@ -577,6 +622,83 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, vec![FILE_NAME.to_owned()]);
+    }
+
+    #[test]
+    fn saved_token_stays_with_the_server_it_was_entered_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca1, ca2) = (dir.path().join("ca1.pem"), dir.path().join("ca2.pem"));
+        std::fs::write(&ca1, "x").unwrap();
+        std::fs::write(&ca2, "x").unwrap();
+        let ca = |p: &Path| Some(p.to_str().unwrap().to_owned());
+        let url = |u: &str| ConnectionPatch {
+            url: Some(u.into()),
+            ..ConnectionPatch::default()
+        };
+        let verify = |v: bool| ConnectionPatch {
+            tls_verify: Some(v),
+            ..ConnectionPatch::default()
+        };
+        let ca_file = |f: Option<String>| ConnectionPatch {
+            ca_file: f,
+            ..ConnectionPatch::default()
+        };
+        let http = || Connection::new("a", "http://db", "sdb_old", true, None).unwrap();
+        let https = || Connection::new("a", "https://db", "sdb_old", true, None).unwrap();
+        let pinned =
+            || Connection::new("a", "https://db", "sdb_old", true, Some(ca1.clone())).unwrap();
+        let unverified = || Connection::new("a", "https://db", "sdb_old", false, None).unwrap();
+
+        for (what, from, patch) in [
+            ("host", http(), url("http://evil")),
+            ("host suffix", http(), url("http://db.evil")),
+            ("port", http(), url("http://db:8080")),
+            ("other scheme's default port", http(), url("http://db:443")),
+            ("to https", http(), url("https://db")),
+            ("to http", https(), url("http://db")),
+            ("to http, same port", https(), url("http://db:443")),
+            ("verification off", https(), verify(false)),
+            ("public roots to a CA file", https(), ca_file(ca(&ca1))),
+            ("another CA file", pinned(), ca_file(ca(&ca2))),
+            ("no CA file", pinned(), ca_file(Some(String::new()))),
+            ("address, unverified", unverified(), url("https://evil")),
+        ] {
+            // An empty token is no token: the edit form's "keep it".
+            for token in [None, Some(String::new())] {
+                let mut c = from.clone();
+                let p = ConnectionPatch {
+                    token,
+                    ..patch.clone()
+                };
+                let e = c.apply(p).expect_err(what);
+                assert_eq!(e.status, axum::http::StatusCode::BAD_REQUEST, "{what}");
+                assert!(e.message.contains("enter the API token again"), "{e}");
+                assert!(!e.message.contains("sdb_old"), "{e}");
+                assert_eq!(c, from, "{what}: a refused change must change nothing");
+            }
+            let mut c = from.clone();
+            c.apply(ConnectionPatch {
+                token: Some("sdb_new".into()),
+                ..patch
+            })
+            .expect(what);
+            assert_eq!(c.token, "sdb_new", "{what}");
+        }
+
+        for (what, from, patch) in [
+            ("nothing", http(), ConnectionPatch::default()),
+            ("default http port", http(), url("HTTP://DB:80/")),
+            ("default https port", https(), url("https://db:443")),
+            ("TLS settings over http", http(), verify(false)),
+            ("CA file over http", http(), ca_file(ca(&ca1))),
+            ("verification on", unverified(), verify(true)),
+            ("CA file, unverified", unverified(), ca_file(ca(&ca1))),
+            ("same CA file", pinned(), ca_file(ca(&ca1))),
+        ] {
+            let mut c = from;
+            c.apply(patch).expect(what);
+            assert_eq!(c.token, "sdb_old", "{what}");
+        }
     }
 
     #[test]

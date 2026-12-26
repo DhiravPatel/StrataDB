@@ -45,7 +45,8 @@
             "type": "string"
           },
           "retryable": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Whether the identical request may succeed later. A 429 can be false: the query alone is over a limit (result rows, rows scanned, memory)."
           }
         }
       },
@@ -158,6 +159,61 @@
             "description": "Stream the result (ADR-0047): once it exceeds one block (4096 rows), the 200 response starts while the query runs (chunked, header x-stratadb-streamed: true), with partial and stats after the rows; an error after rows were sent ends the body with partial: true and error. Smaller results and earlier errors are answered as without streaming. Not for paginated queries."
           }
         }
+      },
+      "CompactionThrottle": {
+        "type": "object",
+        "properties": {
+          "configured": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Configured bytes per second; 0 = unlimited, null = automatic."
+          },
+          "base_rate": {
+            "type": "integer"
+          },
+          "boost": {
+            "type": "number"
+          },
+          "rate": {
+            "type": "integer",
+            "description": "Rate in force, boost included."
+          },
+          "device_write_bandwidth": {
+            "type": "integer"
+          },
+          "samples": {
+            "type": "integer"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "waits": {
+            "type": "integer"
+          },
+          "wait_seconds": {
+            "type": "number"
+          },
+          "bypassed_for_foreground": {
+            "type": "integer"
+          },
+          "bypassed_for_close": {
+            "type": "integer"
+          }
+        }
+      },
+      "OtlpStatus": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "description": "gRPC status code"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
       }
     },
     "responses": {
@@ -167,6 +223,22 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "OtlpError": {
+        "description": "google.rpc.Status, in the encoding of the request (JSON for an unsupported Content-Type)",
+        "content": {
+          "application/x-protobuf": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          },
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/OtlpStatus"
             }
           }
         }
@@ -227,7 +299,7 @@
     },
     "/api/v1/version": {
       "get": {
-        "summary": "Server, API and format versions",
+        "summary": "Server and API versions, and the format versions the server writes",
         "responses": {
           "200": {
             "description": "OK"
@@ -274,6 +346,9 @@
             "$ref": "#/components/responses/Error"
           },
           "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "408": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -345,6 +420,9 @@
           },
           "422": {
             "$ref": "#/components/responses/Error"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error"
           }
         },
         "security": [
@@ -387,10 +465,23 @@
     },
     "/v1/logs": {
       "post": {
-        "summary": "OTLP/HTTP logs (JSON encoding)",
+        "summary": "OTLP/HTTP logs, protobuf or JSON (docs/api/otlp.md)",
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "ExportLogsServiceResponse in the encoding of the request; partialSuccess reports rejected records. The commit receipt is in the x-stratadb-* headers.",
+            "content": {
+              "application/x-protobuf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Error"
@@ -399,16 +490,25 @@
             "$ref": "#/components/responses/Error"
           },
           "400": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/OtlpError"
           },
           "429": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/OtlpError"
           },
           "503": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/OtlpError"
           },
           "415": {
-            "$ref": "#/components/responses/Error"
+            "$ref": "#/components/responses/OtlpError"
+          },
+          "408": {
+            "$ref": "#/components/responses/OtlpError"
+          },
+          "409": {
+            "$ref": "#/components/responses/OtlpError"
+          },
+          "413": {
+            "$ref": "#/components/responses/OtlpError"
           }
         },
         "security": [
@@ -420,13 +520,25 @@
         "requestBody": {
           "required": true,
           "content": {
+            "application/x-protobuf": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "ExportLogsServiceRequest"
+              }
+            },
             "application/json": {
               "schema": {
                 "type": "object"
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
       }
     },
     "/api/v1/query": {
@@ -455,6 +567,12 @@
             "$ref": "#/components/responses/Error"
           },
           "504": {
+            "$ref": "#/components/responses/Error"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -605,6 +723,108 @@
         "x-permission": "cluster.admin"
       }
     },
+    "/api/v1/admin/compaction/throttle": {
+      "get": {
+        "summary": "The background rewrite throttle (ADR-0059)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompactionThrottle"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "x-permission": "cluster.read"
+      },
+      "put": {
+        "summary": "Set the background rewrite rate live (audited, not persisted)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompactionThrottle"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "x-permission": "cluster.admin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "max_write_bytes_per_sec": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0,
+                    "maximum": 1099511627776,
+                    "description": "Bytes per second, at least 1 MiB/s; 0 = unlimited; null (or absent) = automatic."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/admin/backup": {
       "post": {
         "summary": "Create a named backup under the server's backup dir",
@@ -628,6 +848,12 @@
             "$ref": "#/components/responses/Error"
           },
           "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
             "$ref": "#/components/responses/Error"
           }
         },
@@ -718,6 +944,12 @@
             "$ref": "#/components/responses/Error"
           },
           "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
             "$ref": "#/components/responses/Error"
           }
         },

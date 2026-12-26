@@ -6,45 +6,22 @@
 <meta name="color-scheme" content="light dark">
 <title>StrataStudio</title>
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/css/base.css">
+<link rel="stylesheet" href="/assets/css/components.css">
+<link rel="stylesheet" href="/assets/css/shell.css">
+<link rel="stylesheet" href="/assets/css/explorer.css">
+<link rel="stylesheet" href="/assets/css/dashboard.css">
+<link rel="stylesheet" href="/assets/css/query.css">
+<link rel="stylesheet" href="/assets/css/results.css">
+<link rel="stylesheet" href="/assets/css/explain.css">
+<link rel="stylesheet" href="/assets/css/dialogs.css">
+<link rel="stylesheet" href="/assets/css/panels.css">
 <script type="module" src="/assets/js/main.js"></script>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
-<header class="appbar">
-  <div class="brand"><img src="/assets/favicon.svg" alt="" width="18" height="18"><span>Strata<strong>Studio</strong></span></div>
-  <nav id="menubar" class="menubar" aria-label="Main menu"></nav>
-  <div class="appbar-spacer"></div>
-  <span id="studio-version" class="appbar-meta"></span>
-  <button id="theme-toggle" class="appbar-btn" type="button" aria-label="Switch colour theme">Dark</button>
-  <button id="logout" class="appbar-btn" type="button" hidden>Log out</button>
-</header>
-<div class="layout" id="app" hidden>
-  <aside id="explorer" class="explorer" aria-label="Object Explorer">
-    <div class="panel-tabbar"><div class="panel-tab active">Object Explorer</div></div>
-    <div id="explorer-toolbar" class="explorer-toolbar" role="toolbar" aria-label="Object Explorer tools"></div>
-    <div id="tree" class="tree"></div>
-  </aside>
-  <div id="splitter" class="splitter" role="separator" aria-orientation="vertical" aria-label="Resize the Object Explorer" tabindex="0"></div>
-  <main id="main" class="main" tabindex="-1">
-    <div id="tabs" class="tabs" role="tablist" aria-label="Open panels"></div>
-    <div id="panels" class="panels"></div>
-  </main>
-</div>
-<section id="login" class="login-screen" hidden aria-labelledby="login-title">
-  <form id="login-form" class="login-card" autocomplete="on">
-    <div class="brand big"><img src="/assets/favicon.svg" alt="" width="36" height="36"><span>Strata<strong>Studio</strong></span></div>
-    <h1 id="login-title">Sign in</h1>
-    <p class="muted">This studio requires a password.</p>
-    <label for="login-password">Password</label>
-    <input id="login-password" name="password" type="password" autocomplete="current-password" required>
-    <p id="login-error" class="form-error" role="alert" hidden></p>
-    <button class="btn primary" type="submit">Sign in</button>
-  </form>
-</section>
-<div id="boot" class="boot" role="status">Loading StrataStudio…</div>
-<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
-<dialog id="modal" class="modal" aria-modal="true"></dialog>
+<div class="app" id="app" hidden></div>
+<div class="boot" id="boot" role="status">Loading StrataStudio…</div>
 <noscript><p class="noscript">StrataStudio needs JavaScript enabled.</p></noscript>
 </body>
 </html>

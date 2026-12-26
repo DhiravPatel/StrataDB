@@ -168,6 +168,12 @@ impl MemoryTracker {
         self.limit.load(Ordering::Relaxed)
     }
 
+    /// The lowest limit from this node to the root (`None`: unlimited). A
+    /// single reservation above it can never succeed, whatever is released.
+    pub fn lowest_limit(&self) -> Option<u64> {
+        self.chain().map(Self::limit).filter(|l| *l != 0).min()
+    }
+
     /// Change the limit (live settings). Usage above a lowered limit is not
     /// reclaimed; new reservations fail until usage drops below it.
     pub fn set_limit(&self, limit: u64) {
@@ -191,7 +197,11 @@ impl MemoryTracker {
     }
 
     /// Reserve `bytes` on this tracker and every ancestor, or nothing. Fails
-    /// with `MEMORY_LIMIT_EXCEEDED` when any node would exceed its limit.
+    /// with `MEMORY_LIMIT_EXCEEDED` when any node would exceed its limit. The
+    /// error is not retryable ([`Error::limit_exceeded`]) when what this
+    /// tracker holds plus `bytes` is over that limit by itself, so that
+    /// nothing others release makes room. (For a tracker that independent
+    /// requests share, the caller judges that.)
     ///
     /// When the node that refuses has a reclaimer (the process root, with
     /// the elastic cache pool) and this tracker is not in an exempt
@@ -225,15 +235,23 @@ impl MemoryTracker {
             return Ok(());
         }
         let mut done: Vec<&MemoryTracker> = Vec::with_capacity(6);
+        let mut first = None;
         for n in self.chain() {
             let now = n.used.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            // This tracker comes first: what it would hold.
+            let own = *first.get_or_insert(now);
             let limit = n.limit();
             if limit != 0 && now > limit {
                 n.used.fetch_sub(bytes, Ordering::AcqRel);
                 for d in &done {
                     d.used.fetch_sub(bytes, Ordering::AcqRel);
                 }
-                let err = self.limit_error(n, bytes, now - bytes, limit);
+                let msg = self.limit_message(n, bytes, now - bytes, limit);
+                let err = if own > limit {
+                    Error::limit_exceeded(msg)
+                } else {
+                    Error::resource_exhausted(msg)
+                };
                 return Err((n, now - limit, err));
             }
             n.peak.fetch_max(now, Ordering::Relaxed);
@@ -338,7 +356,7 @@ impl MemoryTracker {
     /// `MEMORY_LIMIT_EXCEEDED` for a request by `self` refused at `at`.
     /// Private trackers outside the requester's own path are shown as
     /// `<other>`.
-    fn limit_error(&self, at: &MemoryTracker, requested: u64, used: u64, limit: u64) -> Error {
+    fn limit_message(&self, at: &MemoryTracker, requested: u64, used: u64, limit: u64) -> String {
         let own: Vec<*const MemoryTracker> = self.chain().map(|n| n as *const _).collect();
         let mut top: Vec<(String, u64)> = Vec::new();
         for c in at.live_children().iter().filter(|c| c.used() > 0) {
@@ -364,14 +382,14 @@ impl MemoryTracker {
         } else {
             at.path()
         };
-        Error::resource_exhausted(format!(
+        format!(
             "MEMORY_LIMIT_EXCEEDED: {at_path} would exceed its limit of {} (used {}, requested {} by {}); top consumers: [{}]",
             human(limit),
             human(used),
             human(requested),
             self.path(),
             top.join(", ")
-        ))
+        )
     }
 }
 
@@ -696,7 +714,9 @@ mod tests {
             (250, 250, 250, 250)
         );
         // Leaf limit.
-        let e = q1.try_reserve(100).unwrap_err().to_string();
+        let e = q1.try_reserve(100).unwrap_err();
+        assert!(!e.is_retryable());
+        let e = e.to_string();
         assert!(
             e.contains("MEMORY_LIMIT_EXCEEDED: process/query/tenant:a/query:q1 would exceed"),
             "{e}"
@@ -705,7 +725,9 @@ mod tests {
         // Pool limit, refused at an ancestor: every level is rolled back.
         let q2 = a.child("query:q2", 0);
         q2.try_reserve(300).unwrap();
-        let e = q2.try_reserve(100).unwrap_err().to_string();
+        let e = q2.try_reserve(100).unwrap_err();
+        assert!(e.is_retryable(), "it fits once q1 is done");
+        let e = e.to_string();
         assert!(e.contains("process/query would exceed its limit"), "{e}");
         assert!(
             e.contains("requested 100 B by process/query/tenant:a/query:q2"),
@@ -715,6 +737,8 @@ mod tests {
             (q2.used(), a.used(), pool.used(), root.used()),
             (300, 550, 550, 550)
         );
+        // 700 bytes would not fit even in an empty pool.
+        assert!(!q2.try_reserve(400).unwrap_err().is_retryable());
         // Regions are separate: ingest still has its own share.
         ingest.try_reserve(400).unwrap();
         assert!(ingest.try_reserve(1).is_err());

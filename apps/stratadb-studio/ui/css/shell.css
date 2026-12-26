@@ -1,0 +1,79 @@
+/* The frame of the application (js/shell/*.js): app bar, workspace rail,
+   docks with their tabs, breadcrumbs, sign-in. */
+
+.app { display: flex; flex-direction: column; height: 100%; }
+.app-body { flex: 1; display: flex; min-height: 0; }
+.boot { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
+.noscript { padding: 24px; }
+
+/* App bar ----------------------------------------------------------------- */
+.appbar { flex: none; display: flex; align-items: stretch; height: calc(var(--appbar-h) + 1px); background: var(--primary); color: var(--primary-text); border-bottom: 1px solid var(--border); }
+.brand { display: flex; align-items: center; gap: 6px; font-weight: 400; line-height: 1; }
+.appbar .brand { width: 120px; padding: 0 8px; font-size: 15px; letter-spacing: 0; }
+.brand strong { font-weight: 700; }
+.menubar { display: flex; align-items: center; gap: 2px; }
+.menubar-item { display: flex; align-items: center; gap: 2px; height: 28px; padding: 1px 9px; border: 0; border-radius: var(--radius); background: none; color: var(--primary-text); font-weight: 500; letter-spacing: var(--track-btn); cursor: pointer; --ico-cut: var(--primary); }
+.menubar-item:hover, .menubar-item[aria-expanded="true"] { background: var(--primary-hover); }
+[data-theme="high-contrast"] .menubar-item:hover, [data-theme="high-contrast"] .menubar-item[aria-expanded="true"] { color: var(--primary-text); }
+.menubar-item:focus-visible { outline-color: var(--primary-text); }
+
+/* Workspace rail ----------------------------------------------------------- */
+.rail { flex: none; display: flex; flex-direction: column; width: var(--rail-w); border-right: 1px solid var(--border); background: var(--bg); }
+.rail-btn { position: relative; display: flex; align-items: center; justify-content: center; width: 38px; height: 40px; padding: 0; border: 0; background: none; cursor: pointer; color: var(--btn-text); --ico-cut: var(--bg); }
+.rail-btn:hover { background: var(--hover); color: var(--hover-text); }
+.rail-btn[aria-current="true"] { background: var(--selected); color: var(--selected-text); box-shadow: inset -2px 0 var(--selected-edge); --ico-cut: var(--selected); }
+.workspaces { flex: 1; display: flex; min-width: 0; outline: none; }
+
+/* Docks --------------------------------------------------------------------- */
+.dock { flex: 1; display: flex; min-width: 0; min-height: 0; background: var(--bg-empty); }
+.dock-box { display: flex; min-width: 0; min-height: 0; }
+.dock-box.column { flex-direction: column; }
+.dock-stack { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-empty); }
+.dock.has-maximised { position: relative; }
+.dock.has-maximised .dock-stack.maximised { position: absolute; inset: 0; z-index: 10; }
+
+.dock-bar { flex: none; display: flex; align-items: center; height: var(--tabbar-h); background: var(--bg); border-bottom: 1px solid var(--border); }
+.dock-strip { flex: 0 1 auto; display: flex; height: 100%; min-width: 0; overflow: auto hidden; scrollbar-width: none; }
+.dock-more { flex: none; }
+.dock-extra { display: flex; align-items: center; gap: 2px; margin-left: auto; padding: 0 8px 0 2px; flex: none; }
+
+.dock-tab {
+  position: relative; flex: none; display: flex; align-items: center; gap: 4px; height: 30px; padding: 0 7px; border: 1px solid transparent;
+  white-space: nowrap; cursor: pointer; user-select: none;
+}
+.dock-tab:hover { background: var(--hover); color: var(--hover-text); }
+.dock-tab[aria-selected="true"] { color: var(--accent); }
+[data-theme="high-contrast"] .dock-tab:hover, .dock-tab:hover .dock-close { color: var(--hover-text); }
+.dock-tab[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0 -1px; height: 2px; background: var(--accent); }
+.dock-tab:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.dock-title { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.dock-tab.dirty .dock-title::after { content: "*"; }
+.dock-close { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin: 0 -8px 0 -2px; border-radius: var(--radius); cursor: pointer; color: var(--btn-text); }
+.dock-close .ico { width: 16px; height: 16px; }
+.dock-tab .dock-close:hover { background: var(--btn-hover); color: var(--btn-hover-text); }
+.dock-tab.busy .ico:first-child { animation: spin 1.2s linear infinite; }
+.dock-tab.drop-before { box-shadow: inset 3px 0 var(--focus); }
+
+.dock-body { position: relative; flex: 1; min-height: 0; }
+.dock-panel { position: absolute; inset: 0; overflow: auto; }
+.dock-drop { position: absolute; z-index: 6; inset: 0; background: color-mix(in srgb, var(--brand) 25%, transparent); border: 2px solid var(--focus); pointer-events: none; }
+.dock-drop[data-side="left"] { right: 50%; }
+.dock-drop[data-side="right"] { left: 50%; }
+.dock-drop[data-side="top"] { bottom: 50%; }
+.dock-drop[data-side="bottom"] { top: 50%; }
+
+/* Breadcrumbs of the selected object ---------------------------------------- */
+.breadcrumbs { position: fixed; left: var(--rail-w); bottom: 0; z-index: 30; max-width: calc(99% - var(--rail-w)); padding: 4px 8px; border-radius: 0 var(--radius) 0 0; background: var(--tip); color: var(--tip-text); font-size: 13.3px; pointer-events: none; --ico-cut: var(--tip); }
+.crumbs { display: flex; align-items: center; height: 20px; white-space: nowrap; }
+.crumbs > .ico { flex: none; }
+.crumbs > .ico:first-child { margin-right: 4px; }
+.crumbs > span { overflow: hidden; text-overflow: ellipsis; }
+
+/* Sign-in ---------------------------------------------------------------------- */
+.login-screen { position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; padding: 16px; border: 0; background: var(--primary); }
+.login-screen[open] { display: flex; align-items: center; justify-content: center; }
+.login-card { display: flex; flex-direction: column; gap: 8px; width: min(400px, 100%); padding: 24px; border-radius: var(--radius); background: var(--bg); box-shadow: var(--shadow-modal); }
+.login-card .brand { font-size: 22px; letter-spacing: 0; }
+.login-card h1 { font-size: 16px; margin-top: 8px; }
+.login-error { margin: 0; color: var(--bad); }
+.login-card .btn { margin-top: 8px; }

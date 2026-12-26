@@ -5,8 +5,9 @@ spirit of pgAdmin. One binary serves:
 - a single-page UI (embedded; no external resources);
 - a JSON API that proxies to one or more StrataDB servers.
 
-The browser never talks to StrataDB directly, and API tokens never leave the
-studio process. The design is described in
+The browser never talks to StrataDB directly and never receives an API
+token: the studio sends each token only to the server it was saved for. The
+design is described in
 [ADR-0041](../adr/0041-strata-studio.md); what is done and what is missing
 is in [STATUS.md](STATUS.md).
 
@@ -27,7 +28,12 @@ strata-studio connection test --name local     # exit 0 when reachable and the t
 strata-studio serve                             # http://127.0.0.1:7171/
 ```
 
-You can also add servers from the UI: **+ Server** in the object browser.
+You can also add servers in the UI: **Object › Register › Server...**, or Add
+New Server on the Welcome page.
+
+There is no command to edit a server. Change it in the UI, or remove it and
+add it again, which reads the token again. Use the commands while the studio
+is stopped: it reads the registry only when it starts.
 
 ### Commands
 | Command | |
@@ -80,71 +86,80 @@ max_sessions = 1024
 ```
 
 ## Using the UI
-The workbench follows the layout of desktop database administration tools
-(ADR-0060):
+The workbench has the layout, the names and the shortcuts of the desktop
+database administration tool that most of its users know
+([ADR-0062](../adr/0062-studio-pgadmin-parity.md)). What StrataDB cannot do
+keeps its place there and is disabled; its tooltip says why.
 
+- **Workspaces** (the bar on the left edge): the default workspace with the
+  Object Explorer, the Query Tool workspace, and Preferences at the bottom.
 - **Menu bar:**
-  - **File:** theme, Reset Layout, Log out;
-  - **Object:** Register › Server…, Refresh, Properties…, View/Edit
-    Data › All / First 100 / Last 100 Rows, Count Rows, Edit Connection…,
-    Remove Server…;
-  - **Tools:** Query Tool, Query Log, Administration, Manage Servers…;
-  - **Help:** keyboard shortcuts, About.
-- **Object Explorer** (left; drag or arrow-key the splitter to resize):
-  - **Hierarchy:** Servers › *server* (status dot: green ready, amber not
-    ready or degraded, red unreachable) › Databases › default › Tables ›
-    `logs` | `system.query_log` › Columns, Attribute keys, Resource
-    attribute keys.
-  - **Other server nodes:** Login Roles (the token's tenant and
-    permissions), Retention, Backups, Query Log and Administration.
-  - **Loading:** a server's objects load when it is expanded. Attribute
-    keys come from `GET /api/v1/schema`, most frequent first, at most 500
-    per scope.
-  - **Using it:** arrows move, ←/→ collapse or expand, Enter or
-    double-click runs the default action (a table shows its first 100
-    rows), and right-click (or Shift+F10) opens the object's menu.
-- **Browser tabs** follow the selection:
-  - **Dashboard:** the selected server's, or the Welcome page;
-  - **Properties:** grouped property grids;
-  - **SQL:** StrataQL for the object, with Open in Query Tool;
-  - **Statistics:** server gauges, table row counts and time range, and
-    column presence and approximate distinct values;
-  - **Dependencies / Dependents.**
-- **Query Tool** (Alt+Shift+Q; tab title `default/<tenant>@<server>`):
-  - **Toolbar:**
-    - Open/Save File;
-    - Execute (F5, or Ctrl/Cmd+Enter; the selection if any), Explain (F7),
-      Explain Analyze (Shift+F7), Stop (Esc);
-    - a rows-per-page picker, Download (F8 for CSV, or JSON), Clear;
-    - work class and timeout.
-  - **Upper pane:** Query (an editor with line numbers) and Query History
-    (the last 100 per server, in this browser).
-  - **Lower pane:**
-    - **Data Output:** a grid with typed column headers and row numbers.
-      Arrow keys move between cells, Ctrl+C copies one, double-click
-      shows the full value, and the pager fetches the next pages
-      (`page_size` / `next_cursor`);
-    - **Messages:** the statement, the duration and row count, and the
-      server's timing and scan details, or `ERROR: <code>: <message>`;
-    - **Explain:** the plan.
-  - **Status bar:** total rows, the state (queued with its position,
-    running, complete, failed), the duration, and Ln/Col.
-  - **Cancelling:** every run has a `query_id`. Stop, or closing the tab,
-    cancels it on the server.
-  - **Refusals:** a refusal (`429 TOO_MANY_QUERIES`, `503
-    SERVER_OVERLOADED`) counts down `retry_after_ms` before enabling
-    Retry.
-- **Dashboard:**
-  - **Graphs** over the last 60 samples: Server queries (running,
-    queued), Queries per second, Events in, Rows out, Storage I/O and
-    Query latency (p50/p95). Refresh every 1–30 s or pause; it pauses
-    while hidden.
-  - **Server activity:** tabs for Sessions (the tenant's active queries,
-    each cancellable), Workload, Memory (regions, cache pool, pressure),
-    Storage (including the compaction write limit), Snapshots and
-    Threads.
-- **Administration and Query Log** open as tabs, as before. The theme
-  follows the OS unless switched (app bar or File menu).
+  - **File:** Preferences, Reset Layout, and Logout when the studio has a
+    password;
+  - **Object:** what can be done with the selected object, for example
+    Register › Server..., Refresh..., View/Edit Data, Scripts, Properties...;
+  - **Tools:** Query Tool, Query Log, Backup Server..., Export Data...,
+    Maintenance..., Manage Servers, Retention..., Search Objects...;
+  - **Help:** Quick Search (menus and help topics), Help Topics, Keyboard
+    Shortcuts, About StrataStudio.
+- **Object Explorer:** Servers › *server* › Databases › default › Tables ›
+  `logs` | `system.query_log` › Columns, Attribute Keys and Resource
+  Attribute Keys. Below a server are also Login Roles (the tenant and the
+  permissions of the token), Retention, Backups, Query Log and
+  Administration.
+  - Expanding a server connects it and loads its objects.
+  - Arrows move, ←/→ close and open, Enter or a double-click runs the
+    default action, and a right-click, the menu key or Shift+F10 opens the
+    menu of the object.
+  - The number behind an attribute key is an upper bound: it counts all rows
+    of the segments that hold the key. At most 500 keys per scope are listed.
+- **Tabs that follow the selection:** Dashboard, Properties, SQL, Statistics,
+  Dependencies, Dependents and Processes. Tabs can be closed, dragged to
+  another place or beside another panel, and maximised; File › Reset Layout
+  puts them back.
+- **Dashboard:** the Welcome page, or for a connected server
+  - **Activity:** graphs of sessions, queries, events, rows, block I/O and
+    latencies;
+  - **State:** sessions (the tenant's queries, which can be cancelled), work
+    classes and snapshots;
+  - **Configuration:** the settings that the server reports;
+  - **Logs:** the tenant's query log as text, JSON, CSV or a table;
+  - **System:** CPU, memory and storage of the server process.
+
+  It reads nothing while it is not on screen.
+- **Query Tool** (Alt+Shift+Q; the tab is named `default/<tenant>@<server>`):
+  - **Running:** Execute script (F5) runs the selection or all statements,
+    one after the other, up to the first error; Execute query (Alt+F5) runs
+    the statement at the cursor. Explain is F7 and Explain Analyze Shift+F7.
+    Cancel query (Alt+Shift+C), closing the tab and disconnecting the server
+    cancel the query on the server.
+  - **Editor:** completion (Ctrl+Space), find and replace, Format SQL,
+    comments, brackets, and macros with `$SELECTION$`. Escape, then Tab
+    leaves it with the keyboard.
+  - **Data Output:** pages (`page_size` / `next_cursor`), selection of cells,
+    rows and columns, copying with or without headers, sorting of the shown
+    page, a viewer for long values, and the Graph Visualiser. Numbers are
+    shown, copied and saved with the digits the server sent, also beyond
+    2^53. `[missing]` is a field that the event does not have; it is not
+    null.
+  - **Save results to file** (F8, CSV) fetches the pages that are still
+    missing and saves the whole result, up to 50,000 rows.
+  - **Explain:** the plan as a diagram, a table, statistics and the server's
+    text.
+  - **Messages** and **Query History** (the last 100 per server, kept in
+    this browser).
+  - After a reload of the page the tabs come back with their text; nothing
+    is run. Preferences › Query Tool › Options turns this off. When a
+    session expires, the sign-in covers the page and the work goes on after
+    it.
+- **Export Data...** writes up to the chosen row limit to a CSV or JSON file,
+  with a filter and a choice of columns, as work of the class `batch`.
+- **Preferences:** theme (system, light, dark, high contrast), layout,
+  editor, results, dashboard, and the keyboard shortcuts.
+
+Preferences, layout, history and macros are kept in the browser
+(`localStorage`), the texts of open query tabs in `sessionStorage`. Neither
+holds a token.
 
 ## Security model
 - **Tokens:**
@@ -153,7 +168,20 @@ The workbench follows the layout of desktop database administration tools
   - sent only as `Authorization: Bearer` from the studio to StrataDB;
   - never returned to the browser (`token_set: true` instead), never
     logged, never put in a URL.
-  - Edit a connection without a token to keep the saved one.
+- **Editing a connection:** leave the token empty to keep the saved one. The
+  studio asks for it again, and otherwise answers `400` and saves nothing,
+  when the change could show the saved token to someone else:
+  - a different server address (scheme, host or port; `https://db` and
+    `https://db:443` are the same address);
+  - for an `https` server whose certificate is verified: turning
+    verification off, or setting, changing or clearing the CA file. Each lets
+    a server with another certificate pose as yours and read the token.
+
+  This matters because everyone who can use the studio can edit its
+  connections, and with no studio password that is every process on the
+  machine. They can use a saved token through the studio, but not read it or
+  send it elsewhere. Changes that cannot weaken the connection (turning
+  verification on, or TLS settings of a plain `http` server) need no token.
 - **Listener:** loopback by default. A non-loopback `--listen` needs:
   - a studio password (`STRATA_STUDIO_PASSWORD` or `[auth]`);
   - TLS (`[tls]`), or `allow_insecure_http = true` behind a TLS proxy.
@@ -191,8 +219,8 @@ StrataDB sent one.
 | GET | `/api/session` | `auth_required`, `authenticated`, version, limits |
 | POST | `/api/auth/login`, `/api/auth/logout` | `{"password"}` |
 | GET, POST | `/api/connections` | list (masked) / add `{name, url, token, tls_verify?, ca_file?}` |
-| GET, PUT, DELETE | `/api/connections/{name}` | view / patch `{url?, token?, tls_verify?, ca_file?}` / remove |
-| POST | `/api/connections/{name}/test`, `/api/connection-test` | probe a saved / unsaved connection |
+| GET, PUT, DELETE | `/api/connections/{name}` | view / patch `{url?, token?, tls_verify?, ca_file?}` (a new address or weaker TLS needs `token`, see Security model) / remove |
+| POST | `/api/connections/{name}/test`, `/api/connection-test` | probe a saved connection as saved (no body) / unsaved settings, which include their own `token` |
 | GET | `/api/servers/{name}/status` | health + ready + version in one call |
 | GET | `/api/servers/{name}/health`, `/ready`, `/version` | proxied |
 | POST | `/api/servers/{name}/query` | `{query, query_id?, page_size?, cursor?, workload_class?, timeout_ms?, max_rows?}` |
@@ -222,6 +250,8 @@ cargo clippy -p stratadb-studio --all-targets -- -D warnings
 ```
 
 The UI lives in `apps/stratadb-studio/ui/` and is embedded at compile time,
-so rebuild after editing it. Each new asset must also be listed in
-`src/web.rs` (`ASSETS`). A test fails if a module imports a file that is
-not embedded.
+so rebuild after editing it. Every file there must also be listed in
+`src/web.rs` (`ASSETS`): a test compares the list with the directory, and
+fails if a module, stylesheet or page refers to a file that is not embedded.
+The fonts in `ui/fonts/` (Roboto, Source Code Pro) are third-party files
+under the licences next to them; everything else, icons included, is our own.

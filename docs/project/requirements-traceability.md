@@ -14,7 +14,7 @@ Maps spec requirements → tasks → acceptance tests. Status: ✅ tested ·
 | §2.1, §7.6, §23.2 | OTLP logs (HTTP protobuf + JSON, gzip), official-fixture & official-exporter interop | G-007 | `otlp_proto` tests, `otlp_http_json_logs`, `otlp_interop` | ◐ (no gRPC) |
 | §2.1, §23.1 | Rust, Python, Go SDKs | G-008 | `sdk/README.md` conformance runs | ✅ |
 | §22.2, §29.4 | Config file, env overrides, validation, redacted display | — | `config.rs` tests | ✅ |
-| §29.1–29.2 | Docker, compose, systemd, non-root, healthcheck | H-010 | `deployments/` | ◐ (image build unverified) |
+| §29.1–29.2 | Docker, compose, systemd, non-root, healthcheck | H-010 | `deployments/`; CI builds the image; server `tests/healthcheck.rs` | ◐ (nothing has served traffic in a container or under systemd) |
 | §2.1 | Ingestion states distinguished | ADR-0009 | `WriteReceipt.level`, `async_mode_reports_weaker_commit_level` | ◐ (replicated/flushed states not exposed per write) |
 | §2.1, §7.3 | Idempotency key support | G-006 | `storage/tests/idempotency.rs`, `idempotent_ingest_over_http`, crash-matrix retries (ADR-0019) | ✅ (bounded window) |
 | §2.2, §6.1 | Canonical event model; tenant from auth | B-001 | `maps_spec_example`, `payload_cannot_override_tenant` | ✅ |
@@ -25,7 +25,7 @@ Maps spec requirements → tasks → acceptance tests. Status: ✅ tested ·
 | §2.5, §25 | Prometheus, OTel traces, health endpoints | H-008 | `/metrics`, `/health`, `/ready` | ◐ (histograms ✅ docs/operations/metrics.md; no OTel traces) |
 | §3.1 | No silent corruption; deterministic recovery; checksums | C-003, C-006, D-005 | bit-flip/truncation tests, `crash.rs` idempotency | ✅ |
 | §3.1 | Indexes rebuildable | F-006..F-008 | `query/tests/indexes.rs` (stale detection, rebuild, restart), `false_negatives_are_detected`, CLI `indexes_list_verify_rebuild` | ✅ |
-| §3.4, §13.6 | Query time/memory/rows/concurrency limits | E-010 | `budgets_and_cancellation_are_enforced` | ◐ (no concurrency limit / per-tenant quotas) |
+| §3.4, §13.6 | Query time/memory/rows/concurrency limits | E-010 | `budgets_and_cancellation_are_enforced` | ◐ (concurrency limits and per-tenant query memory ✅ ADR-0036, ADR-0030; no CPU or I/O quotas) |
 | §3.4, §7.4 | Bounded queues, backpressure, disk reserve, per-tenant ingest + storage quotas | G-005 | backpressure, disk-reserve and quota tests | ✅ |
 | §25.2 | Structured logs with correlation id, no secrets | A-003 | `request_ids_are_propagated_or_generated_safely` | ◐ (no OTel traces) |
 | §18.2 | Token rotation/revocation without downtime | — | `tokens_hot_reload_without_restart` | ✅ |
@@ -39,18 +39,18 @@ Maps spec requirements → tasks → acceptance tests. Status: ✅ tested ·
 | §8.6 | Safe WAL reclamation | C-007 | `rotation_and_reclamation`, crash `during_wal_reclamation` | ✅ |
 | §9 | Memtable bounded, snapshot consistency, flush triggers | D-007 | `concurrent_writes_flushes_and_snapshots`, `background_flush_by_row_threshold` | ✅ (shutdown/age/admin triggers ✅; WAL-pressure trigger ☐) |
 | §10.2 | Custom format vs Parquet benchmark | ADR-0001 | — | ☐ (provisional decision) |
-| §10.4 | Segment lifecycle states durable | D-006 | manifest + orphan/quarantine tests | ◐ (compacting/obsolete states pending compaction) |
+| §10.4 | Segment lifecycle states durable | D-006 | manifest + orphan/quarantine tests; obsolete segments in `tests/maintenance.rs` | ◐ (committed and obsolete are durable; a running compaction leaves no state) |
 | §10.5 | Manifest atomic, records required fields | D-006 | manifest tests | ✅ |
 | §10.6 | Detect/quarantine corruption; partial-result marker | D-008 | `corrupt_segment_detected_*`, quarantine test | ◐ (no partial results; queries fail) |
-| §11 | Encodings + LZ4 chunk compression with uncompressed fallback | RFC-0001 | segment v2 tests, compression A/B report | ◐ (no zstd / policy tiers) |
+| §11 | Encodings + LZ4 chunk compression with uncompressed fallback | RFC-0001 | segment compression tests, compression A/B report | ◐ (no zstd / policy tiers) |
 | §12.5 | Bloom filters, EXPLAIN shows index use | F-003 | bloom tests + A/B report | ✅ |
 | §12.3–12.4 | Exact-match postings, inverted indexes | F-004, F-005 | trigram filters (`ngram_filters_prune_like_scans_without_changing_results`, ADR-0005); postings deferred | ◐ |
 | §13.4 | Predicate/projection/partition pruning; optimizer equivalence | F-002 | `optimized_equals_unoptimized_equals_reference` | ✅ |
 | §14 | Search modes, tokenization, regex safety | — | LIKE/ILIKE only | ◐ |
 | §15 | Catalog | ADR-0007 | manifest | ◐ |
 | §16 | Compaction, retention (+hold), obsolete lifecycle | H-005 | `tests/maintenance.rs`, crash matrix | ◐ (no tombstones/row deletes) |
-| §17 | Caching | — | OS page cache only | ☐ |
-| §18.2–18.4 | API tokens, RBAC, tenant from principal | H-001, H-002 | auth unit tests, `authentication_and_authorization_are_enforced`, `tenant_isolation_across_the_api` | ◐ (no rotation without restart, no OIDC/mTLS) |
+| §17 | Caching | ADR-0040, 0042, 0045, 0046, 0058 | plan cache (on by default); column, partial-aggregate and result caches (opt-in): `column_cache.rs`, `partial_cache.rs`, `result_cache.rs`, server `elastic_cache.rs` | ◐ (no block cache; the OS page cache serves encoded data) |
+| §18.2–18.4 | API tokens, RBAC, tenant from principal | H-001, H-002 | auth unit tests, `authentication_and_authorization_are_enforced`, `tenant_isolation_across_the_api` | ◐ (no OIDC/mTLS) |
 | §18.5 | TLS | H-003 | `tests/tls.rs` | ◐ (no mTLS for cluster links yet) |
 | §18.6 | Encryption at rest | — | `stratadb-crypto` tests, `stratadb-storage/tests/encryption.rs`, encrypted power-loss simulation, CLI `tests/encryption.rs`, fixture `encrypted-v1` (ADR-0024) | ✅ (file KEK provider; no KMS) |
 | §18.7 | Audit log | H-004 | audit tests | ✅ |
@@ -62,8 +62,8 @@ Maps spec requirements → tasks → acceptance tests. Status: ✅ tested ·
 | §26.2 | Property tests (codec, segment, WAL, query) | — | proptest in common/schema/wal/segment/query | ✅ |
 | §26.3 | Fuzzing (WAL, segment, footer, manifest, backup, query+eval, JSON, OTLP, config, tokens, audit) | H-011 | `crates/stratadb-fuzz`, `fuzz/` | ✅ |
 | §26.5 | Crash points incl. compaction/retention/backup | C-008 | `docs/testing/crash-matrix.md` | ◐ |
-| §27 | Benchmark laboratory (generator, query suite, raw JSON) | A-006, BENCH-1 | `stratadb-testkit` tests, `bench_smoke`, baseline report | ◐ (no competitors, no concurrent workload, single run) |
+| §27 | Benchmark laboratory (generator, query suite, raw JSON) | A-006, BENCH-1 | `stratadb-testkit` tests, `bench_smoke`, baseline report; scenarios with open- and closed-loop load | ◐ (no competitors, no dedicated hardware) |
 | §30.2 | Upgrade tool: dry run, backup before irreversible migration, rollback statement | — | `upgrade.rs`, docs/runbooks/upgrade.md | ✅ |
 | §31 | License, community files | ADR-0016 | files present; license pending owner | ◐ |
-| §32 | CI/CD, audit, SBOM | A-004 | workflow file | ◐ |
-| Parts IV–IX | Performance engineering and deep architecture (416 `STRATA-SYS`/`STRATA-ARCH` requirements) | ADR-0026 | docs/project/PERF_INVENTORY.md (generated, checked by `scripts/check.sh`); P0 measurement system in `apps/stratadb-bench` | ◐ (P0 mechanisms done; 345 MISSING) |
+| §32 | CI/CD, audit, SBOM | A-004 | `.github/workflows/` | ◐ (the latest nightly run passed; `ci` has never passed, its fixes are not proven by a run yet) |
+| Parts IV–IX | Performance engineering and deep architecture (416 `STRATA-SYS`/`STRATA-ARCH` requirements) | ADR-0026 | docs/project/PERF_INVENTORY.md (generated, checked by `scripts/check.sh`); P0 measurement system in `apps/stratadb-bench` | ◐ (P0 mechanisms done; 241 MISSING) |

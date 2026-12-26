@@ -1,6 +1,7 @@
 # ADR-0059: Compaction write throttle with foreground bypass
 
-- **Status:** Accepted
+- **Status:** Accepted; corrected 2026-12-25 (automatic flushes and the
+  `async` WAL sync, see "Automatic flushes")
 - **Spec references:**
   - STRATA-SYS-04-022: compaction write bandwidth is limited by a token
     bucket (`merge.max_write_bytes_per_sec`, default 50% of the measured
@@ -63,16 +64,44 @@
   persisted.
 
 ### Foreground first
-- **Who waits on the lock:** flushes, retention reads and changes, and
-  backups take the manifest lock through `Shared::manifest_foreground`.
+- **Who waits on the lock:** `flush()` calls, retention reads and changes,
+  and backups take the manifest lock through `Shared::manifest_foreground`.
   It counts the waiter, and a paced rewrite holding the lock sees the
   count in its bypass closure and writes the rest at full speed.
 - **The bound:** foreground work waits no longer for a throttled rewrite
-  than it did for an unthrottled one.
+  than it did for an unthrottled one. It does wait for that rewrite.
 - **Closing:** closing the engine sets a flag with the same effect, so
   shutdown is never slowed by pacing.
 - **Counting:** bypasses are counted by reason.
 - **Flushes are never throttled.**
+
+### Automatic flushes (corrected 2026-12-25)
+This ADR first claimed that foreground work never waits for the pacing.
+That was wrong for automatic flushes, the only ones a server makes besides
+backups and shutdown. They share one background thread with compaction and
+retention, so a flush that became due during a background rewrite could
+neither run nor count itself as waiting. A stalled writer only set a flag,
+and was rejected after `write_stall_timeout` (5 s) if the paced rewrite
+took longer. Now:
+- **The bypass closure also asks whether a flush is due:** one was
+  requested (a threshold was crossed, or a writer is stalled), a frozen
+  memtable waits, or the active memtable is over a threshold (bytes, rows
+  or age). It counts as a foreground bypass. Without the background thread
+  nothing is due: only `flush()` calls flush, and they count themselves.
+- **Between rewrites:** a compaction pass ends after the merge in progress
+  when foreground work waits, and the next pass takes the rest. A pass
+  starts with the tenant that has the most small segments waiting, counted
+  before the limits of a merge group, so passes that keep ending early
+  still reach every tenant. A due flush also runs before a retention pass
+  starts. A retention pass itself is not split.
+- **The bound:** a due flush waits for one merge, or one retention pass,
+  at unthrottled speed.
+- **`async` durability:** the WAL sync ran on the same thread, so a flush
+  or rewrite stretched its interval (1 s, the data a power loss can take,
+  ADR-0009) to its own length. It now has a thread of its own
+  (`sx-maint-wal`, only in `async` mode; one more fixed thread in the
+  server's thread budget). It holds none of the engine's locks while it
+  syncs, so the lock order is unchanged.
 
 ### Monitoring never waits
 `stats()` uses `try_lock` on the manifest, falling back to the version
@@ -115,6 +144,16 @@ seeded at open.
     the lock;
   - a retention read ends the pacing;
   - a 5 MiB flush yields a sample and the automatic rate.
+- **`tests/flush_priority.rs` (storage):** background merges paced to take
+  over four minutes, with two-minute deadlines:
+  - a writer stalled on ingest memory is released, not rejected, after the
+    merge in progress finishes unpaced;
+  - with a second tenant to merge and retention due, it is released before
+    either;
+  - a memtable over its age threshold, and a memtable left frozen by a
+    failed flush, end the pacing;
+  - in `async` durability, writes become durable while the merge is still
+    paced.
 - **Server:**
   - the config key parses, is range-checked and appears in the
     effective config;
@@ -156,15 +195,32 @@ laptop's load average was 25–170.
   writes the engine does anyway.
 - **An EWMA or maximum of samples:** a single page-cache-assisted fast
   fsync would raise the rate. The median of 15 does not move.
+- **Abort a rewrite when a flush is due:** under steady ingest a flush is
+  due by the end of most long merges, so compaction would starve. It would
+  need a signal that a writer is really stalled, a rule against aborting
+  twice in a row, and it would redo the reading and indexing. Making the
+  rewrite itself faster shortens every wait instead.
+- **Sync the WAL from the pacing callback:** it runs only while a paced
+  write waits, not while a rewrite reads, encodes or verifies, nor during a
+  flush.
 - **Throttle reads and CPU of compaction (the rest of SYS-01-021):** reads
   share the page cache and are not the burst. CPU is bounded by the
   single maintenance thread. Both are recorded as not done.
 
 ## Consequences
 - **What changes:** background rewrites take longer on fast-compacting
-  workloads when their write rate exceeds the limit. Foreground work
-  never waits for the pacing, and monitoring never waits for rewrites.
+  workloads when their write rate exceeds the limit. Foreground work,
+  automatic flushes included, waits at most one 50 ms slice for the
+  pacing, and monitoring never waits for rewrites.
+- **Pacing under heavy ingest:** when memtables fill faster than a merge
+  runs, most merges finish unpaced, because a flush is due.
+- **Still true:** a flush waits for the rewrite in progress. The report's
+  compactions were CPU-bound (123 MiB in 24–47 s on a loaded laptop), so
+  writers can still stall, and be rejected after 5 s, when the ingest
+  memory region fills during one merge.
 - **Not done:**
+  - ending a retention pass early, or a merge before it is written, for a
+    due flush;
   - CPU and read budgets for compaction;
   - `sync_file_range` early writeback (SYS-04-021);
   - persisting a live change;

@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -158,8 +160,17 @@ fn random_hex(bytes: usize) -> Result<String> {
 pub struct TokenStore {
     path: PathBuf,
     by_id: HashMap<String, TokenRecord>,
-    /// Modification time of the file when loaded (for hot reload).
-    mtime: Option<std::time::SystemTime>,
+    /// The file when loaded (for hot reload); `None`: there was none.
+    loaded: Option<Version>,
+}
+
+/// Modification time and inode of the token file. Every save makes a new
+/// file, so two saves within one tick of the file system's clock (some
+/// milliseconds on Linux) still differ.
+type Version = (std::time::SystemTime, u64);
+
+fn version(m: &std::fs::Metadata) -> std::io::Result<Version> {
+    Ok((m.modified()?, m.ino()))
 }
 
 pub const TOKEN_PREFIX: &str = "sdb_";
@@ -171,9 +182,25 @@ impl TokenStore {
 
     /// Load the store; a missing file is an empty store.
     pub fn load(data_dir: &Path) -> Result<Self> {
+        Self::load_with(data_dir, || {})
+    }
+
+    /// `before_read` runs between taking the file's version and reading it,
+    /// where tests change it.
+    fn load_with(data_dir: &Path, before_read: impl FnOnce()) -> Result<Self> {
         let path = Self::path_for(data_dir);
-        let by_id = match std::fs::read(&path) {
-            Ok(b) => {
+        // The version is taken first: a change made while reading then shows
+        // as a difference in `changed_on_disk` and is loaded by the next check.
+        let read = || -> std::io::Result<_> {
+            let mut f = std::fs::File::open(&path)?;
+            let loaded = version(&f.metadata()?)?;
+            before_read();
+            let mut b = Vec::new();
+            f.read_to_end(&mut b)?;
+            Ok((b, loaded))
+        };
+        let (by_id, loaded) = match read() {
+            Ok((b, loaded)) => {
                 let f: TokenFile = serde_json::from_slice(&b)
                     .map_err(|e| Error::corruption(path.display().to_string(), e.to_string()))?;
                 if f.format_version != 1 {
@@ -183,13 +210,17 @@ impl TokenStore {
                         supported: "1".into(),
                     });
                 }
-                f.tokens.into_iter().map(|t| (t.id.clone(), t)).collect()
+                let by_id = f.tokens.into_iter().map(|t| (t.id.clone(), t)).collect();
+                (by_id, Some(loaded))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), None),
             Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
         };
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        Ok(Self { path, by_id, mtime })
+        Ok(Self {
+            path,
+            by_id,
+            loaded,
+        })
     }
 
     fn save(&self) -> Result<()> {
@@ -238,10 +269,7 @@ impl TokenStore {
 
     /// True if the file on disk changed since this store was loaded.
     pub fn changed_on_disk(&self) -> bool {
-        std::fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok()
-            != self.mtime
+        std::fs::metadata(&self.path).and_then(|m| version(&m)).ok() != self.loaded
     }
 
     /// Directory the store was loaded from (`<data_dir>`).
@@ -338,6 +366,45 @@ mod tests {
             .create(t, BTreeSet::from([Permission::Query]), Some(1), None)
             .unwrap();
         assert!(s.verify(&expired).is_err());
+    }
+
+    /// A token file replaced or rewritten while it is being loaded is loaded
+    /// again by the next check (a revocation must not be missed).
+    #[test]
+    fn a_change_during_the_load_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cli = TokenStore::load(dir.path()).unwrap();
+        let (rec, tok) = cli
+            .create(
+                TenantId::new("acme").unwrap(),
+                BTreeSet::from([Permission::Query]),
+                None,
+                None,
+            )
+            .unwrap();
+        let server = TokenStore::load(dir.path()).unwrap();
+        assert!(!server.changed_on_disk());
+        let server = TokenStore::load_with(dir.path(), || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cli.revoke(&rec.id).unwrap();
+        })
+        .unwrap();
+        assert!(server.verify(&tok).is_err() || server.changed_on_disk());
+        let server = TokenStore::load(dir.path()).unwrap();
+        assert!(server.verify(&tok).is_err() && !server.changed_on_disk());
+        // Saved again within the same tick of the file system's clock.
+        let path = TokenStore::path_for(dir.path());
+        let tick = std::fs::metadata(&path).unwrap().modified().unwrap();
+        cli.save().unwrap();
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(tick).unwrap();
+        assert!(server.changed_on_disk());
+        // Created after an empty store was loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let empty = TokenStore::load(dir.path()).unwrap();
+        cli.path = TokenStore::path_for(dir.path());
+        cli.save().unwrap();
+        assert!(empty.changed_on_disk());
     }
 
     #[test]

@@ -1,6 +1,90 @@
 # Changelog
 
 ## Unreleased (0.0.1)
+### 2026-12-26: correctness, security and execution
+**Fixed**
+- **Acknowledged writes could be lost on a crash of an encrypted database.** When
+  the last WAL file was empty at open (every restart with encryption, or after a
+  WAL version change), the first flush deleted the WAL file in use. Upgrade
+  encrypted deployments. The old server can lose these writes at its last clean
+  stop too: follow step 2 of docs/runbooks/upgrade.md before stopping it.
+- **Recovery is durable before it is relied on.** Opening a database fsyncs the
+  data directory, `segments/`, `wal/` and the last WAL file first, so a power loss
+  right after a restart cannot undo what recovery reported.
+- **One JSON document could stop the server.** JSON inside strings is no longer
+  parsed (RUSTSEC-2026-0650), and `serde_json` is updated to 1.0.157.
+- **OTLP requests could exhaust memory.** Resource and scope fields are copied into
+  every record; a request whose copies exceed 1 GiB now gets `400`.
+- **Long or deeply nested queries could end the server** by overflowing a stack.
+  `AND`/`OR` chains are evaluated without recursion, and nesting is limited.
+- **Failed logins** no longer grow the audit log without limit or block the network
+  threads (ADR-0022).
+- **Plaintext after an encryption upgrade.** `strata upgrade --key-file` also
+  deletes the old WAL files and covers the query log. `--dry-run`, checks and read
+  commands with a key no longer turn encryption on. `keys rotate-kek` also covers
+  the query log.
+- **CLI on encrypted directories:** `segments list`, `retention inspect` and
+  `upgrade --backup-to` use the key; `doctor --config` uses the configured one.
+- **Backups:** a killed backup is no longer listed as one, a second backup waits for
+  the first instead of deleting its files, and a bare name such as `--output bk` works.
+- **Flushes no longer wait for paced compaction** (ADR-0059): writers stalled on
+  memory are released when the merge in progress ends, at full speed.
+- **SIGTERM flushes the memtable** and closes the engine. Before, the close could be
+  skipped (the WAL kept the data).
+- **StrataStudio could send a saved token to another server.** Changing the address
+  of a connection, or weakening its certificate check, kept the token; it now has
+  to be entered again. Without a studio password, any process on the machine could
+  make such a change.
+- Internal errors are logged once instead of twice, and the query log's directories
+  are readable by the owner only.
+
+**Added**
+- `strata wal truncate-damaged`: shows, and with `--accept-data-loss` cuts off, a
+  damaged tail of the last WAL file (docs/runbooks/recovery.md).
+- HTTP connection limits: `[limits] max_connections` and `shutdown_timeout_ms`;
+  timeouts for heads (75 s), bodies (120 s) and stalled readers (30 s).
+- `strata-server healthcheck` asks for readiness instead of liveness and has
+  `--tls`; the container image uses it.
+- `strata doctor` warns about unfinished backups and files left in plaintext, and
+  `--deep` checks column statistics for false negatives.
+- `sdk/python` has a `pyproject.toml` for local installs (not published).
+
+**Changed**
+- **Queries read their sources in stages (ADR-0063):** filter columns first, the
+  rest only for the rows left; strings are compared in place. Results are the same.
+  EXPLAIN shows `read in stages`. A query no longer reports damage in a column it
+  did not need to read.
+- **Less work per row** in JSON and OTLP mapping, in building segment indexes, in
+  segment verification, and in flushes, which borrow their rows. The stored bytes
+  are the same.
+- **Memtable parts (ADR-0033):** batches of 256 rows or more keep their columns, and
+  queries share them. Batches below 64 rows, single events included, share blocks
+  of rows. Results are the same.
+- **StrataStudio has a new UI (ADR-0062)** that follows pgAdmin 4 in layout, names,
+  colours and shortcuts, and replaces the UI of ADR-0060. What StrataDB cannot do
+  stays in its place, disabled, and says why.
+  - **New:** workspaces and tabs that can be moved, split and maximised; an Explain
+    diagram and a Graph Visualiser; scripts, completion, find and replace,
+    formatting and macros in the Query Tool; Export Data, Search Objects,
+    preferences with a shortcut editor, and a high contrast theme.
+  - **Numbers keep all their digits,** also beyond 2^53. Before, the browser
+    rounded them.
+  - Query tabs come back after a reload, and an expired session asks for the
+    password without losing work.
+  - Two fonts, Roboto and Source Code Pro, are embedded under their own licences.
+- **429 answers** for a limit that a retry cannot get past (result rows, rows
+  scanned, `page_size`, memory the query alone exceeds, a batch larger than the
+  ingest region) say `"retryable": false` and carry no `Retry-After`.
+- A disconnect also cancels a query that is not streamed; it is logged as
+  `cancelled`.
+- A 401 or 403 is sent before its audit record is durable.
+- `async` durability uses one more thread (`sx-maint-wal`), so the thread budget is
+  `net + scan + blocking + 7`. A configuration at exactly the old limit is refused.
+- JSON parsing counts in the `validate` stage of `strata_insert_stage_seconds`, no
+  longer in `decode`.
+- `GET /api/v1/version` reports the formats really written, and 413 answers are JSON.
+- `parquet` 54 to 59.3.3 (CLI only; RUSTSEC-2026-0435 in `thrift`).
+
 ### Added
 - **StrataStudio (ADR-0041).** A pgAdmin-style web UI, `strata-studio
   serve`. It provides:
@@ -24,7 +108,7 @@
     attributes, ingest time, body, ids) skip segments that cannot match.
   - **Ordered `LIMIT`:** `ORDER BY column ... LIMIT k` skips segments that
     cannot reach the top k.
-  - **Older segments:** `strata index rebuild` adds statistics to them.
+  - **Older segments:** `strata indexes rebuild` adds statistics to them.
 - **Cardinality estimates (ADR-0049).** New segments record value
   distributions per column (footer extension 5, optional for older
   readers): HyperLogLog distinct counts, the 64 most common values and
@@ -38,7 +122,7 @@
     conjunct order.
   - **Configuration:** `[storage] column_sketches` (default on) and
     `[storage] column_stats` are now configurable.
-  - **Older segments:** `strata index rebuild` adds distributions to them.
+  - **Older segments:** `strata indexes rebuild` adds distributions to them.
 - **`approx_count_distinct(x)` (ADR-0050).** A new aggregate, usable with
   `GROUP BY`, `ORDER BY` and `LIMIT`.
   - **Accuracy:** exact up to 256 distinct values, then a HyperLogLog
@@ -75,8 +159,8 @@
     above 10× their usual p99 (at least 10 ms) for 30 s.
   - **`/ready`:** a `device` object with the state and the reason.
 - **StrataStudio, redesigned as a desktop-style admin workbench
-  (ADR-0060).** It follows the layout and palette of pgAdmin-style tools;
-  the code, icons and branding are its own.
+  (ADR-0060).** Its UI was replaced on 2026-12-26, see above. It followed the
+  layout and palette of pgAdmin-style tools; the code, icons and branding are its own.
   - **Menu bar:** File, Object, Tools, Help.
   - **Object Explorer:** a tree of servers, databases, tables, columns
     and live attribute keys, with right-click menus (View/Edit Data,

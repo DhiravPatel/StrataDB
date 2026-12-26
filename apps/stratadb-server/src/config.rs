@@ -25,7 +25,7 @@
 //! scan_threads = 8          # shared scan worker pool (default: effective CPUs)
 //! net_threads = 8           # async network runtime (default: effective CPUs)
 //! blocking_threads = 24     # blocking request workers (default: rest of the budget)
-//! # net + scan + blocking + 6 must not exceed 2 x effective CPUs + 32
+//! # net + scan + blocking + 7 must not exceed 2 x effective CPUs + 32
 //!
 //! [storage]
 //! memtable_max_bytes = 67108864
@@ -249,6 +249,12 @@ pub struct LimitsSection {
     /// Blocking request workers (default: the rest of the thread budget, up
     /// to one per admitted ingest + query request).
     pub blocking_threads: Option<usize>,
+    /// Open client connections (1..=1000000; default 10000; at most a
+    /// quarter of the soft RLIMIT_NOFILE).
+    pub max_connections: Option<usize>,
+    /// Time open requests get to finish after SIGTERM (1..=3600000 ms;
+    /// default 30000). Keep it below the service manager's stop timeout.
+    pub shutdown_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -501,6 +507,22 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
     }
     if let Some(v) = positive("limits.max_query_rows", l.max_query_rows)? {
         server.max_query_rows = v;
+    }
+    if let Some(v) = l.max_connections {
+        if !(1..=1_000_000).contains(&v) {
+            return Err(Error::invalid_input(
+                "limits.max_connections must be within 1..=1000000",
+            ));
+        }
+        server.conn.max_connections = v;
+    }
+    if let Some(v) = l.shutdown_timeout_ms {
+        if !(1..=3_600_000).contains(&v) {
+            return Err(Error::invalid_input(
+                "limits.shutdown_timeout_ms must be within 1..=3600000",
+            ));
+        }
+        server.conn.shutdown_timeout = Duration::from_millis(v);
     }
     let scan_threads = positive("limits.scan_threads", l.scan_threads)?;
     let net_threads = positive("limits.net_threads", l.net_threads)?;
@@ -818,6 +840,8 @@ impl Resolved {
                 "result_cache_bytes": self.server.result_cache_bytes,
                 "max_query_timeout_ms": self.server.max_query_timeout.as_millis() as u64,
                 "max_query_rows": self.server.max_query_rows,
+                "max_connections": self.server.conn.max_connections,
+                "shutdown_timeout_ms": self.server.conn.shutdown_timeout.as_millis() as u64,
                 "scan_threads": self.threads.scan,
                 "net_threads": self.threads.net,
                 "blocking_threads": self.threads.blocking,
@@ -893,6 +917,34 @@ impl Resolved {
 mod tests {
     use super::*;
 
+    #[test]
+    fn connection_limits() {
+        let with = |limits: &str| {
+            let f = parse(&format!(
+                "config_version = 1\ndata_dir = \"/x\"\n[limits]\n{limits}\n"
+            ))
+            .unwrap();
+            resolve(&f, &Overrides::default())
+        };
+        let d = with("").unwrap().server.conn;
+        assert_eq!(d, crate::net::ConnLimits::default());
+        // Leaves time to flush within the systemd unit's TimeoutStopSec=60.
+        assert!(d.shutdown_timeout < Duration::from_secs(60));
+        let r = with("max_connections = 50\nshutdown_timeout_ms = 1500").unwrap();
+        assert_eq!(r.server.conn.max_connections, 50);
+        assert_eq!(r.server.conn.shutdown_timeout, Duration::from_millis(1500));
+        assert_eq!(r.display()["limits"]["max_connections"], 50);
+        assert_eq!(r.display()["limits"]["shutdown_timeout_ms"], 1500);
+        for bad in [
+            "max_connections = 0",
+            "max_connections = 1000001",
+            "shutdown_timeout_ms = 0",
+            "shutdown_timeout_ms = 3600001",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
     fn parse(s: &str) -> Result<FileConfig> {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.toml");
@@ -959,10 +1011,10 @@ mod tests {
     #[test]
     fn thread_plan_respects_the_budget() {
         use crate::ThreadPlan;
-        // 10 CPUs: budget 52; defaults 10 net + 10 scan + 6 fixed, blocking
+        // 10 CPUs: budget 52; defaults 10 net + 10 scan + 7 fixed, blocking
         // fills the rest up to one per admitted request.
         let p = ThreadPlan::for_cpus(10, None, None, None, 32, 16).unwrap();
-        assert_eq!((p.budget, p.net, p.scan, p.blocking), (52, 10, 10, 26));
+        assert_eq!((p.budget, p.net, p.scan, p.blocking), (52, 10, 10, 25));
         assert_eq!(p.total(), 52);
         let small = ThreadPlan::for_cpus(10, None, None, None, 4, 2).unwrap();
         assert_eq!(small.blocking, 6, "no more than admitted requests");

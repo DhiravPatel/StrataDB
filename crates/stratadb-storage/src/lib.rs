@@ -11,16 +11,19 @@ pub mod scan;
 pub mod throttle;
 
 pub use engine::{
+    acquire_lock, acquire_lock_read_only, check_backup_destination, plaintext_files,
     read_backup_manifest, restore_backup, verify_backup, BackupManifest, BackupReport, CommitLevel,
     CompactionOptions, CompactionReport, Engine, EngineOptions, EngineStats, FlushReport,
-    IndexCheck, IndexRebuildReport, OpenReport, RestoreReport, RetentionReport, SegmentHandle,
-    SegmentIndexes, Snapshot, SnapshotIdentity, TenantUsage, UpgradeReport, WriteReceipt,
-    WriteTimings,
+    IndexCheck, IndexRebuildReport, OfflineSegments, OpenReport, RestoreReport, RetentionReport,
+    SegmentHandle, SegmentIndexes, Snapshot, SnapshotIdentity, TenantUsage, UpgradeReport,
+    WriteReceipt, WriteTimings, ENCRYPTED_TAIL,
 };
 pub use idempotency::IdempotencyKey;
 pub use manifest::{Manifest, RetentionPolicy, SegmentEntry};
 pub use memtable::{Chunk, MemView};
 pub use scan::{ColumnBatch, ColumnRequest, IndexField, MemChunk, Pruned, Pruning, ScanSource};
+/// Segment format version this build writes.
+pub use stratadb_segment::FORMAT_VERSION as SEGMENT_FORMAT_VERSION;
 /// WAL format versions this build writes (`WalOptions::format_version`).
 pub use stratadb_wal::format::{
     FORMAT_VERSION as WAL_FORMAT_VERSION, MIN_WRITE_VERSION as WAL_MIN_WRITE_VERSION,

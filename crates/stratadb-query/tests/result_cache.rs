@@ -176,6 +176,7 @@ fn ttl_and_limits_are_the_asking_querys() {
     };
     let err = execute(&e.snapshot(&t("a")), sql, &strict).unwrap_err();
     assert!(err.to_string().contains("more than 10 rows"), "{err}");
+    assert!(!err.is_retryable());
 }
 
 #[test]

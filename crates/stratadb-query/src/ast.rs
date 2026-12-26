@@ -188,8 +188,13 @@ pub enum Expr {
     Column(ColumnRef),
     Literal(Value),
     Cmp(Box<Expr>, CmpOp, Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    /// `a AND b AND ...`: two or more operands in written order (build it
+    /// with [`Expr::and`]). A chain is one flat node because every walk over
+    /// an expression recurses and only the size of the query limits a
+    /// chain's length.
+    And(Vec<Expr>),
+    /// `a OR b OR ...`, like `And` ([`Expr::or`]).
+    Or(Vec<Expr>),
     Not(Box<Expr>),
     IsNull {
         expr: Box<Expr>,
@@ -223,6 +228,29 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// `l AND r`; when `l` is an `AND` chain, `r` becomes its last operand
+    /// (`(a AND b) AND c` is `a AND b AND c`).
+    pub fn and(l: Expr, r: Expr) -> Expr {
+        match l {
+            Expr::And(mut v) => {
+                v.push(r);
+                Expr::And(v)
+            }
+            l => Expr::And(vec![l, r]),
+        }
+    }
+
+    /// `l OR r`, like [`Expr::and`].
+    pub fn or(l: Expr, r: Expr) -> Expr {
+        match l {
+            Expr::Or(mut v) => {
+                v.push(r);
+                Expr::Or(v)
+            }
+            l => Expr::Or(vec![l, r]),
+        }
+    }
+
     pub fn contains_agg(&self) -> bool {
         let mut found = false;
         self.walk(&mut |e| found |= matches!(e, Expr::Agg { .. }));
@@ -234,10 +262,11 @@ impl Expr {
         f(self);
         match self {
             Expr::Column(_) | Expr::Literal(_) => {}
-            Expr::Cmp(a, _, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            Expr::Cmp(a, _, b) => {
                 a.walk(f);
                 b.walk(f);
             }
+            Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| e.walk(f)),
             Expr::Not(e)
             | Expr::IsNull { expr: e, .. }
             | Expr::IsMissing { expr: e, .. }
@@ -270,14 +299,29 @@ fn fmt_lit(v: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     }
 }
 
+/// A chain as nested pairs: `((a OR b) OR c)`.
+fn fmt_chain(v: &[Expr], op: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    for _ in 1..v.len() {
+        f.write_str("(")?;
+    }
+    for (i, e) in v.iter().enumerate() {
+        if i == 0 {
+            write!(f, "{e}")?;
+        } else {
+            write!(f, " {op} {e})")?;
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Expr::Column(c) => write!(f, "{c}"),
             Expr::Literal(v) => fmt_lit(v, f),
             Expr::Cmp(a, op, b) => write!(f, "{a} {} {b}", op.as_str()),
-            Expr::And(a, b) => write!(f, "({a} AND {b})"),
-            Expr::Or(a, b) => write!(f, "({a} OR {b})"),
+            Expr::And(v) => fmt_chain(v, "AND", f),
+            Expr::Or(v) => fmt_chain(v, "OR", f),
             Expr::Not(e) => write!(f, "NOT {e}"),
             Expr::IsNull { expr, negated } => {
                 write!(f, "{expr} IS {}NULL", if *negated { "NOT " } else { "" })

@@ -13,6 +13,10 @@ pub mod event;
 pub mod json;
 pub mod otlp;
 pub mod otlp_proto;
+#[cfg(test)]
+mod reference;
+mod tape;
+pub mod text;
 pub mod validate;
 pub mod value;
 

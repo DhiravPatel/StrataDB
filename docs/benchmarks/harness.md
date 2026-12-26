@@ -28,7 +28,7 @@ Unknown keys are rejected.
 | top | `name`, `description` |
 | `[dataset]` | `profile` (testkit profile), `events`, `tenants`, `seed`, `batch_size`, `flush_every` (optional: deterministic segment layout) |
 | `[engine]` | `durability` = `async` \| `sync` \| `group_commit` (**required**, Part V.8), `group_commit_delay_ms`, `bloom`, `ngram`, `compression`, `shredding`, `memtable_max_bytes`, `adaptive_group_delay`, `memory_accounting` (default true: a server-like, unlimited memory tracker tree; `false` for A/B) |
-| `[query_options]` | `parallelism` (0 = default), `vectorized`, `map_projection`, `target_ms_per_worker` (0 = always `parallelism` workers) |
+| `[query_options]` | `parallelism` (0 = default), `vectorized` (default true), `map_projection` (default true), `target_ms_per_worker` (0 = always `parallelism` workers) |
 | `[run]` | `warmup`, `repetitions` (≥ 5, STRATA-SYS-19-001), `cache` (only `"warm"`: a valid cold run needs a dropped page cache and an idle device, STRATA-SYS-01-009) |
 | `[[query]]` | `id`, `sql` (placeholders `{trace_id}`, `{request_id}`, `{t_start}`, `{t_end}`, `{t_recent}`, `{t_mid_lo}`, `{t_mid_hi}`), `tenant`, `[query.expect]` |
 | `[[load]]` | `id`, `kind` = `ingest` \| `query`, `mode` = `open` \| `closed`, `rate_per_s` (open), `duration_s`, `workers`, `batch_size` (ingest), `query` (a `[[query]]` id) |
@@ -51,6 +51,40 @@ Background flush timing is not deterministic, and a run with a different
 segment layout can legitimately prune differently. After a deterministic
 load, the engine is reopened with background flushing for the query and
 load phases.
+
+### Correction (2026-12-26): runs without `[query_options]`
+Until this correction, a scenario without a `[query_options]` section ran with
+`vectorized` and `map_projection` **off**. A section, even an empty one, turned
+them on. The cause was a derived `Default` in
+`apps/stratadb-bench/src/scenario.rs`. None of the scenarios in
+`benchmarks/scenarios/` has the section, so their queries ran on the reference
+path: filters evaluated per row, and whole attribute maps decoded. The server
+runs with both options on.
+
+All 109 manifests committed with these 13 reports record
+`"vectorized": false, "map_projection": false` under
+`engine_settings.query_options`:
+
+- 2026-11-26: adaptive-group-commit, columnar-wal, commit-wakeup-and-inflight,
+  io-engine, io-write-path, memory-accounting, p0-measurement-system, scan-pool,
+  scan-source-seam;
+- 2026-11-27: columnar-memtable, hash-aggregation, typed-columns-selection,
+  workload-classes.
+
+What this means for them:
+- **Comparisons:** both sides of each A/B ran on the same path, so the ratios
+  compare like with like, but on the reference path. They do not show what the
+  change gains or costs with vectorized filters and key projection on.
+- **Absolute query times and CPU per row** do not describe the server. Do not
+  quote them as its speed, and do not compare them with later runs.
+- **Ingest, WAL and commit figures** do not depend on these options.
+- **The cost ledger** (`strata-bench ledger`) does not read scenarios and is not
+  affected.
+
+`compare` matches runs by scenario, runner and durability, not by query options,
+so start a new baseline: a run from before the correction is not a valid baseline
+for one after it. Reports from 2026-11-28 on name no scenario run, and
+2026-11-27-string-kernels rejected its own as unusable.
 
 ## What a run produces
 `DIR/manifest.json` (STRATA-SYS-19-004) records:

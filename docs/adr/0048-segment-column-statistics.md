@@ -89,8 +89,8 @@ engine's comparisons.
   segment format versions are unchanged (as with tag 3). A segment without
   the extension is never pruned by statistics.
 - **Index check and rebuild:**
-  - `strata index check` reports segments without statistics as *stale*,
-    and `strata index rebuild` adds them.
+  - `strata indexes verify` reports segments without statistics as *stale*,
+    and `strata indexes rebuild` adds them.
   - The check also reports statistics that rule out a stored value as a
     false negative.
 - **Undecodable statistics** are ignored with a warning, as are statistics

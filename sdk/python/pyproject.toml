@@ -1,0 +1,16 @@
+# For local installs (`pip install ./sdk/python`); not published anywhere.
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stratadb-client"
+version = "0.0.1" # the workspace version (Cargo.toml)
+description = "Python client SDK for the StrataDB HTTP API"
+requires-python = ">=3.9"
+# Package indexes such as PyPI refuse uploads with this classifier. The
+# license is not declared yet: docs/adr/0016-license.md.
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.setuptools]
+packages = ["stratadb_client"]

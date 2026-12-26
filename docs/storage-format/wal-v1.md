@@ -37,12 +37,21 @@ Record types:
    are allowed only if all are ≤ the manifest's `flushed_through_seq`.
 5. First invalid frame in the **final** segment: if any checksum-valid frame
    with `seq ≥ expected` exists later in the file ⇒ fail (`Corruption`),
-   unless the operator selects `ForceTruncate`. Otherwise truncate there and fsync.
+   unless the operator discards the tail (`strata wal truncate-damaged`, or
+   `ForceTruncate` in the library). Otherwise truncate there and fsync.
 6. Invalid frame in a non-final segment ⇒ fail.
 7. Unknown record type with a valid checksum ⇒ `Unsupported` (newer writer).
 8. Records with `seq ≤ flushed_through_seq` are skipped (already in segments).
 9. Next sequence = `max(last frame seq, flushed_through_seq) + 1`; if that is not
-   contiguous with the final segment, a new segment is created.
+   contiguous with the final segment, a new segment is created. So it is when
+   the final segment is encrypted, encryption is on, or its format version is
+   not the one being written. An empty final segment is then replaced (same
+   base, same name).
+10. A process that was killed may have left the final segment's bytes only in
+   the page cache. Recovery fsyncs that segment before it appends to it or
+   creates the next one, so rule 6 never meets a torn tail that power loss
+   caused. Before appending it also fsyncs the directory: the kill may have
+   come between a rotation's rename and its directory fsync.
 
 ## Rotation
 Before rotation the active segment is fsynced. The new segment is created as
@@ -52,3 +61,9 @@ Before rotation the active segment is fsynced. The new segment is created as
 Closed segment *i* covers `[base_i, base_{i+1} − 1]`. It may be deleted once
 `base_{i+1} − 1 ≤ flushed_through_seq` of a **durable** manifest. Deletion is
 oldest-first, followed by a directory fsync. The active segment is never deleted.
+
+A segment that cannot be deleted stays listed and is tried again at the next
+flush; deletion goes on with the newer ones. That can leave a hole after the old
+segment. Rule 4 accepts it, because all its sequences are
+≤ `flushed_through_seq`; a power loss that keeps only some of the unlinks leaves
+the same state.

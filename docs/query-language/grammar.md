@@ -42,8 +42,17 @@ string      = "'" { char | "''" } "'" ;
 `INTERVAL` strings are `<positive integer> <unit>` with units
 `ns, us, ms, s|second(s), m|min|minute(s), h|hour(s), d|day(s)`.
 
-Limits (defaults, `ParseLimits`): query ≤ 64 KiB, expression nesting ≤ 64,
-IN list ≤ 10 000 items.
+Limits (defaults, `ParseLimits`). A query over one is rejected with
+`invalid_input` and a message that names the limit:
+- query text ≤ 64 KiB;
+- expression nesting ≤ 64. The expression itself is one level; every
+  parenthesised expression, function argument and `NOT` inside another is one
+  more. The items of an `AND`/`OR` chain or an `IN` list are not nested in each
+  other, so only the size of the query limits the length of a chain;
+- `IN` list ≤ 10 000 items.
+
+These limits keep every query far from the end of a thread's stack, which would
+end the server (`crates/stratadb-query/tests/deep_queries.rs`).
 
 Not supported (rejected): joins, subqueries, arithmetic, `HAVING`, `DISTINCT`,
 `OFFSET`, window functions, regex, functions other than those listed, any

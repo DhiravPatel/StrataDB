@@ -161,6 +161,7 @@ fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
                "scopeLogs": [{"scope": {"name": "n"}, "logRecords": [{"timeUnixNano": "1795170600000000000", "severityNumber": 17,
                "body": {"kvlistValue": {"values": [{"key": "a", "value": {"arrayValue": {"values": [{"intValue": "1"}, {"bytesValue": "AAE="}]}}}]}},
                "traceId": "5B8EFFF798038103D269B633813FC60C", "attributes": [{"key": "d", "value": {"doubleValue": 1.5}}]}]}]}]}).to_string().into_bytes(),
+        br#"{"$serde_json::private::RawValue":"{\"body\":1}"}"#.to_vec(),
     ];
     // Real cursors of the `cursor` target's queries (selector byte + rest).
     let mut cursors: Vec<Vec<u8>> = Vec::new();

@@ -186,6 +186,20 @@ struct Bitmap {
 }
 
 impl Bitmap {
+    /// `len` set bits.
+    fn ones(len: usize) -> Self {
+        let mut words = vec![u64::MAX; len.div_ceil(64)];
+        // Bits past the end stay clear, as `push` leaves them.
+        if let (Some(last), 1..) = (words.last_mut(), len % 64) {
+            *last = (1u64 << (len % 64)) - 1;
+        }
+        Self { words, len }
+    }
+
+    fn clear(&mut self, i: usize) {
+        self.words[i / 64] &= !(1u64 << (i % 64));
+    }
+
     fn push(&mut self, v: bool) {
         if self.len.is_multiple_of(64) {
             self.words.push(0);
@@ -325,7 +339,7 @@ impl StrColumn {
     /// A dictionary-encoded column: `codes[i] == 0` is missing, `k` is
     /// `dict[k - 1]`. Fails on an out-of-range code.
     pub fn from_dict(dict: Vec<String>, codes: Vec<u32>) -> Result<Self> {
-        if codes.iter().any(|c| *c as usize > dict.len()) {
+        if codes.iter().max().is_some_and(|c| *c as usize > dict.len()) {
             return Err(Error::corruption("column", "dictionary code out of range"));
         }
         let missing = codes.iter().filter(|c| **c == 0).count();
@@ -472,6 +486,52 @@ impl RawValues {
             }
         }
     }
+}
+
+/// Decode an `OptStr` chunk (per row: uvarint(len + 1) then the bytes, or 0
+/// for missing) into a plain string column.
+pub fn decode_opt_strs(buf: &[u8], rows: usize) -> Result<StrColumn> {
+    if rows > buf.len() {
+        return Err(Error::corruption("column", "row count exceeds chunk size"));
+    }
+    let invalid = |e: String| Error::corruption("column", format!("invalid UTF-8: {e}"));
+    let mut d = Decoder::new(buf, "column chunk");
+    let mut offsets = Vec::with_capacity(rows + 1);
+    offsets.push(0u32);
+    let mut text = Vec::with_capacity(buf.len());
+    let mut valid: Option<Bitmap> = None;
+    let mut missing = 0;
+    for row in 0..rows {
+        match d.get_uvarint()? {
+            0 => {
+                missing += 1;
+                valid.get_or_insert_with(|| Bitmap::ones(rows)).clear(row);
+            }
+            n => {
+                let len = usize::try_from(n - 1)
+                    .map_err(|_| Error::corruption("column", "length overflow"))?;
+                text.extend_from_slice(d.get_raw(len)?);
+            }
+        }
+        let end = u32::try_from(text.len())
+            .map_err(|_| Error::invalid_input("string column larger than 4 GiB"))?;
+        offsets.push(end);
+    }
+    d.expect_end()?;
+    // Every value is valid UTF-8 exactly when all of them back to back are and
+    // each one starts and ends on a character boundary.
+    let text = String::from_utf8(text).map_err(|e| invalid(e.to_string()))?;
+    if !offsets.iter().all(|o| text.is_char_boundary(*o as usize)) {
+        return Err(invalid("a character is cut".to_owned()));
+    }
+    Ok(StrColumn {
+        repr: StrRepr::Plain {
+            offsets: std::sync::Arc::new(offsets),
+            text: std::sync::Arc::new(text),
+            valid: valid.map(std::sync::Arc::new),
+            missing,
+        },
+    })
 }
 
 /// Validate an `OptValue` chunk and index its values without decoding them.
@@ -704,6 +764,80 @@ mod tests {
                 prop_assert_eq!(plain.get(i), v.as_deref());
             }
         }
+    }
+
+    /// The string chunk decoder before the text was validated as a whole:
+    /// one UTF-8 check per row.
+    fn decode_opt_strs_reference(buf: &[u8], rows: usize) -> Result<StrColumn> {
+        if rows > buf.len() {
+            return Err(Error::corruption("column", "row count exceeds chunk size"));
+        }
+        let mut d = Decoder::new(buf, "column chunk");
+        let mut v = StrBuilder::with_capacity(rows, buf.len());
+        for _ in 0..rows {
+            let n = d.get_uvarint()?;
+            if n == 0 {
+                v.push(None)?;
+            } else {
+                let len = usize::try_from(n - 1)
+                    .map_err(|_| Error::corruption("column", "length overflow"))?;
+                let raw = d.get_raw(len)?;
+                let s = std::str::from_utf8(raw)
+                    .map_err(|e| Error::corruption("column", format!("invalid UTF-8: {e}")))?;
+                v.push(Some(s))?;
+            }
+        }
+        d.expect_end()?;
+        Ok(v.finish())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// Damaged lengths move row boundaries, also into a character, and
+        /// damaged text is invalid by itself: each is rejected as before, and
+        /// what is accepted has the same rows, offsets and bitmap.
+        #[test]
+        fn opt_str_chunks_agree_with_reference(
+            vals in proptest::collection::vec(proptest::option::of("[a\u{e9}\u{4e2d}\u{1f600}]{0,4}"), 1..150),
+            damage in proptest::collection::vec((any::<prop::sample::Index>(), -3i8..=3), 0..4),
+            extra in -1i32..=1,
+        ) {
+            let mut e = stratadb_common::codec::Encoder::new();
+            for v in &vals {
+                match v {
+                    None => e.put_uvarint(0),
+                    Some(s) => {
+                        e.put_uvarint(s.len() as u64 + 1);
+                        e.put_raw(s.as_bytes());
+                    }
+                }
+            }
+            let mut b = e.into_inner();
+            for (i, x) in damage {
+                let i = i.index(b.len());
+                b[i] = b[i].wrapping_add_signed(x);
+            }
+            let rows = vals.len().saturating_add_signed(extra as isize);
+            match (decode_opt_strs(&b, rows), decode_opt_strs_reference(&b, rows)) {
+                (Ok(new), Ok(old)) => {
+                    prop_assert_eq!(&new, &old);
+                    prop_assert_eq!(new.null_count(), old.null_count());
+                    prop_assert_eq!(format!("{new:?}"), format!("{old:?}"));
+                }
+                (Err(new), Err(old)) => prop_assert_eq!(new.kind(), old.kind()),
+                (new, old) => prop_assert!(false, "{:?} vs {:?}", new, old),
+            }
+        }
+    }
+
+    #[test]
+    fn opt_str_chunk_with_cut_character_is_rejected() {
+        // "é" split over two rows: valid back to back, not by itself.
+        let b = [2, 0xc3, 2, 0xa9];
+        assert!(std::str::from_utf8(&[0xc3, 0xa9]).is_ok());
+        assert!(decode_opt_strs(&b, 2).is_err());
+        assert!(decode_opt_strs(&[3, 0xc3, 0xa9, 1], 2).is_ok());
     }
 
     #[test]

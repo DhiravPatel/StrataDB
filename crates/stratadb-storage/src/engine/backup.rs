@@ -22,7 +22,10 @@
 //!
 //! # Atomicity
 //! The backup is assembled in `<dest>.tmp` and renamed into place after every
-//! file and directory is fsynced; an interrupted backup never looks complete.
+//! file and directory is fsynced, so nothing incomplete is ever at `<dest>`.
+//! A backup killed on the way leaves `<dest>.tmp` behind, possibly with its
+//! `BACKUP` file already written: that name means unfinished ([`BackupManifest::unfinished`]).
+//! Listings skip it, and the next backup to `<dest>` replaces it.
 
 use std::fs;
 
@@ -165,6 +168,12 @@ impl BackupManifest {
         Ok(out)
     }
 
+    /// Whether `dir` is where a backup is assembled (`<dest>.tmp`) instead of a
+    /// published one: it is still being written, or its process died.
+    pub fn unfinished(dir: &Path) -> bool {
+        dir.extension().is_some_and(|x| x == "tmp")
+    }
+
     /// Parse and validate a `BACKUP` file (public for fuzzing and tooling).
     pub fn decode(b: &[u8]) -> Result<Self> {
         let loc = BACKUP_FILE;
@@ -225,9 +234,15 @@ impl BackupManifest {
     }
 }
 
-/// A backup's manifest (envelope checksum only; no file verification). For
-/// listings; use [`verify_backup`] before trusting the data.
+/// A published backup's manifest (envelope checksum only; no file
+/// verification). For listings; use [`verify_backup`] before trusting the data.
 pub fn read_backup_manifest(dir: &Path) -> Result<BackupManifest> {
+    if BackupManifest::unfinished(dir) {
+        return Err(Error::invalid_input(format!(
+            "{} is an unfinished backup",
+            dir.display()
+        )));
+    }
     let raw = stratadb_common::io::read_file(
         &*stratadb_common::io::default_io(),
         &dir.join(BACKUP_FILE),
@@ -357,10 +372,27 @@ pub fn restore_backup(
     })
 }
 
+/// Whether a backup can be made at `dest`: nothing or an empty directory there,
+/// and no name that marks an unfinished backup. [`Engine::backup`] checks this
+/// itself; it is public for a caller that does more before the backup.
+pub fn check_backup_destination(dest: &Path) -> Result<()> {
+    if BackupManifest::unfinished(dest) {
+        // Never listed, and deleted by a backup to the name without it.
+        return Err(Error::invalid_input(
+            "a backup destination cannot end in .tmp: that marks an unfinished backup",
+        ));
+    }
+    ensure_absent_or_empty(dest, "backup destination")
+}
+
 impl Shared {
     pub(super) fn backup(&self, dest: &Path) -> Result<BackupReport> {
         let started = Instant::now();
-        ensure_absent_or_empty(dest, "backup destination")?;
+        // One at a time: a second backup to the same destination would delete
+        // `<dest>.tmp` under the first, which could then publish what is left.
+        static RUNNING: Mutex<()> = Mutex::new(());
+        let _running = RUNNING.lock();
+        check_backup_destination(dest)?;
         self.flush()?;
         // Capture the manifest and pin its segments atomically w.r.t. maintenance.
         let (man, pinned): (Manifest, Vec<Arc<SegmentHandle>>) = {

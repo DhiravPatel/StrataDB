@@ -26,24 +26,28 @@ and from monitoring (for example daily with `--config`, alerting on `warn`).
 | `memory` | — | memtable × 2 + `max_concurrent_queries` × 256 MiB query budget exceeds physical RAM |
 | `lock` | — | another process holds the writer lock (results may be mid-flush) |
 | `disk` | — | free space below the default write reserve |
-| `encryption` | keyring cannot be opened with the given key | encrypted but no `--key-file` (manifest/segment checks are skipped), or a key given for an unencrypted directory |
+| `encryption` | keyring cannot be opened with the given key | encrypted but no key (manifest/segment checks are skipped), a key given for an unencrypted directory, or files left in the clear in an encrypted one (the query log's and `quarantine/` included; docs/runbooks/encryption.md) |
 | `manifest`, `format_compatibility` | undecodable, or a format newer than this binary | — |
 | `segments` | checksum, footer, Bloom or n-gram extension fails verification | — |
-| `indexes` (with `--deep`) | a Bloom or n-gram filter would skip a segment that contains a matching value (false negative) | — |
+| `indexes` (with `--deep`) | a Bloom filter, n-gram filter or column statistic would skip a segment that contains a matching value (false negative), or cannot be decoded | — |
 | `unreferenced` | — | quarantined files present |
 | `wal` | damage that may hold acknowledged data | torn tail (normal after a crash) |
 | `fd_limit` | soft `RLIMIT_NOFILE` < segments + WAL segments + 256 | limit < 4× that |
 | `clock` | — | a segment was created in the future (clock moved backwards) |
 | `tls` (with `--config` and `[tls]`) | cert/key does not load, or the certificate has expired | expires within 30 days; key file readable by group/other |
-| `backups` (with `--config` and `[backup] dir`) | — | no backup, an unreadable `BACKUP` manifest, or the newest is older than `--max-backup-age-hours` |
+| `backups` (with `--config` and `[backup] dir`) | — | no backup, an unreadable `BACKUP` manifest, an unfinished one (`<name>.tmp`: running, or left by a killed process), or the newest is older than `--max-backup-age-hours` |
 | `tokens` | — | token store mode is not 600 |
 | `audit` | hash chain broken | — |
 
 ### Notes
 
+- **Key.** `--key-file` or `STRATADB_KEY_FILE`; without either, `[encryption]
+  key_file` of the file given with `--config`.
 - **Deep index verification** (`--deep`) reads every row, so it costs as
-  much as a full scan. To fix a failure, run `strata indexes rebuild`, which
-  rewrites the segment while the server is stopped.
+  much as a full scan. It looks for false negatives like `strata indexes
+  verify`, which also reports indexes that do not match the current settings.
+  To fix a failure, run `strata indexes rebuild`, which rewrites the segment
+  while the server is stopped.
 - **File descriptor limit.** The limit checked is the one in effect for the
   `strata` process. Run doctor under the same service manager settings as the
   server (systemd `LimitNOFILE=65536`, or `ulimit -n` in the container

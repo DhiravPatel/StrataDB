@@ -1,576 +1,450 @@
-// The Query Tool, laid out like desktop database query tools:
+// One Query Tool: connection bar, toolbar, a dock of panels, status bar.
 //
-//   toolbar   Open · Save | Execute (F5) · Explain (F7) · Explain Analyze
-//             (Shift+F7) · Stop (Esc) | row limit | Download (F8) | Clear
-//             … execute options: work class, timeout
-//   top       [Query] [Query History]           editor with line numbers
-//   ─ splitter ─
-//   bottom    [Data Output] [Messages] [Explain] paged grid with typed
-//             column headers, server messages, plans
-//   status    Total rows · Query complete 00:00:00.123 · Ln 1, Col 1
+//   Query, Query History | Scratch Pad
+//   Data Output, Messages (js/results), Explain (js/explain)
 //
-// Queries run through the studio proxy with a query id (cancellable),
-// are paged when the server allows it, and are kept in a per-server
-// history.
+//   const tool = createQueryTool({ id, server, sql, object, file });    a view, and:
+//   tool.server  tool.running  tool.run (see js/query/runner.js)  tool.results  tool.explain
+//   tool.execute(mode, { cursor })  tool.runMacro(macro)  tool.cancel()
+//   tool.openFile()  tool.saveFile()  tool.saveFileAs()  tool.dirty  tool.clear()
+//   tool.setServer(name)  tool.showPanel(id)  tool.switchPanel()  tool.resetLayout()
+//   tool.editor (js/editor.js)  tool.find (js/query/find.js)  tool.complete()
+//   tool.object  tool.view()  tool.setView(view)   View Data tabs, see js/query/toolbar.js
+//   tool.limit  tool.setLimit(n)                   rows, 0 for no limit
+//   tool.state()                                   for createQueryTool after a reload: { server, sql, draft, object, file }
+//
+// The panels below the editor implement the "result view" interface, called
+// with the runs of this tool: { panels, started, received, failed, message,
+// dispose }. host, which they get, is documented in js/results/index.js.
 
-import { h, replace, clear, fmt, errorBox, empty, toast, randomId, storageGet, storageSet, badge } from './dom.js';
-import { server } from './api.js';
+import { h } from './dom.js';
+import { fmt, plural, stamp } from './util.js';
+import { TABLES } from './schema.js';
 import { createEditor } from './editor.js';
-import { toCSV, toJSON, download, stamp } from './export.js';
-import { icon } from './icons.js';
-import { openMenuAt } from './menu.js';
+import { statements } from './sql.js';
+import { button } from './ui/button.js';
+import { openDialog } from './ui/dialog.js';
+import { checkbox } from './ui/field.js';
+import { matches } from './ui/keys.js';
+import { createToolbar } from './ui/toolbar.js';
+import { toast } from './ui/toast.js';
+import { commands } from './shell/commands.js';
+import { createDock } from './shell/dock.js';
+import { emit, on } from './shell/events.js';
+import { prefs } from './shell/prefs.js';
+import { servers } from './shell/servers.js';
+import { workspace } from './shell/workspace.js';
+import { createResults } from './results/index.js';
+import { createExplain } from './explain/index.js';
+import { createRunner } from './query/runner.js';
+import { createCompletion } from './query/complete.js';
+import { connectionLabel, createConnectionBar } from './query/connection.js';
+import { createFind } from './query/find.js';
+import { addHistory, createHistory } from './query/history.js';
+import { macroForKey, sqlOf } from './query/macros.js';
+import { createScratchPad } from './query/scratch.js';
+import { askToSave, pickFile, saveFile, saveFileAs } from './query/files.js';
+import { createStatusBar } from './query/statusbar.js';
+import { parseView, toolbarGroups, viewSql } from './query/toolbar.js';
 
-const HISTORY_MAX = 100;
-const HISTORY_SQL_MAX = 16 * 1024;
-const CELL_PREVIEW = 200;
-const MESSAGES_MAX = 200;
-const FILE_MAX_BYTES = 1 << 20;
-const SPLIT_KEY = 'strata-studio:qt-split';
+export { connectionLabel };
 
-function historyKey(conn) {
-  return `strata-studio:history:${conn}`;
+const MAX_SCRIPT = 200;  // statements
+const LAYOUT = {
+  dir: 'column', children: [
+    { dir: 'row', size: 40, children: [{ stack: 'top', size: 72, tabs: ['query', 'history'] }, { stack: 'scratch', size: 28, tabs: ['scratch'] }] },
+    { stack: 'results', size: 60, tabs: ['data', 'messages'] },
+  ],
+};
+
+/** Refused, cancelled or failed: why a run ended. */
+function endOf(e) {
+  const code = (e.body && (e.body.code || e.body.error)) || '';
+  if (e.status === 499 || /^cancell?ed$/i.test(code)) return 'cancelled';
+  return isRefused(e) ? 'refused' : 'failed';
 }
 
-export function loadHistory(conn) {
-  const v = storageGet(historyKey(conn), []);
-  return Array.isArray(v) ? v.slice(0, HISTORY_MAX) : [];
+/** The server did not run it; a query that is over a limit by itself (not retryable) did run and failed. */
+const isRefused = ({ status, body }) => (body && ['TOO_MANY_QUERIES', 'SERVER_OVERLOADED'].includes(body.code)) || (status === 429 && !(body && body.retryable === false));
+
+function progressText(s) {
+  if (s.state !== 'queued') return `Running (${s.class})${s.cancel_requested ? ', cancelling' : ''}...`;
+  const at = s.queue_position === null || s.queue_position === undefined ? '' : `, position ${s.queue_position}`;
+  return `Queued (${s.class}${at})...`;
 }
 
-function pushHistory(conn, entry) {
-  const sql = entry.sql.slice(0, HISTORY_SQL_MAX);
-  const list = loadHistory(conn).filter(e => e.sql !== sql);
-  list.unshift({ ...entry, sql });
-  storageSet(historyKey(conn), list.slice(0, HISTORY_MAX));
+/** Continue or Cancel, with a box that turns the question off. Resolves true to continue. */
+function askFirst({ title, body, pref, onClosed }) {
+  return new Promise(resolve => {
+    let answer = false;
+    const never = checkbox({ label: "Don't ask again" });
+    const go = button({ label: 'Continue', icon: 'check', kind: 'primary', onClick: () => { answer = true; if (never.input.checked) prefs.set(pref, false); dlg.close(); } });
+    const dlg = openDialog({ title, width: 600, body: h('div', { class: 'dialog-message' }, body), left: [never.el], right: [button({ label: 'Cancel', icon: 'close', onClick: () => dlg.close() }), go], onClosed: () => { if (onClosed) onClosed(); resolve(answer); } });
+    go.focus();
+  });
 }
 
-function cellView(v) {
-  if (v === undefined) return { text: '', cls: 'missing', title: 'missing' };
-  if (v === null) return { text: '[null]', cls: 'null', title: 'null' };
-  if (typeof v === 'object') {
-    const s = JSON.stringify(v);
-    return { text: s.length > CELL_PREVIEW ? `${s.slice(0, CELL_PREVIEW)}…` : s, cls: 'obj' };
+/** Shows the statement that is about to run. */
+function askToRun(sql) {
+  const text = createEditor({ value: sql, label: 'Query' });
+  text.input.readOnly = true;
+  const box = h('div', { class: 'query-preview' }, text.el);
+  box.style.height = `${Math.min(12, text.lineCount) * 20 + 10}px`;
+  return askFirst({ title: 'Execute query', body: ['Do you want to run this query -', box], pref: 'query.cursorWarning', onClosed: text.dispose });
+}
+
+/** Where the server's error is, in characters of the statement that was sent; -1 when it does not say. */
+function errorOffset(run, e) {
+  const m = e.status === 400 && /at offset (\d+)/.exec((e.body && e.body.message) || '');
+  return m ? new TextDecoder().decode(new TextEncoder().encode(run.sql).slice(0, Number(m[1]))).length - run.prefix : -1;
+}
+
+/** draft: the text to show when it is not the saved one, which is sql or that of the file. */
+export function createQueryTool({ id, server, sql = '', draft = null, object = '', file = null }) {
+  const options = { pageSize: prefs.get('query.pageSize'), timeout: prefs.get('query.timeout'), workloadClass: prefs.get('query.workloadClass') };
+  let name = server;
+  let source = { name: '', eol: 'LF', handle: null, ...file };  // the file, once there is one
+  let saved = file ? file.text : sql;
+  let savedEol = source.eol;
+  let limit = 0;
+  let last = null;          // { list, mode } of the last run
+  let wasDirty = false;
+  let writing = false;      // the tool itself changes the text of a View Data tab
+  let dismiss = () => {};   // closes the notification of the last run
+  let tool = null;
+
+  const status = createStatusBar({ onEol: eol => { source.eol = eol; status.eol = eol; drawDirty(); } });
+  const editor = createEditor({ value: saved, label: 'SQL editor', onCursor: status.cursor, onChange: textChanged });
+  const find = createFind(editor);
+  const completion = createCompletion(editor, { tables });
+  const runner = createRunner({ server: () => name, options: () => ({ ...options, limit }), events: { started, progress, received, failed, finished: changed } });
+  status.eol = source.eol;
+
+  function tables() {
+    const { schema } = servers.data(name);
+    return (schema && schema.ok && schema.v.tables) || TABLES;
   }
-  if (typeof v === 'number') return { text: String(v), cls: 'num' };
-  if (typeof v === 'boolean') return { text: String(v), cls: 'bool' };
-  const s = String(v);
-  return { text: s.length > CELL_PREVIEW ? `${s.slice(0, CELL_PREVIEW)}…` : s, cls: '' };
-}
 
-/** The type label under a column name, from the first non-empty value. */
-export function columnType(rows, c) {
-  for (const r of rows) {
-    const v = r[c];
-    if (v === undefined || v === null) continue;
-    if (typeof v === 'number') return Number.isInteger(v) ? 'integer' : 'double';
-    if (typeof v === 'boolean') return 'boolean';
-    if (typeof v === 'object') return Array.isArray(v) ? 'list' : 'map';
-    if (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/.test(v)) return 'timestamp';
-    return 'string';
-  }
-  return 'unknown';
-}
+  // ---------------------------------------------------------------------------
+  // What the result views may use
 
-/** 00:00:00.123 */
-function clock(ms) {
-  if (!isFinite(ms)) return '–';
-  const t = Math.max(0, Math.round(ms));
-  const p = (n, w = 2) => String(n).padStart(w, '0');
-  return `${p(Math.floor(t / 3600000))}:${p(Math.floor(t / 60000) % 60)}:${p(Math.floor(t / 1000) % 60)}.${p(t % 1000, 3)}`;
-}
-
-/**
- * `columnTypes`: a function returning declared types by column name (from
- * the server's schema), used before inferring a type from the values.
- */
-export function createQueryTool(conn, { sql = '', columnTypes = () => new Map() } = {}) {
-  const srv = server(conn);
-  const st = {
-    running: false, queryId: null, startedAt: 0, timer: null, poll: null,
-    sql: '', paginate: true, explain: false, pages: [], pageIndex: 0, columns: [],
-    last: null, disposed: false, lastMode: 'run',
+  const host = {
+    get tool() { return tool; },
+    args: { get tool() { return tool; } },
+    server: () => name,
+    columnTypes: () => servers.columnTypes(name),
+    isRunning: () => runner.running,
+    loadPage: () => runner.loadPage(),
+    rerun: () => { if (last) runner.execute(last.list, last.mode); },
+    show(panel, { focus = false } = {}) {
+      dock.openPanel(panel, { stack: dock.stackOf('data') || dock.stackOf('messages'), activate: false });
+      dock.activate(panel, { focus });
+    },
+    close: panel => dock.close(panel, { force: true }),
+    rowsSelected: status.selected,
+    changed,
+  };
+  const views = [createResults(host), createExplain(host)];
+  const history = createHistory({ conn: () => name, onPick: text => { editor.value = text; tool.showPanel('query'); } });
+  const queryPanel = {
+    el: editor.el, focus: editor.focus,
+    tabMenu: () => [{ label: 'Scratch Pad', checked: dock.has('scratch'), onClick: () => (dock.has('scratch') ? dock.close('scratch') : dock.reset()) }],
   };
 
-  // ---------------------------------------------------------------------------
-  // Toolbar
-
-  const tb = (ic, label, onClick, cls) => h('button', { class: ['tool-btn', cls], type: 'button', title: label, 'aria-label': label, onclick: onClick }, icon(ic));
-  const fileInput = h('input', { type: 'file', accept: '.sql,.txt,text/plain', class: 'visually-hidden', tabindex: -1, 'aria-hidden': 'true' });
-  const openBtn = tb('open', 'Open File', () => fileInput.click());
-  const saveBtn = tb('save', 'Save File', saveFile);
-  const runBtn = tb('play', 'Execute query (F5); runs the selection if any', () => run('run'), 'run');
-  const explainBtn = tb('explain', 'Explain (F7)', () => run('explain'));
-  const analyzeBtn = tb('analyze', 'Explain Analyze (Shift+F7)', () => run('analyze'));
-  const cancelBtn = tb('stop', 'Cancel query (Esc)', cancel, 'stop');
-  cancelBtn.disabled = true;
-  const limit = h('select', { class: 'tool-select', title: 'Rows per page', 'aria-label': 'Rows per page' },
-    [['100', '100 rows'], ['500', '500 rows'], ['1000', '1000 rows'], ['5000', '5000 rows'], ['50', '50 rows']].map(([v, l]) => h('option', { value: v }, l)));
-  limit.value = String(storageGet('strata-studio:qt-limit', '1000'));
-  limit.addEventListener('change', () => storageSet('strata-studio:qt-limit', limit.value));
-  const dlBtn = tb('download', 'Download results (F8 for CSV)', e => openMenuAt([
-    { label: 'Download as CSV', shortcut: 'F8', onClick: () => exportRows('csv') },
-    { label: 'Download as JSON', onClick: () => exportRows('json') },
-  ], { anchor: e.currentTarget }));
-  dlBtn.disabled = true;
-  const clearBtn = tb('clear', 'Clear Query', () => { editor.value = ''; editor.focus(); });
-  const klass = h('select', { class: 'tool-select', title: 'Work class (a request can lower it, never raise it)', 'aria-label': 'Work class' },
-    h('option', { value: '' }, 'class: auto'), h('option', { value: 'normal' }, 'class: normal'), h('option', { value: 'batch' }, 'class: batch'));
-  const timeout = h('input', { class: 'tool-input', type: 'number', min: 1, max: 300, step: 1, value: 60, title: 'Timeout (seconds)', 'aria-label': 'Timeout in seconds' });
-  const toolbar = h('div', { class: 'qt-toolbar', role: 'toolbar', 'aria-label': 'Query Tool' },
-    h('div', { class: 'tool-group' }, openBtn, saveBtn),
-    h('div', { class: 'tool-group' }, runBtn, explainBtn, analyzeBtn, cancelBtn),
-    h('div', { class: 'tool-group' }, limit),
-    h('div', { class: 'tool-group' }, dlBtn, clearBtn),
-    h('div', { class: 'grow' }),
-    h('div', { class: 'tool-group' }, klass, h('label', { class: 'tool-label' }, 'timeout (s)', timeout)),
-    fileInput);
+  const dock = createDock({
+    id: 'query-tool', label: 'Query Tool panels', layout: LAYOUT, maximise: true,
+    panels: [
+      { id: 'query', title: 'Query', closable: false, create: () => queryPanel },
+      { id: 'history', title: 'Query History', closable: false, create: () => history },
+      { id: 'scratch', title: 'Scratch Pad', create: createScratchPad },
+      ...views.flatMap(v => v.panels),
+    ],
+  });
+  // The arrangement is remembered, but a new tool starts with the text and the data in front.
+  for (const panel of ['data', 'query']) dock.activate(panel);
+  const connectionBar = createConnectionBar({ current: () => name, running: () => runner.running, onSelect: n => tool.setServer(n), onReset: () => dock.reset() });
 
   // ---------------------------------------------------------------------------
-  // Panes
+  // The text and its file
 
-  const lnCol = h('span', { class: 'sb-item' }, 'Ln 1, Col 1');
-  const editor = createEditor({
-    value: sql,
-    onRun: () => run('run'),
-    onCursor: (ln, col, sel) => { lnCol.textContent = `Ln ${ln}, Col ${col}${sel ? ` (${sel} selected)` : ''}`; },
-  });
-  const historyBox = h('div', { class: 'qt-history' });
-  const topTabs = paneTabs([['query', 'Query'], ['history', 'Query History']], which => {
-    editorBox.hidden = which !== 'query';
-    historyBox.hidden = which !== 'history';
-    if (which === 'history') renderHistory(); else editor.focus();
-  });
-  const editorBox = h('div', { class: 'qt-editor' }, editor.el);
-  historyBox.hidden = true;
-  const top = h('div', { class: 'qt-top' }, topTabs.el, editorBox, historyBox);
+  const isDirty = () => (source.name ? editor.value !== saved || source.eol !== savedEol : editor.value !== saved && Boolean(editor.value.trim()));
 
-  const grid = h('div', { class: 'qt-grid' }, empty('Run a query to see results here.'));
-  const messages = h('pre', { class: 'qt-messages', tabindex: 0, 'aria-label': 'Messages' });
-  const explainBox = h('div', { class: 'qt-explain' }, empty('Use Explain (F7) or Explain Analyze (Shift+F7) to see the plan.'));
-  const prevBtn = h('button', { class: 'tool-btn small', type: 'button', disabled: true, title: 'Previous page', 'aria-label': 'Previous page', onclick: () => gotoPage(st.pageIndex - 1) }, '◀');
-  const nextBtn = h('button', { class: 'tool-btn small', type: 'button', disabled: true, title: 'Next page', 'aria-label': 'Next page', onclick: nextPage }, '▶');
-  const pageInfo = h('span', { class: 'muted small' });
-  const pager = h('div', { class: 'qt-pager', hidden: true }, prevBtn, pageInfo, nextBtn);
-  const bottomTabs = paneTabs([['data', 'Data Output'], ['messages', 'Messages'], ['explain', 'Explain']], which => {
-    grid.hidden = which !== 'data';
-    messages.hidden = which !== 'messages';
-    explainBox.hidden = which !== 'explain';
-  }, pager);
-  messages.hidden = true;
-  explainBox.hidden = true;
-  const detail = h('div', { class: 'qt-detail', hidden: true });
-  const bottom = h('div', { class: 'qt-bottom' }, bottomTabs.el, grid, messages, explainBox, detail);
-
-  const splitter = h('div', { class: 'hsplitter', role: 'separator', 'aria-orientation': 'horizontal', 'aria-label': 'Resize the editor', tabindex: 0 });
-  const body = h('div', { class: 'qt-body' }, top, splitter, bottom);
-
-  const sbRows = h('span', { class: 'sb-item' }, 'Total rows: 0');
-  const sbState = h('span', { class: 'sb-item' });
-  const sbTime = h('span', { class: 'sb-item' });
-  const statusBar = h('div', { class: 'qt-statusbar', role: 'status', 'aria-live': 'polite' },
-    sbRows, sbState, sbTime, h('span', { class: 'grow' }), h('span', { class: 'sb-item muted' }, conn), lnCol);
-
-  const el = h('div', { class: 'qt' }, toolbar, body, statusBar);
-
-  // Split between the editor and the results (fraction of the height).
-  const setSplit = f => {
-    const v = Math.min(0.85, Math.max(0.15, f));
-    top.style.flexBasis = `${(v * 100).toFixed(1)}%`;
-    return v;
-  };
-  setSplit(storageGet(SPLIT_KEY, 0.45));
-  splitter.addEventListener('pointerdown', e => {
-    e.preventDefault();
-    splitter.setPointerCapture(e.pointerId);
-    const r = body.getBoundingClientRect();
-    const move = ev => setSplit((ev.clientY - r.top) / r.height);
-    const up = ev => {
-      splitter.releasePointerCapture(ev.pointerId);
-      splitter.removeEventListener('pointermove', move);
-      splitter.removeEventListener('pointerup', up);
-      storageSet(SPLIT_KEY, top.getBoundingClientRect().height / r.height);
-    };
-    splitter.addEventListener('pointermove', move);
-    splitter.addEventListener('pointerup', up);
-  });
-  splitter.addEventListener('keydown', e => {
-    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
-    e.preventDefault();
-    const r = body.getBoundingClientRect();
-    const f = top.getBoundingClientRect().height / r.height + (e.key === 'ArrowUp' ? -0.05 : 0.05);
-    storageSet(SPLIT_KEY, setSplit(f));
-  });
-
-  // ---------------------------------------------------------------------------
-
-  function message(text, kind = '') {
-    const line = h('div', { class: ['msg-line', kind] }, text);
-    messages.append(line);
-    while (messages.childNodes.length > MESSAGES_MAX) messages.firstChild.remove();
+  function drawTitle() {
+    const label = connectionLabel(name);
+    const title = source.name || (object ? `${object}/${label}` : label);
+    workspace.update(id, { title, tip: source.name ? `${source.name} (${label})` : title, server: name });
   }
 
-  function setRunning(on, id) {
-    st.running = on;
-    st.queryId = on ? id : null;
-    runBtn.disabled = explainBtn.disabled = analyzeBtn.disabled = on;
-    cancelBtn.disabled = !on;
-    clearInterval(st.timer);
-    clearInterval(st.poll);
-    if (on) {
-      st.startedAt = performance.now();
-      replace(sbState, h('span', { class: 'spinner', 'aria-hidden': 'true' }), ' Waiting for the query to complete…');
-      const tick = () => { sbTime.textContent = clock(performance.now() - st.startedAt); };
-      tick();
-      st.timer = setInterval(tick, 100);
-      st.poll = setInterval(async () => {
-        if (!st.running || st.queryId !== id) return;
-        try {
-          const s = await srv.queryStatus(id);
-          if (st.queryId !== id) return;
-          replace(sbState, h('span', { class: 'spinner', 'aria-hidden': 'true' }), ` ${s.state === 'queued'
-            ? `Queued (${s.class}${s.queue_position !== null && s.queue_position !== undefined ? `, position ${s.queue_position}` : ''})`
-            : `Running (${s.class})${s.cancel_requested ? ', cancelling' : ''}`}…`);
-        } catch {
-          // 404 once it has finished: nothing to show.
-        }
-      }, 1000);
+  function drawDirty() {
+    const dirty = isDirty();
+    if (dirty === wasDirty) return;
+    wasDirty = dirty;
+    workspace.update(id, { dirty });
+    emit('commands');
+  }
+
+  function textChanged() {
+    drawDirty();
+    if (object && !writing) promote();
+  }
+
+  /** Puts another text in the editor without asking about it. */
+  function write(text) {
+    writing = true;
+    editor.value = text;
+    writing = false;
+  }
+
+  /** Editing the query of a View Data tab by hand makes it an ordinary Query Tool. */
+  async function promote() {
+    const from = object;
+    object = '';
+    const text = 'If you edit this query, the View Data tab becomes a normal Query Tool tab. You can then write any query you like, but the sort and filter buttons stop working in this tab. Continue?';
+    if (prefs.get('query.promotionWarning') && !(await askFirst({ title: 'Promote to Query Tool', body: text, pref: 'query.promotionWarning' }))) {
+      object = from;
+      writing = true;
+      editor.undo();
+      writing = false;
+      return;
     }
+    workspace.update(id, { icon: 'query-tool' });
+    drawTitle();
+    changed();
+    editor.focus();
   }
 
-  async function cancel() {
-    const id = st.queryId;
-    if (!id) return;
-    cancelBtn.disabled = true;
+  /** Takes over what was opened or saved: { name, handle, eol? } and its text. */
+  function fromFile(f, text) {
+    source = { ...source, ...f };
+    saved = text;
+    savedEol = source.eol;
+    status.eol = source.eol;
+    drawTitle();
+    drawDirty();
+  }
+
+  async function store(save) {
+    const text = editor.value;
+    let f = null;
     try {
-      await srv.cancel(id);
-      message('Cancellation requested.', 'warn');
-      toast('Cancellation requested.');
+      f = await save({ name: source.name || `query-${name}-${stamp()}.sql`, text, eol: source.eol, handle: source.handle });
     } catch (e) {
-      if (e.status === 404) toast('The query had already finished (or not started yet).');
-      else toast(`Cancel failed: ${e.message}`, 'bad');
-      if (st.running && st.queryId === id) cancelBtn.disabled = false;
+      toast(`The file could not be saved: ${e.message}`, 'bad');
     }
+    if (!f) return false;
+    fromFile(f, text);
+    toast(f.handle ? 'File saved successfully.' : `Downloaded as ${f.name}.`, 'ok');
+    return true;
   }
 
-  function reportStats(resp, ms) {
-    const s = resp.stats || {};
-    const rows = (resp.rows || []).length;
-    const fetched = st.pages.reduce((n, p) => n + p.rows.length, 0);
-    sbRows.textContent = resp.explain ? 'Plan' : `Total rows: ${fmt.num(fetched)}${st.paginate && st.pages.length && st.pages[st.pages.length - 1].next ? '+' : ''}`;
-    sbState.textContent = 'Query complete';
-    sbTime.textContent = clock(s.elapsed_ms !== undefined ? s.elapsed_ms : ms);
-    message(`${resp.explain ? 'Explain' : `${fmt.num(rows)} row${rows === 1 ? '' : 's'} returned`}. Query returned successfully in ${fmt.ms(s.elapsed_ms)} (round trip ${fmt.ms(ms)}).`, 'ok');
-    const detailParts = [
-      `queue ${fmt.us(s.queue_us)}`, `parse ${fmt.us(s.parse_us)}`, `plan ${fmt.us(s.plan_us)}`, `exec ${fmt.us(s.exec_us)}`,
-      s.cpu_us !== undefined ? `cpu ${fmt.us(s.cpu_us)}` : null,
-      `scanned ${fmt.num(s.rows_scanned)}`, `matched ${fmt.num(s.rows_matched)}`,
-      s.segments_total !== undefined ? `segments ${fmt.num(s.segments_scanned)}/${fmt.num(s.segments_total)} (pruned ${fmt.num(s.segments_pruned)})` : null,
-      s.segment_bytes_read !== undefined ? `read ${fmt.bytes(s.segment_bytes_read)}` : null,
-      s.class ? `class ${s.final_class && s.final_class !== s.class ? `${s.class} → ${s.final_class}` : s.class}` : null,
-      resp.query_id ? `query id ${resp.query_id}` : null,
-      resp.fingerprint ? `fingerprint ${resp.fingerprint}` : null,
-    ].filter(Boolean);
-    message(detailParts.join(' · '), 'muted');
+  /** Asks about unsaved text; false: do not go on. */
+  async function mayDrop() {
+    if (!isDirty() || !prefs.get('query.promptSave')) return true;
+    workspace.activate(id);
+    const answer = await askToSave(source.name || connectionLabel(name));
+    return answer === 'save' ? store(saveFile) : answer === 'discard';
   }
 
-  function renderGrid() {
-    clear(detail);
-    detail.hidden = true;
-    const page = st.pages[st.pageIndex];
-    if (!page) return;
-    if (page.rows.length === 0) {
-      replace(grid, empty('The query returned no rows.'));
-    } else {
-      const base = st.pages.slice(0, st.pageIndex).reduce((n, p) => n + p.rows.length, 0);
-      const all = st.pages.flatMap(p => p.rows);
-      const declared = columnTypes();
-      const thead = h('thead', {}, h('tr', {},
-        h('th', { class: 'grid-rownum', scope: 'col' }, ''),
-        st.columns.map(c => h('th', { scope: 'col' }, h('div', { class: 'col-name' }, c), h('div', { class: 'col-type' }, declared.get(c) || columnType(all, c))))));
-      const tbody = h('tbody');
-      page.rows.forEach((r, i) => {
-        const tr = h('tr', {}, h('th', { class: 'grid-rownum', scope: 'row' }, String(base + i + 1)));
-        for (const c of st.columns) {
-          const v = cellView(r[c]);
-          const td = h('td', { class: ['grid-cell', v.cls], title: v.title || null, tabindex: -1 }, v.text);
-          td.addEventListener('click', () => selectCell(td));
-          td.addEventListener('dblclick', () => showDetail(c, r[c]));
-          td.addEventListener('keydown', e => gridKey(e, td, c, r[c]));
-          tr.append(td);
-        }
-        tbody.append(tr);
-      });
-      replace(grid, h('div', { class: 'table-wrap' }, h('table', { class: 'data grid' }, thead, tbody)));
-      const first = grid.querySelector('td.grid-cell');
-      if (first) first.tabIndex = 0;
+  // ---------------------------------------------------------------------------
+  // Runs
+
+  /** What is enabled depends on the state of the run. */
+  function changed() {
+    connectionBar.update();
+    workspace.update(id, { busy: runner.running });
+    emit('commands');
+  }
+
+  function started(run) {
+    dismiss();
+    status.running(run);
+    editor.setMarks('error', []);
+    for (const v of views) v.started(run);
+    changed();
+  }
+
+  function progress(run, state) {
+    status.running(run, progressText(state));
+  }
+
+  const record = (run, entry) => addHistory(name, { sql: run.source, at: Date.now(), mode: run.mode, internal: Boolean(object), ...entry });
+
+  function received(run) {
+    const { stats, rows = [] } = run.resp;
+    const total = run.pages.reduce((n, p) => n + p.rows.length, 0);
+    const more = run.pages.length && run.pages[run.pages.length - 1].next;
+    const ms = stats && stats.elapsed_ms !== undefined ? stats.elapsed_ms : run.ms;
+    status.done('Query complete', ms, run.explain ? null : `${fmt.num(total)}${more ? '+' : ''}`);
+    if (run.pages.length <= 1) {
+      const message = `Successfully run. Total query runtime: ${fmt.runtime(ms)}.${run.explain ? '' : ` ${plural(rows.length, 'row')} affected.`}`;
+      record(run, { ok: true, rows: run.explain ? null : rows.length, ms, message });
+      if (prefs.get('query.notify') && run.part.index === run.part.count - 1) dismiss = toast(message, 'ok');
     }
-    renderPager();
+    servers.heard(run.server, true);
+    for (const v of views) v.received(run);
+    changed();
   }
 
-  function selectCell(td) {
-    for (const x of grid.querySelectorAll('td.selected')) { x.classList.remove('selected'); x.tabIndex = -1; }
-    td.classList.add('selected');
-    td.tabIndex = 0;
-    td.focus();
+  function failed(run, e) {
+    const ms = performance.now() - run.startedAt;
+    if (e.status === 502 && e.body.source === 'studio' && e.body.error === 'unavailable') servers.heard(run.server, false);
+    status.done(`Query ${endOf(e)}`, ms, run.explain || run.pages.length ? null : '0');
+    if (!run.pages.length) record(run, { ok: false, rows: null, ms, message: `ERROR:  ${(e.body && e.body.message) || e.message}` });
+    markError(run, errorOffset(run, e));
+    for (const v of views) v.failed(run, e);
+    changed();
   }
 
-  function gridKey(e, td, col, value) {
-    const tr = td.parentElement;
-    const idx = [...tr.children].indexOf(td);
-    let target = null;
-    if (e.key === 'ArrowRight') target = td.nextElementSibling;
-    else if (e.key === 'ArrowLeft') target = td.previousElementSibling && td.previousElementSibling.tagName === 'TD' ? td.previousElementSibling : null;
-    else if (e.key === 'ArrowDown') target = tr.nextElementSibling && tr.nextElementSibling.children[idx];
-    else if (e.key === 'ArrowUp') target = tr.previousElementSibling && tr.previousElementSibling.children[idx];
-    else if (e.key === 'Enter') { e.preventDefault(); showDetail(col, value); return; }
-    else if ((e.ctrlKey || e.metaKey) && e.key === 'c') {
-      e.preventDefault();
-      const text = value === undefined ? '' : typeof value === 'string' ? value : JSON.stringify(value);
-      if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => toast('Copied.'), () => toast('Copy failed', 'bad'));
-      return;
-    }
-    if (target) { e.preventDefault(); selectCell(target); }
+  /** Underlines the word the server complained about. */
+  function markError(run, offset) {
+    if (offset < 0 || run.from === null || editor.slice(run.from, run.from + run.source.length) !== run.source) return;
+    const rest = run.source.slice(offset);
+    // At the end of the text the last word is what misses something.
+    const from = rest.trim() ? offset : run.source.search(/\S+\s*$/);
+    const length = Math.max(1, /^(?:[\w.]+|'[^'\n]*'?|)/.exec(run.source.slice(from))[0].length);
+    editor.setMarks('error', [{ from: run.from + from, to: run.from + from + length, cls: 'mark-error' }]);
   }
 
-  function renderPager() {
-    const page = st.pages[st.pageIndex];
-    pager.hidden = !st.paginate || !page;
-    if (pager.hidden) return;
-    const base = st.pages.slice(0, st.pageIndex).reduce((n, p) => n + p.rows.length, 0);
-    pageInfo.textContent = page.rows.length
-      ? `rows ${fmt.num(base + 1)}–${fmt.num(base + page.rows.length)}${st.pages[st.pages.length - 1].next ? '' : ' (all)'}`
-      : `page ${st.pageIndex + 1}`;
-    prevBtn.disabled = st.running || st.pageIndex === 0;
-    nextBtn.disabled = st.running || !(st.pageIndex < st.pages.length - 1 || st.pages[st.pages.length - 1].next);
+  const say = (text, kind) => { for (const v of views) if (v.message) v.message(text, kind); };
+
+  /** The statements of a text: [{ sql, from }]. */
+  const listOf = (text, at) => statements(text).map(s => ({ sql: text.slice(s.from, s.to), from: at + s.from }));
+
+  /**
+   * What to run: the statements in the selection, else those of the whole
+   * text, or the one at the cursor. null when the user said no.
+   */
+  async function chosen(mode, cursor) {
+    const { from, to } = editor.selection;
+    const picked = listOf(editor.slice(from, to), from);
+    if (picked.length) return mode === 'run' ? picked : picked.slice(0, 1);
+    if (mode === 'run' && !cursor) return listOf(editor.value, 0);
+    const s = editor.statementAt(from);
+    if (!s) return [];
+    const text = editor.slice(s.from, s.to);
+    const ask = cursor && !prefs.get('query.underlineAtCursor') && prefs.get('query.cursorWarning');
+    if (ask && !(await askToRun(text))) return null;
+    return [{ sql: text, from: s.from }];
   }
 
-  function showDetail(col, v) {
-    const text = v === undefined ? '(missing)' : JSON.stringify(v, null, 2);
-    replace(detail,
-      h('div', { class: 'detail-head' },
-        h('strong', {}, col),
-        h('span', { class: 'grow' }),
-        h('button', { class: 'btn small', type: 'button', onclick: () => navigator.clipboard && navigator.clipboard.writeText(typeof v === 'string' ? v : text).then(() => toast('Copied.'), () => toast('Copy failed', 'bad')) }, 'Copy'),
-        h('button', { class: 'btn small ghost', type: 'button', onclick: () => { detail.hidden = true; } }, 'Close')),
-      h('pre', {}, text));
-    detail.hidden = false;
+  async function run(list, mode) {
+    if (runner.running || !list) return;
+    if (!list.length) { toast('No query to execute.', 'warn'); return; }
+    if (list.length > MAX_SCRIPT) { toast(`The script has ${fmt.num(list.length)} statements; at most ${MAX_SCRIPT} run at once.`, 'warn'); return; }
+    last = { list, mode };
+    if (servers.get(name)) servers.connect(name); // again, after Disconnect
+    await runner.execute(list, mode);
   }
 
-  function showExplain(resp) {
-    replace(explainBox, h('pre', { class: 'explain', tabindex: 0, 'aria-label': 'Query plan' }, resp.explain));
-    bottomTabs.select('explain');
+  function underline() {
+    const s = prefs.get('query.underlineAtCursor') ? editor.statementAt(editor.selection.from) : null;
+    editor.setMarks('statement', s ? [{ from: s.from, to: s.to, cls: 'mark-statement' }] : []);
   }
 
-  function showError(e) {
-    const b = e.body || {};
-    const refused = e.status === 429 || b.code === 'TOO_MANY_QUERIES' || b.code === 'SERVER_OVERLOADED';
-    sbState.textContent = refused ? 'Query refused' : 'Query failed';
-    sbTime.textContent = clock(performance.now() - st.startedAt);
-    message(`ERROR: ${b.code || b.error || 'error'}: ${b.message || e.message}`, 'bad');
-    if (b.query_id) message(`query id ${b.query_id}`, 'muted');
-    const box = errorBox(e, { onRetry: () => run(st.lastMode || 'run') });
-    if (refused) {
-      box.append(h('div', { class: 'emeta' }, b.code === 'SERVER_OVERLOADED'
-        ? 'The server is under memory pressure and refuses non-interactive queries. Retry later or make the query cheaper.'
-        : 'The server has no free query slot for this work class and its queue is full or the wait timed out.'));
-    }
-    replace(grid, box);
-    bottomTabs.select('messages');
-  }
-
-  function updateExportButtons() {
-    dlBtn.disabled = !st.pages.some(p => p.rows.length);
-  }
-
-  async function send(cursor) {
-    const id = randomId();
-    const body = { query: st.sql, query_id: id };
-    const t = Math.round(Number(timeout.value));
-    if (t >= 1 && t <= 300) body.timeout_ms = t * 1000;
-    if (klass.value) body.workload_class = klass.value;
-    if (st.paginate && !st.explain) body.page_size = Number(limit.value);
-    if (cursor) body.cursor = cursor;
-    setRunning(true, id);
-    const t0 = performance.now();
-    try {
-      const resp = await srv.query(body);
-      return { resp, ms: performance.now() - t0 };
-    } finally {
-      if (!st.disposed) setRunning(false);
-    }
-  }
-
-  async function run(mode) {
-    if (st.running) return;
-    let text = editor.runnable.trim().replace(/;\s*$/, '');
-    if (!text) {
-      toast('Nothing to run.');
-      return;
-    }
-    if (mode !== 'run' && !/^explain\b/i.test(text)) text = `${mode === 'analyze' ? 'EXPLAIN ANALYZE' : 'EXPLAIN'} ${text}`;
-    Object.assign(st, { sql: text, explain: /^explain\b/i.test(text), paginate: true, pages: [], pageIndex: 0, columns: [], lastMode: mode });
-    pager.hidden = true;
-    detail.hidden = true;
-    updateExportButtons();
-    clear(messages);
-    message(text, 'sql');
-    if (!st.explain) {
-      replace(grid, h('div', { class: 'state' }, h('span', { class: 'spinner', 'aria-hidden': 'true' }), 'Waiting for the query to complete…'));
-      bottomTabs.select('data');
-    }
-    let out;
-    try {
+  tool = {
+    kind: 'query', editor, find, options, results: views[0], explain: views[1],
+    get server() { return name; },
+    get running() { return runner.running; },
+    get run() { return runner.run; },
+    get dirty() { return isDirty(); },
+    get object() { return object; },
+    baseOrder: (parseView(sql) || { order: [] }).order,
+    view: () => parseView(editor.value),
+    /** Writes the filter, order or limit into the query, and runs it. */
+    setView(view) {
+      write(viewSql(view));
+      saved = editor.value;
+      drawDirty();
+      tool.execute('run');
+    },
+    get limit() { return object && tool.view() ? tool.view().limit : limit; },
+    setLimit(n) {
+      if (object && tool.view()) { tool.setView({ ...tool.view(), limit: n }); return; }
+      limit = n;
+      emit('commands');
+    },
+    async execute(mode = 'run', { cursor = false } = {}) {
+      if (!runner.running) await run(await chosen(mode, cursor), mode);
+    },
+    async runMacro(macro) {
+      const { from, to } = editor.selection;
+      await run(listOf(sqlOf(macro, editor.slice(from, to)), 0).map(s => ({ ...s, from: null })), 'run');
+    },
+    async cancel() {
       try {
-        out = await send(null);
+        await runner.cancel();
+        say('Cancellation requested.', 'warn');
       } catch (e) {
-        // Aggregates cannot be paginated: run once more without page_size.
-        if (e.status === 400 && /cannot be paginated/i.test((e.body && e.body.message) || '')) {
-          st.paginate = false;
-          out = await send(null);
-        } else {
-          throw e;
-        }
+        if (e.status === 404) toast('The query has already finished.'); else toast(`Cancel failed: ${e.message}`, 'bad');
       }
-    } catch (e) {
-      if (st.disposed) return;
-      pushHistory(conn, { sql: st.sql, at: Date.now(), ok: false, error: (e.body && (e.body.code || e.body.error)) || e.message });
-      showError(e);
-      return;
-    }
-    if (st.disposed) return;
-    const { resp, ms } = out;
-    pushHistory(conn, { sql: st.sql, at: Date.now(), ok: true, rows: (resp.rows || []).length, ms: resp.stats && resp.stats.elapsed_ms });
-    st.columns = resp.columns || [];
-    st.last = resp;
-    if (resp.explain) {
-      st.paginate = false;
-      st.pages = [];
-      showExplain(resp);
-    } else {
-      st.pages = [{ rows: resp.rows || [], next: resp.next_cursor || null }];
-      st.pageIndex = 0;
-      renderGrid();
-      bottomTabs.select('data');
-    }
-    reportStats(resp, ms);
-    updateExportButtons();
-  }
-
-  async function nextPage() {
-    if (st.running) return;
-    if (st.pageIndex < st.pages.length - 1) {
-      gotoPage(st.pageIndex + 1);
-      return;
-    }
-    const last = st.pages[st.pages.length - 1];
-    if (!last || !last.next) return;
-    nextBtn.disabled = prevBtn.disabled = true;
-    try {
-      const { resp, ms } = await send(last.next);
-      if (st.disposed) return;
-      st.pages.push({ rows: resp.rows || [], next: resp.next_cursor || null });
-      st.pageIndex = st.pages.length - 1;
-      renderGrid();
-      reportStats(resp, ms);
-      updateExportButtons();
-    } catch (e) {
-      if (st.disposed) return;
-      showError(e);
-    }
-  }
-
-  function gotoPage(i) {
-    if (i < 0 || i >= st.pages.length) return;
-    st.pageIndex = i;
-    renderGrid();
-  }
-
-  function exportRows(kind) {
-    const rows = st.pages.flatMap(p => p.rows);
-    if (!rows.length) { toast('No rows to download.'); return; }
-    const name = `strata-${conn}-${stamp()}`;
-    if (kind === 'csv') download(`${name}.csv`, toCSV(st.columns, rows), 'text/csv;charset=utf-8');
-    else download(`${name}.json`, toJSON(st.columns, rows), 'application/json');
-    toast(`Downloaded ${fmt.num(rows.length)} fetched row${rows.length === 1 ? '' : 's'}.`);
-  }
-
-  function saveFile() {
-    download(`query-${conn}-${stamp()}.sql`, editor.value, 'text/plain;charset=utf-8');
-  }
-
-  fileInput.addEventListener('change', async () => {
-    const f = fileInput.files && fileInput.files[0];
-    fileInput.value = '';
-    if (!f) return;
-    if (f.size > FILE_MAX_BYTES) { toast('The file is larger than 1 MiB.', 'bad'); return; }
-    editor.value = await f.text();
-    topTabs.select('query');
-    toast(`Opened ${f.name}.`);
-  });
-
-  function renderHistory() {
-    const list = loadHistory(conn);
-    const head = h('div', { class: 'history-head' },
-      h('strong', {}, `Query History · ${conn}`),
-      h('span', { class: 'grow' }),
-      h('button', { class: 'btn small', type: 'button', disabled: !list.length, onclick: () => { storageSet(historyKey(conn), []); renderHistory(); toast('History cleared.'); } }, 'Clear'));
-    const ul = h('ul', { class: 'history-list' });
-    for (const e of list) {
-      ul.append(h('li', {}, h('button', {
-        type: 'button', class: ['history-item', e.ok ? '' : 'failed'],
-        title: 'Copy to the query editor',
-        onclick: () => { editor.value = e.sql; topTabs.select('query'); },
-      },
-      h('span', { class: 'hmeta' }, `${fmt.time(e.at)} · ${e.ok ? `${fmt.num(e.rows)} rows · ${fmt.ms(e.ms)}` : `failed: ${e.error}`}`),
-      h('span', { class: 'hsql' }, e.sql))));
-    }
-    replace(historyBox, head, list.length ? ul : h('div', { class: 'state' }, 'No queries yet for this server.'));
-  }
-
-  el.addEventListener('keydown', e => {
-    if (e.key === 'F5') { e.preventDefault(); run('run'); }
-    else if (e.key === 'F7') { e.preventDefault(); run(e.shiftKey ? 'analyze' : 'explain'); }
-    else if (e.key === 'F8') { e.preventDefault(); exportRows('csv'); }
-    else if (e.key === 'Escape' && st.running) { e.preventDefault(); cancel(); }
-  });
-
-  return {
-    el,
+    },
+    async openFile() {
+      const newTab = prefs.get('query.openInNewTab');
+      if (!newTab && !(await mayDrop())) return;
+      const f = await pickFile();
+      if (!f) return;
+      if (newTab) { commands.run('query.open', { server: name, file: f }); return; }
+      write(f.text);
+      object = '';
+      fromFile(f, f.text);
+      workspace.update(id, { icon: 'query-tool' });
+      tool.showPanel('query');
+    },
+    saveFile: () => store(saveFile),
+    saveFileAs: () => store(saveFileAs),
+    clear() { editor.value = ''; editor.focus(); },
+    complete: () => { editor.focus(); completion.open(); },
+    setServer(next) {
+      if (runner.running || next === name) return;
+      name = next;
+      servers.connect(name);
+      drawTitle();
+      history.refresh();
+      changed();
+    },
+    state: () => ({ server: name, sql: saved, draft: editor.value, object, file: source.name ? { name: source.name, eol: source.eol, text: saved } : null }),
+    showPanel(panel) { host.show(panel, { focus: true }); },
+    /** Moves the focus to the next panel on screen. */
+    switchPanel() {
+      const shown = dock.tabs().map(t => t.id).filter(dock.isShown);
+      const at = shown.findIndex(t => dock.view(t).el.contains(document.activeElement));
+      dock.activate(shown[(at + 1) % shown.length], { focus: true });
+    },
+    resetLayout: () => dock.reset(),
     focus: () => editor.focus(),
-    setSql(text) { editor.value = text; },
-    run: () => run('run'),
+    canClose: mayDrop,
+    shown() { dock.setVisible(true); },
+    hidden() { completion.close(); dock.setVisible(false); },
     dispose() {
-      st.disposed = true;
-      clearInterval(st.timer);
-      clearInterval(st.poll);
-      // Leaving a running query behind would hold a server slot: cancel it.
-      if (st.queryId) srv.cancel(st.queryId).catch(() => {});
+      runner.dispose();
+      status.dispose();
+      completion.dispose();
+      editor.dispose();
+      bar.dispose();
+      connectionBar.dispose();
+      for (const off of offs) off();
+      for (const v of views) if (v.dispose) v.dispose();
+      dock.dispose();
     },
   };
-}
 
-/** Small tab strip for panes: [[id, label]]; returns {el, select(id)}. */
-function paneTabs(defs, onSelect, extra) {
-  const btns = new Map();
-  const select = id => {
-    for (const [k, b] of btns) {
-      const on = k === id;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', String(on));
-      b.tabIndex = on ? 0 : -1;
-    }
-    onSelect(id);
-  };
-  const strip = h('div', { class: 'pane-tabs', role: 'tablist' }, defs.map(([id, label], i) => {
-    const b = h('button', { class: ['pane-tab', i === 0 ? 'active' : ''], type: 'button', role: 'tab', 'aria-selected': String(i === 0), tabindex: i === 0 ? 0 : -1 }, label);
-    b.addEventListener('click', () => select(id));
-    b.addEventListener('keydown', e => {
-      const ids = defs.map(d => d[0]);
-      const j = ids.indexOf(id);
-      if (e.key === 'ArrowRight') { e.preventDefault(); const n = ids[(j + 1) % ids.length]; select(n); btns.get(n).focus(); }
-      if (e.key === 'ArrowLeft') { e.preventDefault(); const n = ids[(j - 1 + ids.length) % ids.length]; select(n); btns.get(n).focus(); }
-    });
-    btns.set(id, b);
-    return b;
-  }), h('span', { class: 'grow' }), extra || null);
-  return { el: strip, select };
+  const buttons = toolbarGroups(tool);
+  const bar = createToolbar({ label: 'Query Tool', args: { tool }, groups: buttons.groups });
+  tool.el = h('div', { class: 'query-tool', dataset: { scope: 'query' } }, connectionBar.el, bar.el, dock.el, status.el);
+  tool.el.addEventListener('keydown', e => {
+    if (e.defaultPrevented || e.repeat) return;
+    const macro = macroForKey(e);
+    if (macro) tool.runMacro(macro);
+    else if (e.key === 'Escape' && runner.running) tool.cancel();
+    else return;
+    e.preventDefault();
+  });
+  editor.onKey(e => { const go = matches('Mod+Enter', e); if (go) tool.execute('run'); return go; });
+  editor.onMove(underline);
+  const offs = [on('server', drawTitle), on('connections', drawTitle), on('commands', buttons.update), prefs.subscribe('query.underlineAtCursor', underline)];
+  servers.connect(name);
+  if (draft !== null && draft !== editor.value) write(draft);
+  buttons.update();
+  drawTitle();
+  return tool;
 }

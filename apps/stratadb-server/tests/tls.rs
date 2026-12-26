@@ -29,7 +29,10 @@ async fn serves_https_and_rejects_plaintext() {
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
     let l = stratadb_server::tls::TlsListener::new(tcp, cfg).unwrap();
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    tokio::spawn(async move {
+        let limits = stratadb_server::net::ConnLimits::default();
+        stratadb_server::net::serve(l, app, &limits, std::future::pending()).await
+    });
 
     // TLS client trusting only the generated certificate.
     let mut roots = rustls::RootCertStore::empty();

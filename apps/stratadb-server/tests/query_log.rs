@@ -305,6 +305,15 @@ async fn disabled_query_log_and_restart() {
 
     // Entries survive a restart (written and fsynced by the writer).
     let s = start(true, None).await;
+    // Its directories are for the owner only, like the main engine's.
+    for d in ["data", "data/system", "data/system/query_log"] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(s._dir.path().join(d))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "{d}");
+    }
     let (st, _, _) = query(&s, &s.a, "SELECT count(*) FROM logs").await;
     assert_eq!(st, 200);
     log_rows(

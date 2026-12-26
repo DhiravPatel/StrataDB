@@ -27,7 +27,7 @@ stages are not lost.
 
 | Series | Stages |
 |--------|--------|
-| `strata_insert_stage_seconds{stage}` | in pipeline order: `auth`, `decode` (body decompress, UTF-8, JSON framing), `validate` (event mapping and limits), `admission` (flush-backlog backpressure wait), `wal_encode` (batch encoding), `wal_append` (frame + CRC + write, including WAL lock wait), `group_commit_wait` (written → durable; sync modes), `memtable_insert`, `ack` (response construction). Server stages cover `/api/v1/ingest`; engine stages cover every write path |
+| `strata_insert_stage_seconds{stage}` | in pipeline order: `auth`, `decode` (body decompress, UTF-8), `validate` (JSON parsing, event mapping and limits, done record by record), `admission` (flush-backlog backpressure wait), `wal_encode` (batch encoding), `wal_append` (frame + CRC + write, including WAL lock wait), `group_commit_wait` (written → durable; sync modes), `memtable_insert`, `ack` (response construction). Server stages cover `/api/v1/ingest`; engine stages cover every write path |
 | `strata_query_stage_seconds{stage}` | `queue` (waiting for an execution thread), `parse`, `plan`, `exec`, `serialize` (row encoding on the blocking pool plus the envelope); successful queries only |
 
 ## Group commit
@@ -73,7 +73,7 @@ A rising `strata_cgroup_cpu_throttled_seconds_total` means the quota, not
 the host, limits the server: queries wait for the next quota period. Raise
 the quota or lower `[limits] scan_threads`; AIMD already treats throttled
 intervals as saturation and shrinks batch slots.
-| `strata_threads{role}` | registered engine threads: `main`, `net` (`sx-net-NN`), `work` (`sx-work-NN`), `blk` (`sx-blk-NN`), `maint` (`sx-maint`) |
+| `strata_threads{role}` | registered engine threads: `main`, `net` (`sx-net-NN`), `work` (`sx-work-NN`), `blk` (`sx-blk-NN`), `maint` (`sx-maint`, and `sx-maint-wal` in `async` durability) |
 | `strata_thread_cpu_seconds{role}` | CPU time of live threads, as last recorded by each thread (after a task or when parking) |
 | `strata_blocking_pool_workers` / `_max_workers` / `_busy` / `_queued` | blocking request pool: started threads (grow on demand), maximum, running and waiting jobs |
 | `strata_blocking_pool_rejected_total` | blocking jobs refused because the queue was full (requests got `resource_exhausted`) |
@@ -163,7 +163,7 @@ process is near its cgroup limit: raise the container's memory or lower
 | `queries_total{outcome}` | `ok`, `invalid` (bad query / unsupported), `timeout`, `cancelled`, `rejected` (budget or concurrency limit), `error` (internal / corruption); unauthenticated requests are not counted |
 | `query_rows_scanned_total`, `query_rows_matched_total` | rows scanned / matching the filter, successful queries |
 | `query_segment_bytes_read_total` | stored segment bytes read |
-| `query_segments_scanned_total`, `query_segments_pruned_total` | segments scanned / skipped by any pruning (time, keys, severity, Bloom, trigram, cursor) |
+| `query_segments_scanned_total`, `query_segments_pruned_total` | segments scanned / skipped by any pruning (time, keys, severity, Bloom, trigram, column statistics, cursor) |
 
 ## Engine gauges and counters
 `events_written_total`, `batches_written_total`, `flushes_total`,
@@ -171,15 +171,17 @@ process is near its cgroup limit: raise the container's memory or lower
 `duplicates_suppressed_total`, `idempotency_evictions_total`,
 `quota_rejections_total`, `disk_free_bytes`, `disk_write_rejections_total`,
 `compactions_total`, `segments_deleted_total`, `retention_rows_deleted_total`,
-`memtable_bytes`, `segment_bytes`, `wal_durable_seq`, `engine_failed` — see the
+`memtable_bytes`, `memtable_rows`, `frozen_memtables`, `segments`,
+`segment_bytes`, `obsolete_segments`, `wal_segments`, `wal_last_seq`,
+`wal_durable_seq`, `idempotency_keys`, `engine_failed` — see the
 `# HELP` text of each series.
 
 **Background rewrite throttle (ADR-0059):**
 `merge_write_rate_bytes` (the limit in force, idle boost included; 0 =
 unlimited), `merge_throttled_bytes_total`, `merge_throttle_wait_seconds_total`,
 `merge_throttle_bypass_foreground_total` (paced rewrites that finished at full
-speed because a flush, a retention change or read, or a backup waited for
-them), `merge_throttle_bypass_close_total`, and `device_write_bandwidth_bytes`
+speed because an automatic flush was due, or a flush, a retention change or
+read, or a backup waited for them), `merge_throttle_bypass_close_total`, and `device_write_bandwidth_bytes`
 (the median write bandwidth measured from flushes, which sets the automatic
 rate). Rising wait time with a growing segment count means the limit is too
 low for the ingest rate: raise `merge_max_write_bytes_per_sec`.
@@ -195,7 +197,7 @@ low for the ingest rate: raise `merge_max_write_bytes_per_sec`.
 | `strata_result_cache_{hits,misses,insertions,evictions}_total`, `strata_result_cache_{bytes,entries}` | whole-query result cache (only when `[limits] result_cache_bytes` > 0; misses count opted-in queries that executed) |
 | `strata_partial_cache_{hits,misses,insertions,evictions}_total`, `strata_partial_cache_{bytes,entries}`, `strata_partial_cache_hit_seconds` | per-segment partial aggregate cache (only when `[limits] partial_cache_bytes` > 0) |
 | `strata_query_estimate_q_error` | histogram of max(estimated/actual, actual/estimated) rows per query; high values also come from early stops and metadata answers (work avoided) |
-| `strata_query_operator_q_error{operator}` | q-error of cardinality estimates (ADR-0049): `filter` = rows passing `WHERE`, `aggregate` = groups. Queries cut short by `LIMIT` or served from a cache are not counted. A rising median means stale or missing value distributions (`strata index check`) |
+| `strata_query_operator_q_error{operator}` | q-error of cardinality estimates (ADR-0049): `filter` = rows passing `WHERE`, `aggregate` = groups. Queries cut short by `LIMIT` or served from a cache are not counted. A rising median means stale or missing value distributions (`strata indexes verify`) |
 
 ## Snapshots and retained segments (spec VIII.17, ADR-0039)
 | Series | Meaning |

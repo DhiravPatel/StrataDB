@@ -29,6 +29,28 @@ queueing without bound).
 - net + scan + blocking + 4 fixed threads must fit the budget
   `2 × logical_cpus + 32`, and the server refuses configurations that do not.
 
+*Update 2026-12-25 (connection limits):* `net::serve` replaces `axum::serve`
+in the server binary. `axum::serve` sets no timer, so it has no header
+timeout, and it bounds neither the open connections nor a graceful shutdown.
+- `net::serve` drives hyper's HTTP/1 connection directly. `hyper` and
+  `hyper-util` become direct dependencies; both were already in the build
+  through axum.
+- **Cap:** a slot is taken before accepting, so clients beyond
+  `max_connections` wait in the kernel's bounded listen backlog.
+- **Timeouts:** a request head gets 75 s and a body 120 s. A response whose
+  client takes no data for 30 s fails its connection, which cancels a query
+  still streaming to it. TCP reports free buffer space in large steps (a
+  client reading 16 KiB/s left the socket unwritable for up to 22 s in a macOS
+  loopback test), so a very slow reader can reach this limit too. A client
+  that reads, but too slowly to take one result block within the query timeout
+  (at least 30 s), ends the query: the worker and its slot are never held
+  without a limit.
+- **Disconnects:** a query runs in its own task. When the client disconnects,
+  the handler is dropped, which sets the query's cancel flag, and the task
+  still records the query.
+- **Shutdown:** open requests get `shutdown_timeout_ms` (30 s). After that
+  their connections are closed.
+
 ## Security defaults
 - Every data endpoint requires a bearer API token; there is **no
   unauthenticated mode and no default credential**. Tokens are created

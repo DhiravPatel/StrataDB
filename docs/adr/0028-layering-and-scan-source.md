@@ -85,6 +85,9 @@ in the segment crate.
 - **Dispatch:** trait objects are used once per source, never per row
   (ARCH-11-003).
 
+*Update 2026-12-26:* `ScanSource::read_with` takes a `ReadHint` (rows that will be
+used, text welcome). Its default ignores the hint and calls `read` (ADR-0063).
+
 ## Consequences
 - **Format independence:** the executor and planner have no dependency on a
   file format, and the checker keeps it that way. A new part format, an

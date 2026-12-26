@@ -1,601 +1,107 @@
-# docs/project/NEXT_SESSION.md
+# Next session
 
-## Current phase
-Single-node product (Phases 1–5) is implemented and tested end to end:
-durable storage + crash recovery, query engine, Bloom indexes, HTTP API with
-TLS / token auth / RBAC / audit log, idempotent ingest, OTLP/HTTP JSON,
-compaction, retention, backup/restore, disk reserve, config file, Rust SDK,
-deployment files, fuzz harnesses. Phase 6 (production-candidate hardening)
-is in progress: fuzzing (stable + libFuzzer, ~8.6 M executions, no crashes),
-segment v2 compression (2.9× smaller), query cancellation, OpenAPI, Python/Go
-SDKs, `strata doctor` are done this session. Distributed mode (Phases 7–8) has not started, by design.
+A short handoff. What each finished task consists of, with code and test
+pointers, is in [SESSION_HISTORY.md](SESSION_HISTORY.md); state per feature in
+[IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md); the backlog in
+[TASKS.md](TASKS.md).
 
 ## State of the tree
-- Branch `main`, git initialized, **no commits** (owner asked not to commit).
-- Workspace: crates common, schema, wal, segment, storage, query, testkit, fuzz;
-  apps cli (`strata`), bench (`strata-bench`), server (`strata-server`);
-  sdk/rust (`stratadb-client`); `fuzz/` (cargo-fuzz, not a workspace member).
-- Golden fixture `tests/fixtures/storage-v1/` (never regenerate).
+- Branch `master`, 21 commits up to `29ceb2e` (2026-12-07), pushed to GitHub, plus
+  the work of 2026-12-26 on top of it (first section of CHANGELOG.md).
+- The owner commits at any time. Keep mutation backups and scratch files outside
+  the repository. `crates/stratadb-storage/src/colcache.rs.mutbak` is such a
+  leftover, tracked since `80b59eb`; it is not compiled and can be deleted.
+- `tests/fixtures/` holds golden files of the persistent formats. Never
+  regenerate them.
+- **Tests:** the nightly run of 2026-12-25 on Linux passed (677 passed, 39
+  ignored), as did 18 of the 19 nightly runs of this commit; the one of
+  2026-12-22 failed in a bench timing test (`CLIENT_BOUND`). `scripts/check.sh`
+  is the local gate. The work of 2026-12-26 passed its steps on macOS: 850 of 852
+  tests, 39 ignored. The other two, `open_loop_with_capacity_tracks_the_offered_rate`
+  and `runs_end_to_end_and_records_everything` (`stratadb-bench`), need a quiet
+  machine; they also fail on `29ceb2e` under the same load. Run them again on one:
+  `cargo test -p stratadb-bench`. Nothing of this work has run on Linux yet.
 
-## Last validation (2026-11-25)
-`scripts/check.sh` → fmt ✅ clippy `-D warnings` ✅ tests ✅ (see
-docs/project/IMPLEMENTATION_STATUS.md for the count). Stable mutation fuzzing runs in the
-default suite.
+## Done
+- Phases 1–6: the single-node product (storage, recovery, queries, indexes, HTTP
+  and OTLP, security, retention, backup, SDKs, CLI, fuzzing).
+- Phase 9 (P0): the measurement system.
+- Phase 10 (P1 + A0), except the ☐ items in TASKS.md.
+- Most of phases 11 and 12, and result reuse from phase 13 (ROADMAP.md).
+- StrataStudio, the web UI (docs/studio/STATUS.md), rebuilt after pgAdmin 4
+  (ADR-0062).
+
+Distributed mode (phases 7–8) has not started, by design.
 
 ## Known failures
-None.
+- **The `ci` workflow has never passed** (18 runs up to `29ceb2e`). Fixes are in the
+  tree; **no CI run has proven them yet**:
+  - clippy on Linux (`large_enum_variant`): the pattern is boxed;
+  - `cargo audit`: `parquet` 59.3.3 (no `thrift`) and `serde_json` 1.0.157;
+  - `fuzz-smoke`: runs `cargo +nightly fuzz` with exported seeds. No target has been
+    built to the end with the new command, not even locally;
+  - `check` on macOS: Go 1.26 there, because programs built with Go 1.22 lack
+    `LC_UUID` and macOS 26 does not start them. One job's failure no longer
+    cancels the other, and one crate's failure no longer hides the next;
+  - `open_loop_counts_queueing_from_intended_time` compares with the sleep it
+    measured, because a 5 ms sleep takes about 20 ms on that runner;
+  - `parquet-interop`: `rustfmt` and `clippy` are installed at the start; `rustup`
+    stopped with a conflict when it added them in the middle of the job.
+  - **Still expected to fail on macOS:** `runs_end_to_end_and_records_everything`
+    (`stratadb-bench`), which the harness flags `CLIENT_BOUND` on that runner.
+- The debug build of `deep_queries.rs` runs the parser on a 1 MiB stack and needs up
+  to 883 KiB of it on macOS arm64. If it aborts on Linux, make the frames of
+  `Parser::predicate` and `Parser::function` smaller rather than the stack larger.
+- Tests with real deadlines (WAL group commit, open-loop bench load, the
+  compaction throttle, the read-latency baseline in `io_latency.rs`) can fail on a
+  loaded machine. Rerun the one test next to the same test on the base commit.
 
-## Decisions this session (ADRs 0019–0022, 0005, 0010 updated)
-Idempotency via WAL record type 2 + segment extension tag 1; compaction/retention
-with durable `obsolete_segments`; full verified backups; rustls+ring TLS;
-hash-chained audit log (admin actions fail closed); Bloom filters ext tag 2
-(string values only) with A/B evidence; TOML config with flag > env > file precedence.
+## Next, in order
+1. **Push and watch CI** (above). It also decides whether the image still builds.
+   The health check in a container needs a separate manual test.
+2. **The pending end-to-end A/B** of phases 11 and 12 (P2-3, P2-4, P3), on AC
+   power and an otherwise idle machine.
+   - Three attempts on battery were unusable (`crc32c` read 64 ns/KiB instead of 33).
+   - Baseline: this tree with the hot-path changes reverted, as described in
+     report 2026-11-27-string-kernels. Git has no clean "before" build: `ac10d75`
+     adds ADRs 0035–0044 at once and `80b59eb` 0052–0058.
+   - Run the standard (with q15 and q16) and memtable scenarios, 3 alternating
+     rounds, and the ledger (with `ilike_substring_count`). Then update the
+     report and perf-status.toml.
+   - Build both sides with the corrected scenario defaults: older runs measured
+     the reference query path (docs/benchmarks/harness.md, Correction).
+   - Measure the work of 2026-12-26 in the same session (TASKS.md, phase 12, item
+     15); the "before" build is `29ceb2e`.
+3. **Other reruns the reports ask for**, under the same conditions: normalized
+   sort, partial cache, result cache, streamed results, cardinality estimation,
+   column statistics; the JSON serializer end to end over HTTP; the column cache
+   on and off; the vectorized filter query that read 0.91–0.99× after ADR-0053;
+   the compaction throttle on a slow or shared device; an HTTP mixed load for
+   workload classes.
+4. **P0-10 and P0-11:** sustained ingest over at least 3 compaction cycles;
+   device and memory baselines; startup time against segment count.
+5. **StrataStudio** in Firefox and Safari, with a screen reader, and against a TLS
+   server; then decide how to test the UI automatically (TASKS.md, phase 12, item 16).
+6. **Engine work open in TASKS.md:** spill to disk, an io_uring backend, CPU and
+   read budgets for compaction, two-level and streaming aggregation, typed
+   numeric columns, a native columnar protocol, exact `count(DISTINCT)` and
+   `topK`, CPU and I/O quotas.
 
-## Spec v0.4 (Parts IV–IX) adopted — read first
-ADR-0026 maps the spec's phases P0–P4 and A0–A4 onto roadmap phases 9–14
-and resolves the conflicts: `unsafe` stays forbidden; kernels are scalar
-first; io_uring comes after a portable `IoEngine`; there is no
-general-purpose table claim until typed tables exist.
-`docs/project/PERF_INVENTORY.md` has a row for every requirement. To update
-a status, edit `docs/project/perf-status.toml` and run
-`scripts/spec_inventory.py`; `check.sh` fails if the inventory is stale.
-
-**Phase 9 (P0, measurement system) is done.** It provides:
-- `strata-bench scenario`, `compare` and `ledger`;
-- `benchmarks/scenarios/{smoke,standard}.toml`;
-- stage metrics;
-- release profiles;
-- `RELEASE_DECLARATION.md`.
-
-The gates give false verdicts on this laptop (A/A: 9 of 27), so CI runs the
-smoke scenario only. **Next: phase 10, task P1-1**: a bounded scan worker
-pool replacing per-query threads (STRATA-SYS-01-010/006). **Done**: shared
-`sx-work-NN` pool, contention-aware DOP, report 2026-11-26-scan-pool. P1-2 (thread
-inventory, budget, `sx-blk` pool, `/api/v1/admin/threads`) is **done** too.
-P1-3 (read path: I/O
-engine, segment file cache, sim faults, ADR-0027) is **done**. P1-4 (`strata
-doctor host`, shipped sysctl.d and tuned profiles) is **done**. P1-5 (adaptive group commit, `strata doctor storage`) is **done**: +50%
-ingest throughput, and commit wait close to fsync latency. P1-3b (the write path through `IoEngine`, write-fault tests) is **done**.
-A0-1 is **done**:
-- `scripts/check_layers.py` checks the crate graph against
-  `docs/architecture/layers.toml` in check.sh and CI;
-- the executor reads only through `stratadb_storage::ScanSource` (ADR-0028).
-
-A0-2 is **done** (ADR-0029):
-- `SELECT ... FROM system.query_log` returns the tenant's own queries;
-- entries live in a second engine at `<data_dir>/system/query_log`, recorded
-  without blocking (a bounded queue, writer `sx-maint-02`);
-- each entry has a fingerprint, `cpu_us` and the phase timings;
-- the timing headers are `x-stratadb-*-us`.
-
-`execute` takes a `Catalog`, and a bare `Snapshot` still works.
-
-P1-6 is **done** (ADR-0030):
-- the memory tracker hierarchy lives in `stratadb_common::memory`;
-- the server's regions are in `apps/stratadb-server/src/memory.rs`;
-- `EngineOptions.memory` / `cache_memory` / `background_memory` attach the
-  engine, and `QueryOptions.memory` / `memory_wait` attach queries;
-- the bench's `[engine] memory_accounting` toggle is there for A/B runs.
-
-P1-7 is **done** (ADR-0031): WAL v3 writes columnar, LZ4-compressed batch
-payloads (record types 3–4; `stratadb_schema::columnar`).
-- `[storage] wal_format_version = 2` keeps the row format for a rollback
-  window.
-- Fixtures: `tests/fixtures/wal-v3` and `storage-wal-v3`.
-- Measured: 3.3× fewer WAL bytes and +19% ingest CPU, with LZ4 the bulk of
-  it.
-
-P1-8 is **done** (ADR-0032):
-- **One fsync in flight per WAL:** a rotation-during-sync bug was found and
-  fixed.
-- **Wake-ups:** broadcast and sharded designs were measured slower, so
-  parking_lot is kept and the wake histogram is new.
-- **In-flight I/O:** a per-device gate (`io_max_inflight_per_device`).
-
-The harness is `crates/stratadb-wal/tests/commit_wakeup.rs`. When
-benchmarking, check `uptime` and the top processes first: external load
-invalidated one A/B this session.
-
-Phase 10 is complete apart from ☐ follow-ups.
-
-A1-1 is **done** (ADR-0033): a columnar memtable.
-- Column chunks with a published row count, snapshots at O(chunks), and
-  zone-map pruning (`QueryStats.memory_chunks_pruned`).
-- Replay goes straight into columns.
-- Benchmark: `benchmarks/scenarios/memtable.toml`. The dataset knobs
-  `max_flushes` and `final_flush` keep rows unflushed.
-
-A1-2 is **done** (ADR-0034):
-- **`StrColumn`:** plain or dictionary.
-- **Kernels:** the dictionary filter and group-key kernels.
-- **Selections:** per-chunk selections (`Selected`) and the `count(*)` fast
-  path.
-
-Evidence for changes like this one comes from the ledger (`strata-bench
-ledger --path X --write`, interleaved base and new runs); it is far steadier
-than the scenarios.
-
-A1-3 is **done** (ADR-0035): the spec IX.22 state machines.
-- `stratadb_common::state` holds the tables (a test checks them against the
-  spec text) and `Tracker`. An illegal edge is counted and logged, and
-  `debug_assert`s, so tests catch it.
-- **Drivers:** query and insert in `apps/stratadb-server/src/lib.rs`; WAL
-  segment in `stratadb-wal`; merge task in `engine/maintenance.rs`
-  (`rewrite`); server, table and device in
-  `apps/stratadb-server/src/lifecycle.rs`, ticked every 10 s from the RSS
-  sampler task.
-- **Tests:** `apps/stratadb-server/tests/lifecycle.rs`,
-  `crates/stratadb-wal/tests/lifecycle.rs` and
-  `crates/stratadb-storage/tests/merge_lifecycle.rs`. Each is one test per
-  binary, because the counters are process-wide.
-- `WriteTimings.throttled` is now zero unless the write really waited.
-
-P2-1 is **done** (ADR-0036): workload classes, fair scheduling and
-admission.
-- `stratadb_common::workload` has `WorkClass`, `Classifier`, `ClassCell`
-  and `FairQueue`.
-- **Scan pool:** stepped tasks (`Step`, `Tag`), per-class caps,
-  `help_higher` and `higher_busy`, and `enter` guards.
-- **Server:** `apps/stratadb-server/src/admission.rs` (admission, AIMD,
-  stats), the `[workload]` config, `/api/v1/admin/workload`, and the
-  `workload_class` request field.
-- **Evidence:** report 2026-11-27-workload-classes. There is no overhead.
-  The embedded mixed benchmark shows no latency gain, because caller
-  threads outnumber cores; the guarantees are covered by tests.
-- **Scenario:** `benchmarks/scenarios/workload.toml`. Loads now take
-  `class` and `alongside`.
-
-P2-2 is **done** (ADR-0037).
-- **Metadata answers:** `exec::MetaPlan` / `plan::MetaFilter` answer global
-  `count`/`min`/`max(event_time)` from segment and window metadata.
-  `ScanSource::severity_counts` is new.
-- **Code aggregation:** a dense per-batch array maps dictionary/byte codes
-  to groups (`KeySrc::domain`/`code`).
-- **Group table:** `GroupTable` has `growth_bytes`, `heap_bytes` and
-  `stats`, and EXPLAIN ANALYZE prints a "Hash table" line.
-- **Switches:** `enable_metadata_aggregates` and `enable_dense_groups`.
-  Tests that exercise scans now turn metadata answers off, because a plain
-  `count(*)` reads no rows.
-- **Bench:** the ledger's kernel operators run with metadata off;
-  `count_from_metadata` is new. Plan assertions gain
-  `sources_from_metadata` and `dense_group_batches`, and the standard
-  scenario has q14.
-- **Possible cost:** high-cardinality GROUP BY may be 2–3% slower (ledger
-  0.97×; near the noise band).
-
-P2-3 is **done** (ADR-0038).
-- **Kernels:** `eval::LikePattern` has `memmem`/ASCII-folding fast paths;
-  `vector::Conjunction` is the adaptive `AND`.
-- **Planner:** `plan::fold` folds constants.
-- **Columns:** `StrColumn::null_count`/`get_present` back the lazy bitmap.
-- **Dependency:** `memchr` is now direct; it was already in the lock file.
-- **Evidence:** in-process kernel microbenchmarks (report
-  2026-11-27-string-kernels).
-
-**FIRST, on AC power:** run the P2-3 end-to-end A/B. The session ran on
-battery, which made scenario and ledger numbers unusable (crc32c 64 vs 33
-ns/KiB).
-- **Baseline:** rebuild it from this tree with the four P2-3 hot-path
-  changes reverted, as described in the report.
-- **Run:** standard (with q15/q16) and memtable, 3 alternating rounds,
-  plus the ledger (including `ilike_substring_count`).
-- **Then:** update the report and perf-status.
-
-Before benchmarking, check `pmset -g batt` (AC power) as well as `uptime`.
-
-P2-4 is **done** (ADR-0039).
-- **Read view:** `Shared::view` (an `ArcSwap<ReadView>`) is republished by
-  `Shared::publish` under the state lock after freeze, flush and rewrite.
-- **Segment lists:** `State.by_tenant` is the source of truth;
-  `all_segments()` serves admin paths.
-- **Registry:** a `Pins` registry backs `Engine::snapshots()`, and
-  `Snapshot::set_holder` labels a snapshot.
-- **Lifetime:** `EngineOptions::old_segments_lifetime` defaults to 8 min.
-  Tests that check reclamation set 0.
-- **Server:** `GET /api/v1/admin/snapshots`, `strata_snapshot*` /
-  `strata_obsolete_*` metrics, and a retained-bytes warning in
-  `lifecycle::tick`.
-
-P3-1..4 are **done** (ADR-0040).
-- **Ordered scans:** `exec::scan_ordered`, with `enable_ordered_scan` and
-  `sources_skipped_by_order`.
-- **Plan cache:** `stratadb_common::cache::ShardedLru` and the server's
-  `plan_cache` (`/api/v1/admin/caches`, `[limits] plan_cache_*`).
-  `Prepared` now holds `Arc<Plan>` and has `Prepared::cached`.
-- **Sockets:** `server::net::tune` sets nodelay and keepalive.
-- **Q-error:** `est_rows`/`q_error` in stats and the query log, and
-  `strata_query_estimate_q_error`.
-
-**StrataStudio** is built (`apps/stratadb-studio`, ADR-0041; run it with
-`strata-studio serve`, see `docs/studio/README.md`). Its server requests are
-done (ADR-0042).
-
-Per-device I/O latency is **done** (ADR-0061).
-- **I/O engine:** `stratadb_common::io::{DeviceIoStats, device_name,
-  dev_major_minor, MAX_DEVICES, OTHER_DEVICE}`. `Gate::new` names the
-  device and `Gate::timed` records each call; `IoEngine::device_stats`
-  (FaultyIo delegates); `Engine::{io_device_stats, data_device}`.
-- **Server:** `render_io_latency`. The `DeviceMonitor` is two `Signal`s
-  (fsync, read) with `observe_with_reads`; `Lifecycle::device_health`
-  feeds `/ready`.
-- **Next:**
-  - an io_uring backend must fill the same histograms;
-  - `oom_score_adj` (SYS-02-034);
-  - CPU and read budgets for compaction.
-
-The StrataStudio workbench is **done** (ADR-0060).
-- **New UI modules:** `icons.js` (our SVG set), `menu.js` (menu bar and
-  context menus), `charts.js` (line charts), and `browser.js`
-  (Properties, SQL, Statistics, Dependencies).
-- **Rewritten:** `main.js`, `tree.js`, `query.js`, `dashboard.js` and
-  `app.css`.
-- **Changed:** `editor.js` (gutter, `highlight`, cursor).
-- **Studio backend:** proxies `whoami`, `schema` and `queries`; admin
-  views `backup` and `throttle`; summary gauges for the throttle.
-- **Verification:** checked in Chrome against an isolated server (port
-  7391) and studio (port 7272) under load.
-- **Next:**
-  - a graphical explain;
-  - Import/Export dialogs;
-  - preferences beyond the theme.
-
-The compaction write throttle is **done** (ADR-0059).
-- **Pieces:**
-  - `stratadb_common::ratelimit` (`RateLimiter`, `Clock`, `ManualClock`);
-  - `stratadb_segment::write_segment_throttled` / `WriteThrottle`;
-  - `stratadb_storage::throttle::MergeThrottle` (`EngineStats::merge_throttle`);
-  - in `Shared`: `manifest_foreground()`, used by flush, retention read and
-    set, and backup; the `foreground_waiting` and `closing` flags; and the
-    `seen_manifest_*` caches that `stats()` uses via `try_lock`;
-  - `Engine::{set_merge_write_rate, set_merge_boost}`;
-  - in the server: `validate_merge_rate`, `foreground_idle`,
-    `AppState::merge_boost_tick` (1 s loop in `main.rs`), and the
-    `GET`/`PUT /api/v1/admin/compaction/throttle` endpoints.
-- **Tests:** storage `tests/merge_throttle.rs` (6 tests, about 60 s at
-  heavy load; plus the ignored `merge_throttle_ab`) and server
-  `tests/merge_throttle.rs`.
-- **Next:**
-  - CPU and read budgets for compaction;
-  - per-device latency histograms (SYS-04-023);
-  - `oom_score_adj` (SYS-02-034).
-
-The elastic cache pool is **done** (ADR-0058).
-- **Pieces:**
-  - `ShardedLru::set_byte_budget`;
-  - `stratadb_common::cachepool::{CachePool, Reclaimable}`;
-  - `MemoryTracker::{set_reclaimer, set_reclaim_exempt}`: `try_reserve`
-    calls the reclaimer of the refusing node and retries once;
-  - `ServerMemory` sets the reclaimer on the root, marks the cache
-    region exempt, gives the query pool the limit `plan.query_elastic`,
-    has `register_cache`, and has `pressure_tick` (1 s loop in
-    `main.rs`);
-  - `cgroup::MemoryUse` with `working_set()`.
-- **Registered caches:** the main engine's column cache
-  (`Engine::column_cache_reclaimable`), the query log's, and the partial
-  and result caches in `AppState::with_memory`.
-- **Tests:** `tests/elastic_cache.rs` (plus the ignored
-  `elastic_cache_costs`), `cachepool::tests`, and the live
-  `cgroup::tests::live_working_set_excludes_clean_page_cache` under
-  `docker --memory=512m`.
-- **Process note:** the user commits at any time. Mutation backups must
-  live in the scratchpad (commit 80b59eb captured a mutated
-  `colcache.rs` and a stray `colcache.rs.mutbak`; the working tree fixes
-  the former, and the latter is a tracked file the owner may delete).
-- **Next:**
-  - evictable index filters;
-  - spill;
-  - PSI triggers;
-  - per-tenant CPU/memory quotas (SYS-01-023).
-
-Effective cgroup v2 limits are **done** (ADR-0057).
-- **Module:** `stratadb_common::cgroup`: pure parsers plus
-  `Limits::read_from(proc_self_cgroup, reader)`, which walks the cgroup and
-  its ancestors (tightest quota, smallest memory). `plan_cpus(host,
-  &limits)` returns `effective`, `capacity` and `source`; `cpu_plan()` and
-  `limits()` are computed once; `cpu_stat()` is read live.
-- **Host count:** from `/proc/self/status` `Cpus_allowed_list`, because
-  std's `available_parallelism` already floors the quota. The live run
-  caught this: capacity read 1.0 under 1.5.
-- **Consumers:**
-  - `threads::effective_cpus()`, used by `ThreadPlan` (field renamed
-    `logical_cpus` → `cpus`), the scan pool default and
-    `QueryOptions::parallelism`;
-  - `detect_memory_limit`, whose sources are now `cgroup memory.max` /
-    `cgroup memory.high` / `cgroup v1 memory.limit_in_bytes` / `physical`;
-  - admission `tick_utilization`.
-- **Reporting:** `render_cpu_limits` / `cpu_limits_json` in the server
-  lib, the `effective resource limits` startup log, and the doctor.
-- **Linux evidence:** colima is installed. Start it with `colima start`,
-  and use `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock` with an
-  empty `DOCKER_CONFIG`, because the credential helper is missing.
-  - The image is `rust:1.95-slim` with a `strata-target` volume.
-  - Run `cargo test -p stratadb-common --lib cgroup::tests::live --
-    --include-ignored --nocapture` under `--cpus=N`.
-- **Next:**
-  - `io.max` sizing, once a rate-based I/O component exists;
-  - PSI `poll()` triggers (SYS-02-030);
-  - per-tenant CPU/memory quotas (SYS-01-023).
-
-`approx_quantile(x, q)` is **done** (ADR-0056).
-- **Sketch:** `stratadb_query::quantile::QuantileSketch`: `Exact(Vec<f64>)`
-  up to 256 values, then `Bins` (DDSketch, α = 1%, `MAX_BINS` 2,048 per
-  sign, collapsing lowest; zero and ±∞ counters).
-  - `rank(q, n)` = ⌊q·(n − 1)⌋.
-  - Deterministic merges, so parallel = cached = sequential, bit for bit.
-- **Wiring:**
-  - `ast::Quantile` (bits, `Eq`) in `AggFunc::ApproxQuantile`;
-  - the parser takes `APPROX_QUANTILE(expr, number)`;
-  - `AggState::Quantile(q, sketch)`;
-  - stats `quantile_estimated` / `quantile_folded`, also in the server's
-    stats (added after its `json!` literal, which is at the macro's
-    recursion limit);
-  - an EXPLAIN `Approximate:` line.
-- **Tests:**
-  - `quantile::tests`: 10, including 3 property tests;
-  - `tests/approx_quantile.rs`: exact against within α, paths, cache,
-    memory, parse;
-  - 12 mutations are caught.
-- **Report:** `2026-12-04-approx-quantile`.
-- **Next:**
-  - one shared state for several quantiles of one argument;
-  - `topK` / heavy hitters;
-  - memory admission from `est_groups`;
-  - recheck ADR-0053/0055 timings on an idle machine.
-
-Group tables sized from `est_groups` are **done** (ADR-0055).
-- **Table:** `GroupTable::reserve` / `reserve_bytes`. The hash index is
-  sized for `n` groups; the arrays are reserved to the next power of two
-  of `n` (states: of `n × n_aggs`). That is what growth reaches, so a low
-  estimate never costs more memory.
-- **Executor:** `Ctx::presize_groups`, bounded by `PRESIZE_MIN_GROUPS`
-  (1,024), `PRESIZE_MAX_GROUPS` (4 Mi) and `PRESIZE_MEMORY_SHARE` (⅛ of
-  the limit).
-  - Charged through `Accountant::try_set_usage` (new; never waits, skips
-    when the reservation does not fit).
-  - `GroupHint` holds `est_groups`, `rows_matched` and `rows_scanned`.
-  - **Where it applies:** the sequential table, and per-segment partials
-    via `GroupHint::for_rows`. Not the merge destination (that raised the
-    peak).
-- **Switch and stat:** `QueryOptions::enable_group_presize`;
-  `QueryStats::groups_presized` (also in the server's stats); EXPLAIN
-  ANALYZE `Presized:` line.
-- **Tests:** `groups::tests` (`a_reserved_table_does_not_grow`,
-  `a_low_estimate_never_costs_more_than_none`), `tests/group_presize.rs`,
-  and `aggregation.rs` EXPLAIN. 11 mutations are caught.
-- **Report:** `2026-12-04-group-presize`:
-  - table build 1.8–2.0×;
-  - query CPU 0.93–1.20× (within noise; load 19–34);
-  - peak memory equal.
-- **Also:** `KeySrc::Eval` encodes from `eval_ref`, with no owned value
-  (ADR-0054 note).
-- **Next:**
-  - memory admission from `est_groups`;
-  - recheck ADR-0053's vectorized filter and this report on an idle
-    machine;
-  - correlated-column hints.
-
-Top-k sort keys read in place are **done** (ADR-0054).
-- **Order:** `eval::sort_cmp` wraps `sort_cmp_vals(Option<&Value>, ..)`;
-  `eval::sort_cmp_str` orders a borrowed string; `args::sort_cmp(&ArgRef,
-  &Datum)` dispatches the forms.
-- **Executor:** `Ctx::after_bound` evaluates every order key with
-  `eval_ref` (so errors still surface) and compares with the bound; only
-  rows that pass build outputs and key vectors.
-- **Tests:**
-  - `args::borrowed_sort_order_equals_sort_cmp`: exhaustive, 24 values ×
-    every form;
-  - the `eval_ref_tests` proptest also checks order per sub-expression;
-  - `tests/sort.rs`: a paged all-ties query must still skip rows on the
-    row id.
-  - 8 mutations are caught.
-- **Report:** `2026-12-04-topk-keys-in-place`: 1.63–2.13× over 6 paired
-  rounds. Controls 0.85–1.14×. Checksums are identical.
-- **Next:** done (`KeySrc::Eval` borrowed; presizing, ADR-0055).
-
-Borrowed per-row evaluation is **done** (ADR-0053).
-- **Batch:** `exec::ByScope` holds the batch's shredded and raw attribute
-  columns, looked up by `(scope, &str)`. It is converted once per batch
-  from storage's `(Scope, String)` maps.
-- **Reader:** `Batch::datum_ref` returns `ArgRef` and is the single
-  definition of a column's value. `eval_ref` borrows literals;
-  `eval_expr` = `eval_ref(..).into_value()`.
-- **Predicates:** `eval_truth` uses `args::compare` and `str_value` on
-  borrowed operands.
-- **Tests:**
-  - `exec::eval_ref_tests` keeps the old evaluator verbatim as a
-    reference. Its proptest compares every sub-expression's value and
-    truth (512 cases); 10 mutations are caught;
-  - `eval_ref_ab`, in process, is ignored;
-  - `tests/attr_lookup.rs`: stability, plus the timing used across builds.
-- **Report:** `2026-12-04-borrowed-row-evaluation`.
-- **Open:** the vectorized-filter query read 0.91–0.99× in two noisy
-  paired runs, without using the changed code. Recheck it idle.
-- **Next:** top-k key vector done (ADR-0054).
-
-Value aggregates read in place are **done** (ADR-0052).
-- **Code:** `args::ArgRef` (`Missing` / `Val` / `Str` / `Owned`) and
-  `ArgSrc::get`. `AggState::update_ref` is the single definition of the
-  aggregate semantics; `update(star, d)` wraps it. `min_max` takes an
-  `ArgRef` and clones only on replace.
-- **Executor:** every aggregate with a column argument gets an `ArgSrc`.
-- **Tests:**
-  - `args` proptest checks `get` too;
-  - `exec::min_max_tests`;
-  - `arg_refs.rs`: `value_aggregates_equal_the_reference_path`, which
-    compares results and errors, and `value_aggregates_match_the_data`.
-- **Report:** `2026-12-04-value-aggregates-in-place`, 1.7–3.9×.
-- **Next:** done (borrowed evaluation, ADR-0053).
-
-Aggregate arguments read in place are **done** (ADR-0051).
-- **Code:** `stratadb_query::args::ArgSrc`, resolved per batch by
-  `Batch::arg_source(e, hashing)`, with `present` and `hash`. Dictionary
-  hashes are cached per code and charged while the batch runs.
-- **Executor:** `Ctx::process` builds `arg_srcs` for `count(x)` /
-  `approx_count_distinct(x)`; `process_rows` uses them before the eval
-  path.
-- **Switch and stats:** `QueryOptions::enable_arg_refs`;
-  `QueryStats::args_in_place`, also in the server stats.
-- **Tests:** `args` unit and property tests (every source against
-  `eval_expr`); `query/tests/arg_refs.rs` (whole-result differential,
-  generator counts, in-place detection, cache charge; the A/B is
-  ignored).
-- **Report:** `2026-12-04-aggregate-arguments-in-place`, 1.6–3.7×.
-- **Next:** done (value aggregates, ADR-0052).
-
-`approx_count_distinct(x)` is **done** (ADR-0050, IV.66; ARCH-06-012 PARTIAL).
-- **Shared HyperLogLog:** `stratadb_common::hll` (`add`, `merge`,
-  `estimate`, Ertl's estimator). The segment sketches delegate to it, with
-  their fixture unchanged.
-- **State:** `stratadb_query::distinct::DistinctSketch`, an exact sorted
-  list of at most 256 hashes, then 4096 registers. `insert` returns heap
-  growth.
-- **Executor:**
-  - `AggFunc::ApproxCountDistinct`; `AggState::Distinct`;
-  - `AggState::update` now returns growth bytes, added to `Ctx::mem`;
-  - parallel merges charge their growth;
-  - the partial cache sizes each state by `AggState::heap_bytes`;
-  - `QueryStats::distinct_estimated` and an EXPLAIN `Approximate:` line;
-  - the server stat `distinct_estimated`.
-- **Tests:** `query/tests/approx_distinct.rs`, distinct unit, property and
-  multi-seed tests, and server `tests/snapshots.rs`.
-- **Report:** `2026-12-03-approx-count-distinct`.
-- **Next:** quantile sketches (t-digest or KLL) with the same deterministic
-  merge contract. (Dictionary-code updates are done, ADR-0051.)
-
-Cardinality estimation is **done as PARTIAL 12-003** (ADR-0049).
-- **Format:** `stratadb_segment::sketch` (`DistSet`, `FieldDist`, `Hll`,
-  `Hist`), footer tag 5 (optional), fixture `tests/fixtures/column-dist-v1`.
-  Value hash v1 is persistent: changing it needs a new extension version.
-- **Storage:** `SegmentHandle::distributions`, `ScanSource::column_stats`
-  / `distributions`, `EngineOptions::column_sketches` and `[storage]
-  column_sketches` / `column_stats`. The index report has `sketch_fields` /
-  `sketch_bytes`.
-- **Estimator:** `stratadb_query::estimate` (`estimate`, `dampened_and`,
-  `distinct_after_filter`), called in `exec::run` after pruning.
-  - Stats: `est_rows_matched`, `est_groups`, `est_coverage`,
-    `estimate_time`, `QueryStats::estimate_q_errors`, `exec::q_error`.
-  - `vector::Filter::set_priors`.
-  - Switches: `enable_estimates` and `enable_filter_priors`.
-- **Server:** stats fields, query-log attributes and
-  `strata_query_operator_q_error{operator}`.
-- **Next:** presizing done (ADR-0055); memory admission from
-  `est_groups`; correlated-column hints. (`approx_count_distinct`
-  is done, with its own state; see above.)
-
-Per-segment column statistics are **done** (ADR-0048).
-- **Format:** `stratadb_segment::stats`, footer tag 4 (optional), with the
-  fixture `tests/fixtures/column-stats-v1`.
-- **Storage:** `SegmentHandle::column_stats`, `Pruning::add_compare` /
-  `add_in`, `Pruned::Stats`, and `ScanSource::best_key` / `SortField`.
-- **Executor:** `plan::stat_field`, `exec::first_sort_field` and
-  `Ctx::bound_excludes`.
-- **Stats:** `segments_pruned_stats`, `sources_skipped_by_bound`, and
-  `QueryStats::segments_pruned()`.
-- **Switches:** `EngineOptions::column_stats`, default on.
-- **Encryption fix:** under encryption, replaced plaintext segments are now
-  reclaimed at once rather than kept for `old_segments_lifetime`.
-- **Next:** done, see cardinality estimation above.
-
-Streamed results (06-002) are **done for HTTP results** (ADR-0047).
-- **Executor:** `QueryOptions::stream` / `StreamSink`, `Ctx::emit_ready`
-  and `stats.rows_streamed`.
-- **Server:** `query_inner` spawns the worker and waits for the first block
-  or the end (`Start`). `QueryDone` owns the bookkeeping (`respond`,
-  `stream`, `finish_ok`, `failed`).
-- **Body and blocks:** `json_out::StreamBody` and `write_row_objects`.
-
-The result cache (ARCH-09-001) is **done** (ADR-0046).
-- **Code:** `stratadb_query::result_cache` (`ResultCache`) and
-  `Snapshot::identity` / `SnapshotIdentity`.
-- **Executor:** the hook is at the top of `execute_prepared` (the hit
-  path), with a `put` after the run.
-- **Server:** `[limits] result_cache_bytes`, plus `use_query_cache` and
-  `query_cache_ttl_ms` on the request.
-
-The partial aggregate cache (ARCH-09-002/003) is **done** (ADR-0045).
-- **Code:**
-  - `stratadb_query::partial_cache` (`PartialCache`, `CachedPartial`);
-  - `groups::FrozenGroups`;
-  - `plan::TimeSplit`;
-  - `ScanSource::identity` (`SegmentHandle.uid`);
-  - in `exec`: `PartialKey` and the hit/miss handling in
-    `ScanShared::scan_one`.
-- **Configuration:** `[limits] partial_cache_bytes`, default 0; capped at
-  the cache region by `AppState::with_memory`.
-- **Stats:** `partials_from_cache` and `rows_from_cache`.
-
-P3-7 has started: the columnar JSON serializer is **done** (ADR-0044).
-- **Serializer:** `apps/stratadb-server/src/json_out.rs` provides
-  `write_rows`, `envelope_parts` and `ChunkedBody`.
-- **Query handler:** it encodes rows inside the blocking closure
-  (`EncodedRows`) and sends prefix + rows + suffix with an exact length.
-- **Timestamps:** `stratadb_common::time::write_rfc3339`.
-- **Dependencies:** itoa, zmij, http-body and bytes, all of them already
-  in the build.
-- **Next in P3-7:** streamed results (06-002), then the native protocol
-  and the cost model.
-
-P3-6 is **done** (ADR-0043).
-- **Sort module:** `stratadb_query::sort` has the normalized keys, radix
-  and pdqsort over a permutation, and the loser-tree `merge_runs`.
-- **Where sorting runs:** scan tasks sort their segment's rows, and the
-  query thread merges the runs. `Ctx::sorted_rows` marks the merged prefix.
-- **Top-k bound:** `SharedBudget::offer_bound` plus `Ctx::refresh_bound`
-  form the top-k bound (rows strictly after it are skipped). Workers
-  compact from 2k, at least 64 rows, when a bound exists.
-- **Switches:** `enable_normalized_sort` and `enable_topk_bound`.
-- **Stats:** `sort_runs_merged` and `topk_rows_skipped`.
-- **Behaviour change:** `eval::sort_cmp` compares numbers exactly.
-- **Evidence:** report 2026-11-28-normalized-sort, measured on battery.
-  Rerun it on AC power with the rest of the pending A/B.
-
-P3-5 is **done** (ADR-0042).
-- **Columns:** `ColumnData` buffers are `Arc`-shared.
-- **Cache:** `ShardedLru` is SLRU. `stratadb_storage::colcache` is the
-  opt-in decoded column cache (`column_cache_bytes`), with
-  `column_cache_hits` in query stats.
-
-**Next:**
-- **The pending A/B**, on AC power and an otherwise idle machine. Baseline:
-  this tree with P2-3, P2-4 and P3 reverted (see report
-  2026-11-27-string-kernels), or the committed tree once the owner commits.
-- **Then P3-5.**
-
-Before benchmarking, check `uptime`: this session saw external load as high
-as 88 and a machine sleep. Disk is tight: `target/debug/incremental` grew to
-20 GB and was cleared. Run benchmarks in the foreground (efficiency-core pitfall).
-
-## Exact next tasks (priority order)
-1. Query execution follow-ups: intra-segment parallelism; row-selective
-   decoding of whole maps; cheaper value validation for raw group keys (UTF-8
-   checks now dominate query 08); ranking without per-group `Vec` allocation.
-2. Run the Docker image build + an OpenTelemetry Collector binary (needs Docker).
-3. Longer seeded libFuzzer campaigns (≥ 30 min/target) for all 14 targets.
-
-Done since the last handoff: segment v3 attribute shredding (2.6–4.5× on attribute
-queries), OTLP/HTTP protobuf + official OTel Go exporter interop, token hot reload,
-per-tenant rate/storage quotas, JSON structured logs with request ids,
-`strata upgrade` with verified backup gate; **stable keyset pagination**
-(E-011, ADR-0023: `execute_page`, HTTP `page_size`/`cursor`/`next_cursor`,
-SDK `query_pages`/`QueryAllPages`); **vectorized `WHERE` evaluation** (E-012,
-1.2–3.5× on filtered suite queries, report `2026-11-25-vectorized-ab.md`);
-**power-loss simulation** (simfs recorder, 2 428 recovered states, 0
-violations) and **WAL format v2** (`synced_through`; fixes fail-closed after
-reordered un-synced tails); **trigram filters for LIKE** (F-005; postings F-004
-deferred, ADR-0005); **export/import/shell** (`strata export` with
-checkpoint/resume, idempotent `ingest --import-id`, `strata shell`); **allocation-free grouping** (1.3–3.0× on group-by
-queries); **encryption at rest** (ADR-0024); **parallel segment scans** (2.2–2.6×); flat
-aggregation groups (2.2× less CPU); latency histograms and query metrics;
-index list/verify/rebuild; **Parquet import/export** (ADR-0025); **doctor
-completeness** (§22.3: fd limit, memory budget, config, TLS expiry, backup
-age, `--deep` index verification — docs/operations/doctor.md); **undecoded
-group keys + top-k** (2.95× less CPU on query 08, report
-`2026-11-25-raw-group-keys.md`); 5-minute libFuzzer campaign over all 14
-targets (40.9 M runs, no crashes). Gate: see IMPLEMENTATION_STATUS.md.
+## Before benchmarking
+- `pmset -g batt` must show AC power, and `uptime` a low load; look at the top
+  processes. External load and battery power have invalidated several A/Bs.
+- Run in the foreground: macOS may put a background process on efficiency cores.
+- Use the ledger (`strata-bench ledger --path X --write`, interleaved base and new
+  runs) for small changes: it is much steadier than the scenarios.
+- Commit the raw results next to the report (docs/benchmarks/methodology.md). 18
+  of the 42 reports lack them.
+- Linux containers run through colima on the owner's machine (SESSION_HISTORY.md,
+  ADR-0057).
 
 ## Owner actions required
-1. Confirm license (ADR-0016) and add LICENSE.
-2. Security reporting channel + CoC contact (docs/SECURITY.md, docs/CODE_OF_CONDUCT.md).
-3. Docker runs through colima (`colima start`; see ADR-0057 notes above);
-   the image build and Collector interop can now be verified there.
-4. Disk: ~16 GB free; `cargo clean` frees ~6 GB of build artifacts when needed.
+1. Choose a license (ADR-0016) and add LICENSE.
+2. Set up a private security-reporting channel and a code-of-conduct contact
+   (docs/SECURITY.md, docs/CODE_OF_CONDUCT.md).
+3. Provide an HW-REF-1 Linux runner for the performance gate (P0-12).
+4. Decide whether audited `unsafe` SIMD kernels are allowed (ADR-0026).
+5. Find an independent reviewer for the external security review (H-012).

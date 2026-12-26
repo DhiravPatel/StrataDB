@@ -17,7 +17,8 @@
 - Recovery policy `TruncateTornTail` (default): an invalid frame in the *final*
   segment is truncated **only if no checksum-valid frame follows**. If valid
   frames follow (mid-log damage), recovery fails closed. Invalid frames in
-  non-final segments always fail. `ForceTruncate` is an explicit operator override.
+  non-final segments always fail. `ForceTruncate` is an explicit operator override
+  (for operators: `strata wal truncate-damaged`, docs/runbooks/recovery.md).
 - Continuity: overlap is always an error; a gap is allowed only if every
   missing sequence is `<=` the manifest's `flushed_through_seq`.
 - If the WAL ends below `flushed_through_seq` (possible in `Async` mode after

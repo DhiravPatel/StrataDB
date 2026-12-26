@@ -344,8 +344,8 @@ pub fn parse_frame(b: &[u8], version: u16) -> std::result::Result<Frame<'_>, Fra
 }
 
 /// Every checksum-valid frame with `seq >= min_seq` found at any offset of
-/// `b`: (offset, seq, synced_through).
-fn later_valid_frames(b: &[u8], min_seq: u64, version: u16) -> Vec<(usize, u64, Option<u64>)> {
+/// `b`, with its offset.
+pub(crate) fn later_valid_frames(b: &[u8], min_seq: u64, version: u16) -> Vec<(usize, Frame<'_>)> {
     let hl = frame_header_len(version);
     let mut out = Vec::new();
     if b.len() < hl {
@@ -359,7 +359,7 @@ fn later_valid_frames(b: &[u8], min_seq: u64, version: u16) -> Vec<(usize, u64, 
             continue;
         }
         if let Ok(f) = parse_frame(h, version) {
-            out.push((off, f.seq, f.synced_through));
+            out.push((off, f));
         }
     }
     out
@@ -404,7 +404,7 @@ pub fn classify_invalid_tail(rest: &[u8], expected_seq: u64, version: u16) -> In
     }
     if later
         .iter()
-        .any(|(_, _, st)| st.is_none_or(|st| st >= expected_seq))
+        .any(|(_, f)| f.synced_through.is_none_or(|st| st >= expected_seq))
     {
         InvalidTail::PossiblyDurableDamage
     } else {

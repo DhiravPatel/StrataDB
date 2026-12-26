@@ -251,6 +251,17 @@ impl LikePattern {
         }
     }
 
+    /// What to look for in ASCII text (once lowercased, if `true`) when the
+    /// pattern is `%literal%`.
+    pub(crate) fn contained(&self) -> Option<(&memchr::memmem::Finder<'static>, bool)> {
+        match &self.fast {
+            Some(Fast::Sensitive(Anchor::Contains, _, f)) => Some((f, false)),
+            Some(Fast::AsciiFold(Anchor::Contains, _, f)) => Some((f, true)),
+            _ => None,
+        }
+        .filter(|(f, _)| !f.needle().is_empty())
+    }
+
     /// Whether `text` matches. `buf` is scratch space reused across rows.
     pub fn matches(&self, text: &str, buf: &mut Vec<char>) -> bool {
         match &self.fast {

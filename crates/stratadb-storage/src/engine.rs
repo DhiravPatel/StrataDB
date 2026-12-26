@@ -38,6 +38,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex, RwLock};
+use stratadb_common::memory::human;
 use stratadb_common::{failpoint, fsutil, time, Error, ErrorKind, IoResultExt, Result, TenantId};
 use stratadb_schema::codec::{decode_batch, encode_batch, DecodeLimits};
 use stratadb_schema::column::EventColumns;
@@ -47,15 +48,17 @@ use stratadb_wal::{Durability, RecordType, RecoveryReport, Wal, WalOptions, WalS
 
 mod backup;
 mod maintenance;
+mod offline;
 
 pub use backup::{
-    read_backup_manifest, restore_backup, verify_backup, BackupFile, BackupManifest, BackupReport,
-    RestoreReport,
+    check_backup_destination, read_backup_manifest, restore_backup, verify_backup, BackupFile,
+    BackupManifest, BackupReport, RestoreReport,
 };
 pub use maintenance::{
     CompactionOptions, CompactionReport, IndexCheck, IndexRebuildReport, RetentionReport,
     SegmentIndexes, UpgradeReport,
 };
+pub use offline::{plaintext_files, OfflineSegments, ENCRYPTED_TAIL};
 
 use crate::idempotency::{self, BatchMeta, DedupIndex, IdempotencyKey, Reservation};
 use crate::manifest::RetentionPolicy;
@@ -82,9 +85,11 @@ pub struct EngineOptions {
     /// frozen memtables await flush.
     pub max_frozen_memtables: usize,
     pub write_stall_timeout: Duration,
-    /// Run the background flush / sync thread.
+    /// Run the background maintenance thread (flush, compaction, retention)
+    /// and, in `Async` durability, the WAL sync thread.
     pub background: bool,
-    /// In `Async` durability, fsync the WAL at least this often.
+    /// In `Async` durability, fsync the WAL at least this often (on its own
+    /// thread, so a long flush or rewrite does not stretch the interval).
     pub async_sync_interval: Duration,
     /// Fully verify every segment (all chunk checksums) at open, not only footers.
     pub verify_segments_on_open: bool,
@@ -562,14 +567,13 @@ impl Snapshot {
     }
 
     /// The visible memtable rows as scan sources of at most `rows` rows
-    /// each (windows of column chunks; each carries its chunk's zone map).
+    /// each: windows of column chunks, cut where batches begin and end if
+    /// that lets a window share a batch's columns.
     pub fn memory_chunks(&self, rows: usize) -> impl Iterator<Item = crate::scan::MemChunk<'_>> {
-        let w = rows.max(1);
         self.memory.iter().flat_map(move |v| {
             v.chunks().flat_map(move |(c, n)| {
-                (0..n).step_by(w).map(move |from| {
-                    crate::scan::MemChunk::new(v.tenant(), c, from, (from + w).min(n))
-                })
+                c.windows(n, rows.max(1))
+                    .map(move |r| crate::scan::MemChunk::new(v.tenant(), c, r.start, r.end))
             })
         })
     }
@@ -918,7 +922,7 @@ impl Drop for IngestAccount {
 /// The storage engine. Cheap to share by reference across threads.
 pub struct Engine {
     shared: Arc<Shared>,
-    bg_thread: Mutex<Option<JoinHandle<()>>>,
+    bg_threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -934,10 +938,13 @@ const WAL_DIR: &str = "wal";
 const SEGMENTS_DIR: &str = "segments";
 const QUARANTINE_DIR: &str = "quarantine";
 
+/// Take the exclusive lock of a data directory until the returned file is
+/// dropped; [`Engine::open`] does this itself. For offline tools that change
+/// files without an engine.
 // The LOCK file only carries an advisory lock (no data), so it is opened
 // directly rather than through the I/O engine.
 #[allow(clippy::disallowed_methods)]
-fn acquire_lock(dir: &Path) -> Result<File> {
+pub fn acquire_lock(dir: &Path) -> Result<File> {
     let p = dir.join(LOCK_FILE);
     let f = OpenOptions::new()
         .read(true)
@@ -947,6 +954,22 @@ fn acquire_lock(dir: &Path) -> Result<File> {
         .mode(fsutil::FILE_MODE)
         .open(&p)
         .ctx(|| format!("opening {}", p.display()))?;
+    try_lock(f, dir)
+}
+
+/// [`acquire_lock`] for a tool that must not write: a missing `LOCK` file is
+/// not created (`None`: no engine ever opened the directory).
+#[allow(clippy::disallowed_methods)]
+pub fn acquire_lock_read_only(dir: &Path) -> Result<Option<File>> {
+    let p = dir.join(LOCK_FILE);
+    match File::open(&p) {
+        Ok(f) => try_lock(f, dir).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(format!("opening {}", p.display()), e)),
+    }
+}
+
+fn try_lock(f: File, dir: &Path) -> Result<File> {
     match f.try_lock() {
         Ok(()) => Ok(f),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
@@ -957,8 +980,24 @@ fn acquire_lock(dir: &Path) -> Result<File> {
             ),
         )),
         Err(std::fs::TryLockError::Error(e)) => {
-            Err(Error::io(format!("locking {}", p.display()), e))
+            Err(Error::io(format!("locking {}", dir.display()), e))
         }
+    }
+}
+
+/// The keyring of `dir`; `None` for a plaintext directory, whatever the key.
+fn load_keyring(
+    dir: &Path,
+    key: Option<&dyn stratadb_crypto::KeyProvider>,
+) -> Result<Option<stratadb_crypto::Keyring>> {
+    match key {
+        _ if !stratadb_crypto::Keyring::exists(dir) => Ok(None),
+        Some(p) => stratadb_crypto::Keyring::load(dir, p),
+        None => Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "this data directory is encrypted (KEYRING present); configure its \
+             key-encryption key",
+        )),
     }
 }
 
@@ -1052,32 +1091,28 @@ impl Engine {
         fsutil::create_dir_durable(&dir)?;
         let lock_file = acquire_lock(&dir)?;
         let mut report = OpenReport::default();
+        // A process killed before its directory fsync may have left a renamed
+        // MANIFEST or KEYRING, or a new directory, that power loss could still
+        // undo. Recovery deletes files and accepts writes relying on them.
+        fsutil::fsync_dir(&dir)?;
 
         // 0. Encryption keyring (ADR-0024): created before anything else is
         // written encrypted; an encrypted directory never opens without its key.
         if fsutil::remove_if_exists(&fsutil::tmp_path(&stratadb_crypto::Keyring::path(&dir)))? {
             report.tmp_files_removed += 1;
         }
-        let keys: Option<Arc<stratadb_crypto::Keyring>> =
-            match (&opts.encryption, stratadb_crypto::Keyring::exists(&dir)) {
-                (None, false) => None,
-                (None, true) => {
-                    return Err(Error::new(
-                        ErrorKind::PermissionDenied,
-                        "this data directory is encrypted (KEYRING present); configure its \
-                         key-encryption key",
-                    ))
-                }
-                (Some(p), true) => Some(Arc::new(
-                    stratadb_crypto::Keyring::load(&dir, p.as_ref())?
-                        .ok_or_else(|| Error::internal("KEYRING disappeared during open"))?,
-                )),
-                (Some(p), false) => {
-                    let k = stratadb_crypto::Keyring::create(&dir, p.as_ref())?;
-                    tracing::info!(kek = k.kek_id(), "encryption at rest enabled for new files");
-                    Some(Arc::new(k))
-                }
-            };
+        let keys: Option<Arc<stratadb_crypto::Keyring>> = match (
+            load_keyring(&dir, opts.encryption.as_deref())?,
+            &opts.encryption,
+        ) {
+            (Some(k), _) => Some(Arc::new(k)),
+            (None, Some(p)) => {
+                let k = stratadb_crypto::Keyring::create(&dir, p.as_ref())?;
+                tracing::info!(kek = k.kek_id(), "encryption at rest enabled for new files");
+                Some(Arc::new(k))
+            }
+            (None, None) => None,
+        };
         let k = keys.as_deref();
 
         // 1. Manifest (authoritative). Never silently re-initialize over data.
@@ -1126,6 +1161,7 @@ impl Engine {
             .collect();
         let seg_root = dir.join(SEGMENTS_DIR);
         fsutil::create_dir_durable(&seg_root)?;
+        fsutil::fsync_dir(&seg_root)?;
         for tdir in fsutil::list_dirs(&seg_root)? {
             let tname = tdir
                 .file_name()
@@ -1252,8 +1288,7 @@ impl Engine {
                     }
                 };
                 recovered_rows += cols.len() as u64;
-                active.insert_columns(seq, cols, meta);
-                Ok(())
+                active.insert_columns(seq, cols, meta)
             },
         )?;
         let now_ms = time::now_unix_millis();
@@ -1326,7 +1361,7 @@ impl Engine {
             shared.ingest.add(bytes);
         }
         let engine = Engine {
-            bg_thread: Mutex::new(None),
+            bg_threads: Mutex::new(Vec::new()),
             shared: Arc::clone(&shared),
         };
         if shared.opts.background {
@@ -1335,7 +1370,15 @@ impl Engine {
                 .name(stratadb_common::threads::Role::Maint.thread_name(s.opts.maint_thread_index))
                 .spawn(move || background_loop(&s))
                 .ctx(|| "spawning background thread".to_owned())?;
-            *engine.bg_thread.lock() = Some(h);
+            engine.bg_threads.lock().push(h);
+            if shared.opts.wal.durability == Durability::Async {
+                let s = Arc::clone(&shared);
+                let h = std::thread::Builder::new()
+                    .name("sx-maint-wal".to_owned())
+                    .spawn(move || wal_sync_loop(&s))
+                    .ctx(|| "spawning the WAL sync thread".to_owned())?;
+                engine.bg_threads.lock().push(h);
+            }
         }
         Ok(engine)
     }
@@ -1377,8 +1420,12 @@ impl Engine {
     }
 
     /// Rewrite segments written in older formats to the current one
-    /// (irreversible for older binaries: take a backup first). `dry_run`
-    /// only reports what would change.
+    /// (irreversible for older binaries: take a backup first). With
+    /// encryption on, plaintext segments are rewritten too, the memtables
+    /// flushed, and the WAL segments they no longer need deleted, so that no
+    /// event data stays in the clear except in `quarantine/` (see
+    /// [`plaintext_files`]). `dry_run` only reports what would change;
+    /// [`OfflineSegments::upgrade_plan`] does so without an engine.
     pub fn upgrade_segments(&self, dry_run: bool) -> Result<UpgradeReport> {
         self.shared.upgrade(dry_run)
     }
@@ -1398,7 +1445,9 @@ impl Engine {
     }
 
     /// Run one compaction pass (at most one merge group per tenant) and delete
-    /// obsolete files no snapshot still references.
+    /// obsolete files no snapshot still references. When a flush or other
+    /// foreground work waits, the pass ends after the group in progress; the
+    /// next one takes the rest.
     pub fn compact(&self) -> Result<CompactionReport> {
         self.shared.compact()
     }
@@ -1497,6 +1546,11 @@ impl Engine {
         std::fs::metadata(&self.shared.dir).ok().map(|m| m.dev())
     }
 
+    /// WAL format version this engine writes (`WalOptions::format_version`).
+    pub fn wal_format_version(&self) -> u16 {
+        self.shared.opts.wal.format_version
+    }
+
     /// Error message if the engine is in the failed (fail-stop) state.
     pub fn failure(&self) -> Option<String> {
         self.shared.failed.lock().clone()
@@ -1548,7 +1602,7 @@ impl Engine {
             g.shutdown = true;
         }
         self.shared.bg_cv.notify_all();
-        if let Some(h) = self.bg_thread.lock().take() {
+        for h in self.bg_threads.lock().drain(..) {
             if h.join().is_err() {
                 tracing::error!("background thread panicked");
             }
@@ -1652,55 +1706,89 @@ impl Shared {
                 data: idempotency::encode_extension(metas),
             });
         }
-        x.extend(self.index_extensions(rows));
+        x.extend(self.opts.index_extensions(rows));
         x
     }
+}
 
+impl EngineOptions {
     /// Index extensions (Bloom, trigram) the current configuration builds for
     /// `rows`. Deterministic: equal rows and settings give equal bytes.
     pub(crate) fn index_extensions(&self, rows: &[RowRef<'_>]) -> Vec<stratadb_segment::Extension> {
         let mut x = Vec::new();
-        if self.opts.bloom_enabled {
-            let b = stratadb_segment::bloom::BloomSet::build(
-                rows,
-                &self.opts.bloom_attribute_keys,
-                &self.opts.bloom_resource_keys,
+        let input = stratadb_segment::index_input::IndexInput::new(rows);
+        if self.bloom_enabled {
+            let b = stratadb_segment::bloom::BloomSet::from_input(
+                &input,
+                &self.bloom_attribute_keys,
+                &self.bloom_resource_keys,
             );
             x.push(b.to_extension());
         }
-        if self.opts.ngram_enabled || !self.opts.ngram_attribute_keys.is_empty() {
-            let n = stratadb_segment::ngram::NgramSet::build(
-                rows,
-                self.opts.ngram_enabled,
-                &self.opts.ngram_attribute_keys,
+        if self.ngram_enabled || !self.ngram_attribute_keys.is_empty() {
+            let n = stratadb_segment::ngram::NgramSet::from_input(
+                &input,
+                self.ngram_enabled,
+                &self.ngram_attribute_keys,
                 &[],
             );
             x.push(n.to_extension());
         }
-        if self.opts.column_stats {
-            x.push(stratadb_segment::stats::StatsSet::build(rows).to_extension());
+        if self.column_stats {
+            x.push(stratadb_segment::stats::StatsSet::from_input(&input).to_extension());
         }
-        if self.opts.column_sketches {
-            x.push(stratadb_segment::sketch::DistSet::build(rows).to_extension());
+        if self.column_sketches {
+            x.push(stratadb_segment::sketch::DistSet::from_input(&input).to_extension());
         }
         x
     }
+}
 
+impl Shared {
     fn request_flush(&self) {
         self.bg.lock().flush_requested = true;
         self.bg_cv.notify_all();
     }
 
+    /// A memtable waits to be flushed: a frozen one, or an active one over
+    /// its threshold.
+    fn memtables_need_flush(&self) -> bool {
+        let st = self.state.lock();
+        !st.frozen.is_empty() || self.active_over_threshold(&st.active)
+    }
+
+    /// An automatic flush is due. The background thread that will run it may
+    /// be busy with a rewrite and so cannot wait for the manifest lock: the
+    /// rewrite asks here instead, stops pacing and, between merge groups,
+    /// ends the pass (ADR-0059). Never without that thread: then only a
+    /// `flush` call flushes, and it counts itself in `foreground_waiting`.
+    fn flush_due(&self) -> bool {
+        if !self.opts.background {
+            return false;
+        }
+        let requested = self.bg.lock().flush_requested;
+        requested || self.memtables_need_flush()
+    }
+
     /// Reserve `bytes` of ingest memory. When the region is full, ask for a
     /// flush (which releases memtable memory) and wait up to the stall
-    /// timeout. Returns the bytes reserved (0 without a tracker).
-    /// Reserve ingest memory; the flag is true when the write had to wait.
+    /// timeout; a batch larger than the whole region is refused at once, for
+    /// good. Returns the bytes reserved (0 without a tracker) and whether the
+    /// write had to wait.
     fn reserve_ingest(&self, bytes: u64) -> Result<(u64, bool)> {
         let Some(t) = &self.ingest.tracker else {
             return Ok((0, false));
         };
         let mut waited = false;
         if t.try_reserve(bytes).is_err() {
+            if let Some(limit) = t.lowest_limit().filter(|l| bytes > *l) {
+                self.counters.rejections.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::limit_exceeded(format!(
+                    "the batch needs {} of ingest memory but the limit is {}; send smaller batches",
+                    human(bytes),
+                    human(limit)
+                )));
+            }
             waited = true;
             self.counters.stalls.fetch_add(1, Ordering::Relaxed);
             self.request_flush();
@@ -1797,8 +1885,8 @@ impl Shared {
         // WAL v3 writes the columnar batch (spec STRATA-SYS-07-002); v2 (the
         // rollback window) the row batch.
         let columnar = self.opts.wal.format_version >= 3;
-        let batch = if columnar {
-            match stratadb_schema::columnar::encode_batch(&events) {
+        let (batch, approx) = if columnar {
+            match stratadb_schema::columnar::encode_batch_sized(&events) {
                 Ok(b) => b,
                 Err(e) => {
                     if let Some(k) = &key {
@@ -1808,8 +1896,11 @@ impl Shared {
                 }
             }
         } else {
-            encode_batch(&events)
+            let approx = events.iter().map(Event::approx_size).sum();
+            (encode_batch(&events), approx)
         };
+        // What the memtable charges for the batch (released on flush).
+        let bytes = crate::memtable::sized_batch_bytes(n, approx);
         let (rtype, payload) = match (&key, columnar) {
             (Some(k), true) => (
                 RecordType::IdempotentColumnarEventBatch,
@@ -1827,7 +1918,7 @@ impl Shared {
         // Ingest memory (spec VIII.5.2): reserved before the WAL append, so a
         // write is refused before it is durable, never after.
         let reserving = Instant::now();
-        let reserved = match self.reserve_ingest(crate::memtable::batch_bytes(&events) as u64) {
+        let reserved = match self.reserve_ingest(bytes as u64) {
             Ok((b, waited)) => {
                 // A wait for ingest memory is throttling too.
                 if waited {
@@ -1842,7 +1933,7 @@ impl Shared {
                 return Err(e);
             }
         };
-        let committed = self.commit(rtype, &payload, events, n, key.as_ref(), now_ms);
+        let committed = self.commit(rtype, &payload, events, bytes, key.as_ref(), now_ms);
         if committed.is_err() {
             self.ingest.release(reserved);
         }
@@ -1884,7 +1975,7 @@ impl Shared {
         rtype: RecordType,
         payload: &[u8],
         events: Vec<Event>,
-        n: usize,
+        bytes: usize,
         key: Option<&IdempotencyKey>,
         now_ms: i64,
     ) -> Result<(
@@ -1908,12 +1999,12 @@ impl Shared {
             key: k.key().to_owned(),
             digest: *k.digest(),
             commit_seq: seq,
-            accepted: n as u32,
+            accepted: events.len() as u32,
             committed_ms: now_ms,
         });
         let inserting = Instant::now();
         let active = Arc::clone(&self.state.lock().active);
-        if let Err(e) = active.insert_batch(seq, events, meta.clone()) {
+        if let Err(e) = active.insert_sized(seq, events, bytes, meta.clone()) {
             // The record is durable but not in memory: fail stop; recovery
             // replays it.
             let e =
@@ -1998,20 +2089,12 @@ impl Shared {
         let created_ms = time::now_unix_millis();
         let result = (|| -> Result<()> {
             for tenant in &tenants {
-                // One tenant at a time: its rows are materialized for the
-                // segment writer and dropped before the next tenant.
+                // One tenant at a time. The rows stay in the memtable's
+                // chunks; the writer borrows them.
                 let Some(view) = frozen.view(tenant) else {
                     continue;
                 };
-                let owned = view.materialize()?;
-                let mut rows: Vec<RowRef<'_>> = owned
-                    .iter()
-                    .map(|(seq, idx, event)| RowRef {
-                        seq: *seq,
-                        idx: *idx,
-                        event,
-                    })
-                    .collect();
+                let mut rows = view.row_refs()?;
                 let id = next_id;
                 next_id += 1;
                 let tdir = tenant_dir(&self.dir, tenant);
@@ -2275,12 +2358,8 @@ impl Shared {
 }
 
 fn background_loop(s: &Shared) {
-    let tick = s
-        .opts
-        .async_sync_interval
-        .min(s.opts.memtable_max_age / 4)
-        .clamp(Duration::from_millis(10), Duration::from_secs(1));
-    let mut last_sync = Instant::now();
+    let tick =
+        (s.opts.memtable_max_age / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
     let mut last_retention = Instant::now();
     let mut backoff = Duration::ZERO;
     let me = stratadb_common::threads::register(stratadb_common::threads::Role::Maint);
@@ -2299,22 +2378,10 @@ fn background_loop(s: &Shared) {
         if s.failed.lock().is_some() {
             continue;
         }
-        let needs_flush = flush_requested || {
-            let st = s.state.lock();
-            !st.frozen.is_empty() || s.active_over_threshold(&st.active)
-        };
-        if needs_flush {
-            match s.flush() {
-                Ok(_) => backoff = Duration::ZERO,
-                Err(e) => {
-                    backoff =
-                        (backoff * 2).clamp(Duration::from_millis(50), Duration::from_secs(5));
-                    tracing::error!(error = %e, retry_in_ms = backoff.as_millis() as u64, "background flush failed");
-                }
-            }
-        }
-        // Maintenance runs after flushing so ingestion keeps priority; each pass
-        // is bounded (one merge group per tenant), so it cannot starve flushes.
+        flush_if_needed(s, flush_requested, &mut backoff);
+        // Maintenance runs after flushing so ingestion keeps priority. While a
+        // flush is due, a rewrite is not paced and compaction ends after the
+        // merge group in progress, so a flush waits for one rewrite at most.
         if s.opts.compaction.enabled {
             if let Err(e) = s.compact() {
                 tracing::error!(error = %e, "background compaction failed");
@@ -2323,18 +2390,60 @@ fn background_loop(s: &Shared) {
             tracing::warn!(error = %e, "obsolete segment reclamation failed");
         }
         if last_retention.elapsed() >= s.opts.retention_interval {
+            // A flush that became due during the compaction goes first.
+            let requested = std::mem::take(&mut s.bg.lock().flush_requested);
+            flush_if_needed(s, requested, &mut backoff);
             if let Err(e) = s.enforce_retention(time::now_unix_millis()) {
                 tracing::error!(error = %e, "background retention failed");
             }
             last_retention = Instant::now();
         }
-        if s.opts.wal.durability == Durability::Async
-            && last_sync.elapsed() >= s.opts.async_sync_interval
+    }
+}
+
+/// Flush on the background thread when asked to or when a memtable needs it.
+fn flush_if_needed(s: &Shared, requested: bool, backoff: &mut Duration) {
+    if !requested && !s.memtables_need_flush() {
+        return;
+    }
+    match s.flush() {
+        Ok(_) => *backoff = Duration::ZERO,
+        Err(e) => {
+            *backoff = (*backoff * 2).clamp(Duration::from_millis(50), Duration::from_secs(5));
+            tracing::error!(error = %e, retry_in_ms = backoff.as_millis() as u64, "background flush failed");
+        }
+    }
+}
+
+/// `Async` durability: fsync the WAL every `async_sync_interval`. A thread
+/// of its own, because flushes and rewrites keep the maintenance thread busy
+/// for longer than the interval that bounds what a power loss can take. It
+/// takes no engine lock while syncing (only the WAL's own).
+fn wal_sync_loop(s: &Shared) {
+    let every = s.opts.async_sync_interval.max(Duration::from_millis(10));
+    let me = stratadb_common::threads::register(stratadb_common::threads::Role::Maint);
+    let mut last_sync = Instant::now();
+    loop {
+        me.update_cpu();
         {
+            let mut g = s.bg.lock();
+            // Flush requests signal the same condition variable: wait on.
+            while !g.shutdown {
+                let left = every.saturating_sub(last_sync.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                s.bg_cv.wait_for(&mut g, left);
+            }
+            if g.shutdown {
+                return;
+            }
+        }
+        last_sync = Instant::now();
+        if s.failed.lock().is_none() {
             if let Err(e) = s.wal.sync() {
                 s.fail(&e);
             }
-            last_sync = Instant::now();
         }
     }
 }

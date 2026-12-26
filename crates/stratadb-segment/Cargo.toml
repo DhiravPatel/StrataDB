@@ -14,6 +14,8 @@ stratadb-common.workspace = true
 stratadb-schema.workspace = true
 stratadb-crypto.workspace = true
 lz4_flex.workspace = true
+ahash.workspace = true
+hashbrown.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

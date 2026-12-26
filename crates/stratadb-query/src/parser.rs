@@ -13,6 +13,11 @@ use crate::lexer::{syntax_error, tokenize, Tok, Token};
 #[derive(Debug, Clone, Copy)]
 pub struct ParseLimits {
     pub max_query_bytes: usize,
+    /// Parentheses, `NOT`s and function calls inside one another. Parsing and
+    /// every walk over an expression recurse, so this limit keeps them within
+    /// a thread's stack: `AND`/`OR` chains are one node however long, and a
+    /// nesting level adds at most four nodes to the height of the tree (`OR`,
+    /// `AND`, a predicate and a function).
     pub max_depth: usize,
     pub max_in_list: usize,
 }
@@ -307,7 +312,7 @@ impl Parser {
         self.enter()?;
         let mut e = self.and_expr()?;
         while self.eat_kw("OR") {
-            e = Expr::Or(Box::new(e), Box::new(self.and_expr()?));
+            e = Expr::or(e, self.and_expr()?);
         }
         self.depth -= 1;
         Ok(e)
@@ -316,7 +321,7 @@ impl Parser {
     fn and_expr(&mut self) -> Result<Expr> {
         let mut e = self.not_expr()?;
         while self.eat_kw("AND") {
-            e = Expr::And(Box::new(e), Box::new(self.not_expr()?));
+            e = Expr::and(e, self.not_expr()?);
         }
         Ok(e)
     }
@@ -672,6 +677,24 @@ mod tests {
         .unwrap();
         assert!(s.query.filter.is_some());
         assert!(s.query.select.is_none());
+    }
+
+    #[test]
+    fn chains_keep_their_grouping() {
+        let f = |s: &str| {
+            let s = p(&format!("SELECT * FROM logs WHERE {s}")).unwrap();
+            s.query.filter.unwrap()
+        };
+        let chain = f("body OR service OR trace_id");
+        assert_eq!(chain.to_string(), "((body OR service) OR trace_id)");
+        assert_eq!(chain, f("(body OR service) OR trace_id"));
+        let right = f("body OR (service OR trace_id)");
+        assert_eq!(right.to_string(), "(body OR (service OR trace_id))");
+        assert_ne!(chain, right);
+        assert_eq!(
+            f("body AND service OR NOT trace_id AND span_id AND event_id OR body").to_string(),
+            "(((body AND service) OR ((NOT trace_id AND span_id) AND event_id)) OR body)"
+        );
     }
 
     #[test]

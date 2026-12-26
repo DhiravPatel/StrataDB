@@ -149,6 +149,36 @@ fn end_to_end() {
     assert!(strata(&["compact", "--data-dir", d]).status.success());
 }
 
+/// A destination given as a bare name is made in the current directory.
+#[test]
+fn bare_relative_destinations() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("in.ndjson"), "{\"body\":\"x\"}\n").unwrap();
+    let run = |args: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_strata"))
+            .args(args.split(' '))
+            .current_dir(t.path())
+            .env_remove("STRATADB_KEY_FILE")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{args}: {err}");
+        stdout(&o)
+    };
+    run("init --data-dir db");
+    run("ingest --data-dir db --tenant t --file in.ndjson --report rep.json");
+    run("backup create --data-dir db --output b1");
+    run("upgrade --data-dir db --backup-to b2");
+    run("backup restore b1 --data-dir r1");
+    run("export --data-dir r1 --tenant t --output out.ndjson");
+    run("keys generate --output key");
+    for made in ["rep.json", "b1/BACKUP", "b2/BACKUP", "out.ndjson", "key"] {
+        assert!(t.path().join(made).is_file(), "{made}");
+    }
+    let status: serde_json::Value = serde_json::from_str(&run("status --data-dir r1")).unwrap();
+    assert_eq!(status["segment_rows"], 1, "{status}");
+}
+
 #[test]
 fn indexes_list_verify_rebuild() {
     let dir = tempfile::tempdir().unwrap();
@@ -195,4 +225,23 @@ fn indexes_list_verify_rebuild() {
         (r["stale"].as_u64(), r["rebuilt"].as_u64()),
         (Some(0), Some(0))
     );
+}
+
+/// A bare name is a directory beside the caller: its parent path is empty, and
+/// fsyncing that used to fail after the backup was already published.
+#[test]
+fn backup_and_restore_take_a_bare_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_strata"))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}: {o:?}");
+    };
+    run(&["init", "--data-dir", "d"]);
+    run(&["backup", "create", "--data-dir", "d", "--output", "b"]);
+    run(&["backup", "verify", "b"]);
+    run(&["backup", "restore", "b", "--data-dir", "r"]);
 }

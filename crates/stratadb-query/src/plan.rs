@@ -66,7 +66,7 @@ pub struct Plan {
     pub raw_group_resource_keys: BTreeSet<String>,
 }
 
-fn column_id(c: &ColumnRef) -> Option<ColumnId> {
+pub(crate) fn column_id(c: &ColumnRef) -> Option<ColumnId> {
     Some(match c {
         ColumnRef::EventTime => ColumnId::EventTime,
         ColumnRef::IngestTime => ColumnId::IngestTime,
@@ -167,10 +167,7 @@ fn type_check(e: &Expr) -> Result<()> {
 
 fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     match e {
-        Expr::And(a, b) => {
-            conjuncts(a, out);
-            conjuncts(b, out);
-        }
+        Expr::And(v) => v.iter().for_each(|x| conjuncts(x, out)),
         other => out.push(other),
     }
 }
@@ -522,14 +519,8 @@ fn truth_literal(t: crate::eval::Truth) -> Expr {
 
 fn flatten<'e>(e: &'e Expr, and: bool, out: &mut Vec<&'e Expr>) {
     match e {
-        Expr::And(l, r) if and => {
-            flatten(l, and, out);
-            flatten(r, and, out);
-        }
-        Expr::Or(l, r) if !and => {
-            flatten(l, and, out);
-            flatten(r, and, out);
-        }
+        Expr::And(v) if and => v.iter().for_each(|x| flatten(x, and, out)),
+        Expr::Or(v) if !and => v.iter().for_each(|x| flatten(x, and, out)),
         other => out.push(other),
     }
 }
@@ -565,13 +556,7 @@ pub fn fold(e: &Expr) -> Expr {
             match it.next() {
                 // Every operand was the identity.
                 None => truth_literal(Some(and)),
-                Some(first) => it.fold(first, |acc, x| {
-                    if and {
-                        Expr::And(Box::new(acc), Box::new(x))
-                    } else {
-                        Expr::Or(Box::new(acc), Box::new(x))
-                    }
-                }),
+                Some(first) => it.fold(first, if and { Expr::and } else { Expr::or }),
             }
         }
         Expr::Not(x) => {

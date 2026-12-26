@@ -1,6 +1,7 @@
 # ADR-0060: StrataStudio workbench in the layout of desktop database admin tools
 
-- **Status:** Accepted
+- **Status:** Accepted; the UI (layout, visual system, Query Tool) is superseded
+  by ADR-0062, the backend part stands
 - **Extends:** ADR-0041 (StrataStudio), ADR-0042 (studio endpoints:
   `whoami`, `schema`, `queries`, the backup list).
 - **Format:** none (UI only; the studio's local registry file is unchanged).

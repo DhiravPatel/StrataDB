@@ -163,8 +163,8 @@ Report `benchmarks/reports/2026-12-03-cardinality-estimation.md`:
 
 ## Consequences
 - **Format:** segments written with the option on carry extension 5;
-  older readers ignore it. `strata index check` reports older segments as
-  not current, and `strata index rebuild` adds it.
+  older readers ignore it. `strata indexes verify` reports older segments as
+  not current, and `strata indexes rebuild` adds it.
 - **Flush cost:** ingest-heavy deployments that do not use estimates can
   set `[storage] column_sketches = false`.
 - **Not done:**

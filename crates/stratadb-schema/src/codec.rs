@@ -36,7 +36,7 @@ impl Default for DecodeLimits {
     }
 }
 
-mod tag {
+pub(crate) mod tag {
     pub const NULL: u8 = 0;
     pub const FALSE: u8 = 1;
     pub const TRUE: u8 = 2;
@@ -109,12 +109,27 @@ pub fn decode_value(d: &mut Decoder<'_>, lim: &DecodeLimits) -> Result<Value> {
     decode_value_depth(d, lim, 0)
 }
 
+#[cold]
+fn too_deep(lim: &DecodeLimits) -> Error {
+    Error::corruption("value", format!("nesting deeper than {}", lim.max_depth))
+}
+
+#[cold]
+fn unknown_tag(tag: u8) -> Error {
+    Error::corruption("value", format!("unknown value tag {tag}"))
+}
+
+#[cold]
+fn unsorted_keys() -> Error {
+    Error::corruption(
+        "map",
+        "keys not strictly increasing (duplicate or unsorted key)",
+    )
+}
+
 fn decode_value_depth(d: &mut Decoder<'_>, lim: &DecodeLimits, depth: usize) -> Result<Value> {
     if depth > lim.max_depth {
-        return Err(Error::corruption(
-            "value",
-            format!("nesting deeper than {}", lim.max_depth),
-        ));
+        return Err(too_deep(lim));
     }
     let t = d.get_u8()?;
     Ok(match t {
@@ -136,12 +151,7 @@ fn decode_value_depth(d: &mut Decoder<'_>, lim: &DecodeLimits, depth: usize) -> 
             Value::List(items)
         }
         tag::MAP => Value::Map(decode_map_depth(d, lim, depth + 1)?),
-        other => {
-            return Err(Error::corruption(
-                "value",
-                format!("unknown value tag {other}"),
-            ))
-        }
+        other => return Err(unknown_tag(other)),
     })
 }
 
@@ -155,10 +165,7 @@ pub fn skip_value(d: &mut Decoder<'_>, lim: &DecodeLimits) -> Result<()> {
 
 fn skip_value_depth(d: &mut Decoder<'_>, lim: &DecodeLimits, depth: usize) -> Result<()> {
     if depth > lim.max_depth {
-        return Err(Error::corruption(
-            "value",
-            format!("nesting deeper than {}", lim.max_depth),
-        ));
+        return Err(too_deep(lim));
     }
     match d.get_u8()? {
         tag::NULL | tag::FALSE | tag::TRUE => {}
@@ -172,7 +179,7 @@ fn skip_value_depth(d: &mut Decoder<'_>, lim: &DecodeLimits, depth: usize) -> Re
             d.get_f64()?;
         }
         tag::STRING => {
-            d.get_str(lim.max_string_bytes)?;
+            d.get_str_bytes(lim.max_string_bytes)?;
         }
         tag::BYTES => {
             d.get_bytes(lim.max_string_bytes)?;
@@ -183,33 +190,80 @@ fn skip_value_depth(d: &mut Decoder<'_>, lim: &DecodeLimits, depth: usize) -> Re
                 skip_value_depth(d, lim, depth + 1)?;
             }
         }
-        tag::MAP => {
-            let n = d.get_len(lim.max_items, 2)?;
-            let mut prev: Option<&str> = None;
-            for _ in 0..n {
-                let k = d.get_str(lim.max_string_bytes)?;
-                if prev.is_some_and(|p| k <= p) {
-                    return Err(Error::corruption(
-                        "map",
-                        "keys not strictly increasing (duplicate or unsorted key)",
-                    ));
-                }
-                prev = Some(k);
-                skip_value_depth(d, lim, depth + 1)?;
-            }
+        tag::MAP => skip_map_depth(d, lim, depth + 1, &mut |_| ())?,
+        other => return Err(unknown_tag(other)),
+    }
+    Ok(())
+}
+
+/// Advance past one encoded map, validating exactly what [`decode_map`]
+/// validates, and call `on_key` with each of its keys (as UTF-8 bytes, in
+/// increasing order).
+pub fn skip_map(
+    d: &mut Decoder<'_>,
+    lim: &DecodeLimits,
+    mut on_key: impl FnMut(&[u8]),
+) -> Result<()> {
+    skip_map_depth(d, lim, 0, &mut on_key)
+}
+
+fn skip_map_depth(
+    d: &mut Decoder<'_>,
+    lim: &DecodeLimits,
+    depth: usize,
+    on_key: &mut impl FnMut(&[u8]),
+) -> Result<()> {
+    let n = d.get_len(lim.max_items, 2)?;
+    // `str` orders by bytes, so the keys can be compared as such.
+    let mut prev: Option<&[u8]> = None;
+    for _ in 0..n {
+        let k = d.get_str_bytes(lim.max_string_bytes)?;
+        if prev.is_some_and(|p| k <= p) {
+            return Err(unsorted_keys());
         }
-        other => {
-            return Err(Error::corruption(
-                "value",
-                format!("unknown value tag {other}"),
-            ))
-        }
+        prev = Some(k);
+        on_key(k);
+        skip_value_depth(d, lim, depth)?;
     }
     Ok(())
 }
 
 pub fn decode_map(d: &mut Decoder<'_>, lim: &DecodeLimits) -> Result<BTreeMap<String, Value>> {
     decode_map_depth(d, lim, 0)
+}
+
+/// Read the next key of an encoded map; `prev` is the one before it, which
+/// the new key must follow.
+#[inline]
+pub fn decode_map_key<'a>(
+    d: &mut Decoder<'a>,
+    lim: &DecodeLimits,
+    prev: &mut Option<&'a str>,
+) -> Result<&'a str> {
+    let k = d.get_str(lim.max_string_bytes)?;
+    if prev.is_some_and(|p| k <= p) {
+        return Err(unsorted_keys());
+    }
+    *prev = Some(k);
+    Ok(k)
+}
+
+/// Largest map built entry by entry. An insert compares the key with all
+/// keys of a node, a bulk build only with the neighbouring ones, but the
+/// latter allocates a buffer.
+const INSERT_MAX: usize = 6;
+
+/// Build a map from entries with strictly increasing keys (leaves `entries`
+/// empty, for reuse).
+pub fn map_from_sorted(entries: &mut Vec<(String, Value)>) -> BTreeMap<String, Value> {
+    if entries.len() > INSERT_MAX {
+        return entries.drain(..).collect();
+    }
+    let mut m = BTreeMap::new();
+    for (k, v) in entries.drain(..) {
+        m.insert(k, v);
+    }
+    m
 }
 
 fn decode_map_depth(
@@ -219,23 +273,21 @@ fn decode_map_depth(
 ) -> Result<BTreeMap<String, Value>> {
     // Each entry needs at least 2 bytes (empty key length + value tag).
     let n = d.get_len(lim.max_items, 2)?;
-    let mut m = BTreeMap::new();
-    let mut prev: Option<String> = None;
-    for _ in 0..n {
-        let k = d.get_string(lim.max_string_bytes)?;
-        if let Some(p) = &prev {
-            if k.as_str() <= p.as_str() {
-                return Err(Error::corruption(
-                    "map",
-                    "keys not strictly increasing (duplicate or unsorted key)",
-                ));
-            }
+    let mut prev = None;
+    if n <= INSERT_MAX {
+        let mut m = BTreeMap::new();
+        for _ in 0..n {
+            let k = decode_map_key(d, lim, &mut prev)?.to_owned();
+            m.insert(k, decode_value_depth(d, lim, depth)?);
         }
-        let v = decode_value_depth(d, lim, depth)?;
-        prev = Some(k.clone());
-        m.insert(k, v);
+        return Ok(m);
     }
-    Ok(m)
+    let mut entries = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        let k = decode_map_key(d, lim, &mut prev)?.to_owned();
+        entries.push((k, decode_value_depth(d, lim, depth)?));
+    }
+    Ok(BTreeMap::from_iter(entries))
 }
 
 fn put_opt_str(e: &mut Encoder, s: &Option<String>) {
@@ -443,6 +495,114 @@ mod tests {
             let bytes = encode_batch(std::slice::from_ref(&ev));
             let cut = cut % bytes.len();
             prop_assert!(decode_batch(&bytes[..cut], &DecodeLimits::default()).is_err());
+        }
+    }
+
+    /// The map decoder before keys were compared in place and larger maps
+    /// built in bulk: an owned copy of the previous key, one insert per entry.
+    fn decode_value_reference(
+        d: &mut Decoder<'_>,
+        lim: &DecodeLimits,
+        depth: usize,
+    ) -> Result<Value> {
+        let t = d.clone().get_u8();
+        if depth <= lim.max_depth && matches!(t, Ok(tag::LIST | tag::MAP)) {
+            if d.get_u8()? == tag::MAP {
+                return decode_map_reference(d, lim, depth + 1).map(Value::Map);
+            }
+            let n = d.get_len(lim.max_items, 1)?;
+            let mut items = Vec::new();
+            for _ in 0..n {
+                items.push(decode_value_reference(d, lim, depth + 1)?);
+            }
+            return Ok(Value::List(items));
+        }
+        decode_value_depth(d, lim, depth)
+    }
+
+    fn decode_map_reference(
+        d: &mut Decoder<'_>,
+        lim: &DecodeLimits,
+        depth: usize,
+    ) -> Result<BTreeMap<String, Value>> {
+        let n = d.get_len(lim.max_items, 2)?;
+        let mut m = BTreeMap::new();
+        let mut prev: Option<String> = None;
+        for _ in 0..n {
+            let k = d.get_string(lim.max_string_bytes)?;
+            if let Some(p) = &prev {
+                if k.as_str() <= p.as_str() {
+                    return Err(Error::corruption(
+                        "map",
+                        "keys not strictly increasing (duplicate or unsorted key)",
+                    ));
+                }
+            }
+            let v = decode_value_reference(d, lim, depth)?;
+            prev = Some(k.clone());
+            m.insert(k, v);
+        }
+        Ok(m)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// Decoding and skipping a map accept what the reference accepts,
+        /// stop at the same byte, yield the same map or the same error; for
+        /// maps of any size, intact or damaged, under any limits.
+        #[test]
+        fn maps_agree_with_reference(
+            m in proptest::collection::btree_map("[a-d\u{e9}]{0,3}", arb_value(), 0..24),
+            damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..3),
+            swap in any::<bool>(),
+            small in any::<bool>(),
+        ) {
+            let mut e = Encoder::new();
+            if swap && m.len() > 1 {
+                // Unsorted and duplicate keys: encode in reverse, twice.
+                e.put_uvarint(m.len() as u64 * 2);
+                for (k, v) in m.iter().chain(m.iter().rev()) {
+                    e.put_str(k);
+                    encode_value(&mut e, v);
+                }
+            } else {
+                encode_map(&mut e, &m);
+            }
+            let mut b = e.into_inner();
+            for (i, x) in damage {
+                let i = i.index(b.len());
+                b[i] = x;
+            }
+            let lim = if small {
+                DecodeLimits { max_depth: 2, max_string_bytes: 5, max_items: 8 }
+            } else {
+                DecodeLimits::default()
+            };
+            let mut d = [(); 3].map(|()| Decoder::new(&b, "t"));
+            // Compared as text: damage can make a NaN.
+            let want = decode_map_reference(&mut d[0], &lim, 0);
+            let keys: Vec<String> = want.iter().flat_map(BTreeMap::keys).cloned().collect();
+            let want = want.map(|m| format!("{m:?}")).map_err(|e| e.to_string());
+            let got = decode_map(&mut d[1], &lim).map(|m| format!("{m:?}"));
+            prop_assert_eq!(&got.map_err(|e| e.to_string()), &want);
+            let mut seen = Vec::new();
+            let skipped = skip_map(&mut d[2], &lim, |k| seen.push(k.to_vec()));
+            prop_assert_eq!(skipped.map_err(|e| e.to_string()).err(), want.clone().err());
+            if want.is_ok() {
+                prop_assert_eq!(d[1].position(), d[0].position());
+                prop_assert_eq!(d[2].position(), d[0].position());
+                prop_assert_eq!(seen, keys.into_iter().map(String::into_bytes).collect::<Vec<_>>());
+            }
+        }
+
+        #[test]
+        fn maps_built_from_sorted_entries(
+            m in proptest::collection::btree_map(".{0,3}", any::<i64>().prop_map(Value::Int), 0..40),
+        ) {
+            let mut entries: Vec<(String, Value)> = m.clone().into_iter().collect();
+            prop_assert_eq!(map_from_sorted(&mut entries), m);
+            prop_assert!(entries.is_empty());
         }
     }
 

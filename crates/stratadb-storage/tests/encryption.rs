@@ -10,6 +10,7 @@ use stratadb_crypto::{KeyProvider, Keyring, SecretKey, StaticKeyProvider};
 use stratadb_schema::{Event, Value};
 use stratadb_storage::{
     restore_backup, verify_backup, CompactionOptions, Durability, Engine, EngineOptions,
+    IdempotencyKey, OfflineSegments, RetentionPolicy, ENCRYPTED_TAIL,
 };
 
 /// A marker that must never appear in clear on disk once encrypted.
@@ -61,6 +62,25 @@ fn ids(e: &Engine) -> Vec<String> {
         .collect();
     v.sort();
     v
+}
+
+/// An encrypted directory created by one process (`strata init`) and opened by
+/// the next starts on a WAL segment that replaced an empty one. The first flush
+/// must not delete that segment: it holds the acknowledged writes that follow.
+#[test]
+fn writes_after_the_first_flush_survive_a_crash() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("db");
+    drop(Engine::open(opts(&dir, Some(key(1)))).unwrap());
+    let e = Engine::open(opts(&dir, Some(key(1)))).unwrap();
+    e.write_batch(&tenant(), batch(0, 1)).unwrap();
+    e.flush().unwrap();
+    e.write_batch(&tenant(), batch(1, 1)).unwrap();
+    // Killed: no shutdown work runs, and the lock goes with the process.
+    std::mem::forget(e);
+    std::fs::remove_file(dir.join("LOCK")).unwrap();
+    let e = Engine::open(opts(&dir, Some(key(1)))).unwrap();
+    assert_eq!(ids(&e), ["e0", "e1"]);
 }
 
 /// Every file under `dir` whose bytes contain the marker.
@@ -161,6 +181,188 @@ fn enabling_encryption_on_existing_data_and_upgrading() {
     );
     let e = Engine::open(opts(d.path(), Some(key(1)))).unwrap();
     assert_eq!(ids(&e).len(), 50);
+}
+
+fn idem(i: u8) -> Option<IdempotencyKey> {
+    Some(IdempotencyKey::new(format!("k{i}"), [i; 32]).unwrap())
+}
+
+/// The process of `e` is killed: no shutdown work runs, the lock goes.
+fn kill(e: Engine, dir: &Path) {
+    std::mem::forget(e);
+    std::fs::remove_file(dir.join("LOCK")).unwrap();
+}
+
+/// The upgrade that encrypts a directory leaves nothing in the clear: not in
+/// the WAL (whether or not its rows are in segments already), not in leftover
+/// temporary files. What only the deleted WAL files held, the sequence
+/// position and the idempotency keys, survives.
+#[test]
+fn encryption_upgrade_leaves_no_plaintext() {
+    for flushed in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("db");
+        let e = Engine::open(opts(&dir, None)).unwrap();
+        let mut seqs = Vec::new();
+        for i in 0..20 {
+            let r = e
+                .write_batch_idempotent(&tenant(), batch(i.into(), 1), idem(i))
+                .unwrap();
+            seqs.push(r.commit_seq);
+            if i == 9 {
+                e.flush().unwrap();
+            }
+        }
+        if flushed {
+            e.flush().unwrap();
+        }
+        assert!(e.stats().wal.segments >= 1);
+        kill(e, &dir);
+        let segments = dir.join("segments").join(tenant().as_str());
+        for leftover in [
+            dir.join("MANIFEST.tmp"),
+            dir.join("wal").join("wal-00000000000000000099.log.tmp"),
+            segments.join("seg-00000000000000000099.sseg.tmp"),
+        ] {
+            std::fs::write(leftover, SECRET).unwrap();
+        }
+
+        let e = Engine::open(opts(&dir, Some(key(1)))).unwrap();
+        let r = e.upgrade_segments(false).unwrap();
+        assert!(r.segments_upgraded >= 1, "{r:?}");
+        assert_eq!(e.stats().wal.segments, 1, "only the active WAL segment");
+        // By content, and by header: compression can hide the secret.
+        assert_eq!(plaintext_files(&dir), Vec::<String>::new());
+        let left = stratadb_storage::plaintext_files(&dir).unwrap();
+        assert!(left.is_empty(), "flushed: {flushed}: {left:?}");
+        // Nothing depends on work after the upgrade.
+        kill(e, &dir);
+
+        let e = Engine::open(opts(&dir, Some(key(1)))).unwrap();
+        assert_eq!(ids(&e).len(), 20);
+        for (i, seq) in (0..20).zip(&seqs) {
+            let r = e
+                .write_batch_idempotent(&tenant(), batch(i.into(), 1), idem(i))
+                .unwrap();
+            assert!(r.duplicate, "retry of batch {i}");
+            assert_eq!(r.commit_seq, *seq);
+        }
+        let r = e.write_batch(&tenant(), batch(20, 1)).unwrap();
+        assert_eq!(r.commit_seq, seqs[19] + 1);
+        assert_eq!(ids(&e).len(), 21);
+        e.verify().unwrap();
+    }
+}
+
+/// Files in `quarantine/` may be the only copy of some events: the upgrade
+/// does not delete them, and `plaintext_files` names the plaintext ones.
+#[test]
+fn quarantined_plaintext_is_reported_not_deleted() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let e = Engine::open(opts(dir, None)).unwrap();
+    e.write_batch(&tenant(), batch(0, 5)).unwrap();
+    e.flush().unwrap();
+    let segment = |id: u64| {
+        dir.join("segments/enc")
+            .join(stratadb_segment::segment_file_name(id))
+    };
+    let plain = std::fs::read(segment(1)).unwrap();
+    drop(e);
+    let e = Engine::open(opts(dir, Some(key(1)))).unwrap();
+    assert_eq!(e.upgrade_segments(false).unwrap().segments_upgraded, 1);
+    let sealed = std::fs::read(segment(2)).unwrap();
+    drop(e);
+    let q = dir.join("quarantine");
+    std::fs::create_dir(&q).unwrap();
+    std::fs::write(q.join("enc-seg-1.sseg"), &plain).unwrap();
+    std::fs::write(q.join("enc-seg-2.sseg"), &sealed).unwrap();
+    std::fs::write(q.join("wal-1.log.from-64.1"), &plain[100..200]).unwrap();
+    std::fs::write(
+        q.join(format!("wal-2.log{ENCRYPTED_TAIL}96.1")),
+        &sealed[100..200],
+    )
+    .unwrap();
+    let e = Engine::open(opts(dir, Some(key(1)))).unwrap();
+    e.upgrade_segments(false).unwrap();
+    drop(e);
+    let mut left = stratadb_storage::plaintext_files(dir).unwrap();
+    left.sort();
+    assert_eq!(
+        left,
+        [q.join("enc-seg-1.sseg"), q.join("wal-1.log.from-64.1")]
+    );
+}
+
+/// With no segment to rewrite nothing else commits the manifest, which holds
+/// tenant names and retention policies.
+#[test]
+fn encryption_upgrade_of_an_empty_database_seals_the_manifest() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = RetentionPolicy {
+        max_age_ms: 3_600_000,
+        hold: false,
+    };
+    let e = Engine::open(opts(d.path(), None)).unwrap();
+    e.set_retention(&tenant(), Some(policy)).unwrap();
+    drop(e);
+    let e = Engine::open(opts(d.path(), Some(key(1)))).unwrap();
+    e.upgrade_segments(false).unwrap();
+    let left = stratadb_storage::plaintext_files(d.path()).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    drop(e);
+    let e = Engine::open(opts(d.path(), Some(key(1)))).unwrap();
+    assert_eq!(e.retention_policies().get(&tenant()), Some(&policy));
+}
+
+/// Looking without an engine changes nothing: no KEYRING for a key given for a
+/// plaintext directory, no new WAL segment. The answers are the engine's.
+#[test]
+fn offline_segments_write_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("db");
+    let missing = OfflineSegments::open(opts(&dir, None)).unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::NotFound);
+    assert!(!dir.exists());
+    let e = Engine::open(opts(&dir, None)).unwrap();
+    for i in 0..3 {
+        e.write_batch(&tenant(), batch(i, 1)).unwrap();
+        if i < 2 {
+            e.flush().unwrap();
+        }
+    }
+    let busy = OfflineSegments::open(opts(&dir, None)).unwrap_err();
+    assert_eq!(busy.kind(), ErrorKind::Unavailable, "{busy}");
+    let (indexes, plan) = (e.indexes(true).unwrap(), e.upgrade_segments(true).unwrap());
+    drop(e);
+
+    let files = || {
+        let mut all = Vec::new();
+        let mut dirs = vec![dir.clone()];
+        while let Some(d) = dirs.pop() {
+            for f in std::fs::read_dir(d).unwrap() {
+                let p = f.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else {
+                    all.push((p.clone(), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        all.sort();
+        all
+    };
+    let before = files();
+    let off = OfflineSegments::open(opts(&dir, None)).unwrap();
+    assert_eq!(off.verify().unwrap(), 2);
+    assert_eq!(off.indexes(true).unwrap(), indexes);
+    assert_eq!(off.upgrade_plan(), plan);
+    assert_eq!(off.upgrade_plan().segments_to_upgrade, 0);
+    drop(off);
+    let off = OfflineSegments::open(opts(&dir, Some(key(1)))).unwrap();
+    assert_eq!(off.upgrade_plan().segments_to_upgrade, 2);
+    drop(off);
+    assert!(files() == before, "files changed");
 }
 
 #[test]

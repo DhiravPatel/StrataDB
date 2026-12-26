@@ -24,6 +24,10 @@ struct Srv {
 }
 
 async fn start(cfg: ServerConfig) -> Srv {
+    start_with(cfg, |_| {}).await
+}
+
+async fn start_with(cfg: ServerConfig, tweak: impl FnOnce(&mut EngineOptions)) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut store = TokenStore::load(dir.path()).unwrap();
     let mut mk = |t: &str, p: &[Permission]| {
@@ -46,6 +50,7 @@ async fn start(cfg: ServerConfig) -> Srv {
     let mut o = EngineOptions::new(dir.path().join("data"));
     o.wal.durability = Durability::Sync;
     o.background = false;
+    tweak(&mut o);
     let engine = Arc::new(Engine::open(o).unwrap());
     let app = router(
         AppState::new(engine, TokenStore::load(dir.path()).unwrap(), cfg)
@@ -165,6 +170,28 @@ async fn health_ready_version_need_no_auth() {
     let (st, b) = req(&s, "GET", "/api/v1/version", None, "text/plain", "").await;
     assert_eq!(st, 200);
     assert_eq!(j(&b)["api"], "v1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn version_reports_the_formats_written() {
+    // The WAL version is configurable (a rollback window writes 2).
+    for wal in [2, 3] {
+        let s = start_with(ServerConfig::default(), |o| o.wal.format_version = wal).await;
+        let (st, b) = req(&s, "GET", "/api/v1/version", None, "text/plain", "").await;
+        assert_eq!(st, 200);
+        let segment = stratadb_storage::SEGMENT_FORMAT_VERSION;
+        assert_eq!(
+            j(&b)["formats"],
+            json!({"wal": wal, "segment": segment, "manifest": 1, "event_encoding": 1})
+        );
+        // As in the WAL file: 8 bytes of magic, then the version (u16 LE).
+        let file = std::fs::read_dir(s._dir.path().join("data/wal"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_file())
+            .unwrap();
+        assert_eq!(std::fs::read(file).unwrap()[8..10], wal.to_le_bytes());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -307,6 +334,112 @@ async fn ingest_partial_batch_and_receipt() {
     assert_eq!(st, 422, "{b}");
 }
 
+/// The response describes the first 100 rejected records and counts them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_reports_the_first_100_errors() {
+    let s = start(ServerConfig::default()).await;
+    // Every third record is valid: rejected are 1, 2, 4, 5, 7, ...
+    let records: Vec<_> = (0..180)
+        .map(|i| ["{\"body\":1}", "{\"service\":1}", "[]"][i % 3])
+        .collect();
+    for (content_type, body) in [
+        ("application/x-ndjson", records.join("\n")),
+        ("application/json", format!("[{}]", records.join(","))),
+    ] {
+        let (st, b) = req(
+            &s,
+            "POST",
+            "/api/v1/ingest",
+            Some(&s.a_rw),
+            content_type,
+            &body,
+        )
+        .await;
+        assert_eq!(st, 200, "{b}");
+        let r = j(&b);
+        assert_eq!((&r["accepted"], &r["rejected"]), (&json!(60), &json!(120)));
+        let errors = r["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 100);
+        assert_eq!(errors[98]["index"], 148);
+        assert_eq!(
+            errors[99],
+            json!({"index": 149, "error": "invalid_input", "message": "invalid_input: event must be a JSON object"})
+        );
+    }
+}
+
+/// axum turns on serde_json's `raw_value` feature, with which a parsed `Value`
+/// replaces an object whose only key is the feature's private marker by the
+/// JSON in its string, nested without a depth limit. Payloads are data: the
+/// object is stored as sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_does_not_parse_json_inside_strings() {
+    let s = start(ServerConfig::default()).await;
+    let marker = r#"{"$serde_json::private::RawValue":"[1]"}"#;
+    let body = format!(r#"{{"attributes":{{"f":{marker}}}}}"#);
+    for content_type in ["application/json", "application/x-ndjson"] {
+        let (st, b) = req(
+            &s,
+            "POST",
+            "/api/v1/ingest",
+            Some(&s.a_rw),
+            content_type,
+            &body,
+        )
+        .await;
+        assert_eq!(st, 200, "{b}");
+    }
+    // Compare text: parsing the response would replace the object here too.
+    let sql = json!({"query": "SELECT attributes['f'] AS f FROM logs"}).to_string();
+    let (_, b) = req(
+        &s,
+        "POST",
+        "/api/v1/query",
+        Some(&s.a_rw),
+        "application/json",
+        &sql,
+    )
+    .await;
+    assert_eq!(b.matches(&format!(r#"{{"f":{marker}}}"#)).count(), 2, "{b}");
+}
+
+/// RUSTSEC-2026-0650: serde_json up to 1.0.156 parsed the JSON in the string of
+/// its marker object (see above) without a depth limit, so this 38 KB document
+/// aborted a process that parsed it into a `Value`. As an event it is data: an
+/// attribute with a long string. As a query it is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn json_nested_inside_strings_does_not_stop_the_server() {
+    let s = start(ServerConfig::default()).await;
+    let mut doc = String::from("1");
+    for _ in 0..50 {
+        let list = format!("{}{doc}{}", "[".repeat(120), "]".repeat(120));
+        let list = list.replace('\\', "\\u005c").replace('"', "\\u0022");
+        doc = format!(r#"{{"$serde_json::private::RawValue":"{list}"}}"#);
+    }
+    assert_eq!(doc.len(), 38_351);
+    let requests = [
+        ("/api/v1/ingest", 200, doc.clone()),
+        ("/api/v1/ingest", 200, format!("[{doc}]")),
+        ("/api/v1/query", 400, doc.clone()),
+        ("/v1/logs", 200, doc.clone()),
+        (
+            "/v1/logs",
+            200,
+            format!(
+                r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{{"timeUnixNano":"1","body":{doc}}}]}}]}}]}}"#
+            ),
+        ),
+    ];
+    for (path, want, body) in requests {
+        let (st, b) = req(&s, "POST", path, Some(&s.a_rw), "application/json", &body).await;
+        assert_eq!(st, want, "{path}: {b}");
+    }
+    let event = r#"{"body":"still here"}"#;
+    let path = "/api/v1/ingest";
+    let (st, b) = req(&s, "POST", path, Some(&s.a_rw), "application/json", event).await;
+    assert_eq!(st, 200, "{b}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tenant_isolation_across_the_api() {
     let s = start(ServerConfig::default()).await;
@@ -377,19 +510,43 @@ async fn query_errors_limits_and_body_cap() {
     assert_eq!(st, 400);
     assert_eq!(b["error"], "invalid_input");
     assert_eq!(b["retryable"], false);
+    // Too large: the JSON error object, as for every other error.
     let big = format!("{{\"body\":\"{}\"}}", "x".repeat(2000));
-    assert_eq!(
-        req(
-            &s,
-            "POST",
-            "/api/v1/ingest",
-            Some(&s.a_rw),
-            "application/json",
-            &big
-        )
-        .await
-        .0,
-        413
+    for path in ["/api/v1/ingest", "/api/v1/query"] {
+        let (st, b) = req(&s, "POST", path, Some(&s.a_rw), "application/json", &big).await;
+        assert_eq!(st, 413, "{path}: {b}");
+        assert_eq!(
+            j(&b),
+            json!({"error": "invalid_input", "retryable": false,
+                   "message": "invalid_input: request body exceeds 1024 bytes"}),
+            "{path}"
+        );
+    }
+    // OTLP answers in its own format and the request's encoding.
+    let (st, b) = req(
+        &s,
+        "POST",
+        "/v1/logs",
+        Some(&s.a_rw),
+        "application/json",
+        &big,
+    )
+    .await;
+    assert_eq!(st, 413, "{b}");
+    assert_eq!(j(&b)["code"], 3, "{b}");
+    let (st, text) = req_raw(
+        &s,
+        "/v1/logs",
+        &s.a_rw,
+        "Content-Type: application/x-protobuf\r\n",
+        big.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 413, "{text}");
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("content-type: application/x-protobuf"),
+        "{text}"
     );
     let (st, b) = query(&s, &s.a_rw, "EXPLAIN SELECT count(*) FROM logs").await;
     assert_eq!(st, 200);
@@ -1000,6 +1157,64 @@ async fn running_queries_can_be_inspected_and_cancelled_by_their_tenant_only() {
         }
     }
     panic!("query over {rows} rows always finished before it could be cancelled");
+}
+
+/// The operations `router` routes, as `"METHOD /path"`, read from its source:
+/// axum does not list them.
+fn routed_operations() -> BTreeSet<String> {
+    let src = include_str!("../src/lib.rs");
+    let router = src.split_once("pub fn router(").unwrap().1;
+    let router = router.split_once(".with_state(state)").unwrap().0;
+    let mut ops = BTreeSet::new();
+    for route in router.split(".route(").skip(1) {
+        let mut parts = route.splitn(3, '"');
+        let (path, handlers) = (parts.nth(1).unwrap(), parts.next().unwrap());
+        // Up to the next layer, if any: `.layer(` takes no method calls.
+        let handlers = handlers.split(".layer(").next().unwrap();
+        let before = ops.len();
+        for method in ["get", "post", "put", "delete", "patch", "any"] {
+            let call = format!("{method}(");
+            let is_call = |at: usize| {
+                !handlers[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            };
+            if handlers.match_indices(&call).any(|(at, _)| is_call(at)) {
+                ops.insert(format!("{} {path}", method.to_uppercase()));
+            }
+        }
+        assert!(ops.len() > before, "no method found for {path}: {handlers}");
+    }
+    ops
+}
+
+/// docs/api/openapi.json lists exactly the operations the server routes, and
+/// docs/api/http.md names every path.
+#[test]
+fn every_routed_operation_is_documented() {
+    let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/api");
+    let spec: Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{docs}/openapi.json")).unwrap())
+            .unwrap();
+    let mut described = BTreeSet::new();
+    for (path, item) in spec["paths"].as_object().unwrap() {
+        for key in item.as_object().unwrap().keys() {
+            if key != "parameters" {
+                described.insert(format!("{} {path}", key.to_uppercase()));
+            }
+        }
+    }
+    let routed = routed_operations();
+    let missing: Vec<_> = routed.difference(&described).collect();
+    let extra: Vec<_> = described.difference(&routed).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "openapi.json lacks {missing:?} and describes unrouted {extra:?}"
+    );
+    let page = std::fs::read_to_string(format!("{docs}/http.md")).unwrap();
+    for op in &routed {
+        let path = op.split_once(' ').unwrap().1;
+        let short = path.strip_prefix("/api/v1").unwrap_or(path);
+        assert!(page.contains(short), "http.md does not mention {path}");
+    }
 }
 
 /// Every path+method in docs/api/openapi.json is routed (no 404/405), so the
@@ -1710,4 +1925,119 @@ async fn query_responses_have_an_exact_length_and_escaped_values() {
     assert_eq!(rows[1]["service"], "svc-1");
     assert!(rows[0].get("service").is_none() || rows[0]["service"].is_null());
     assert_eq!(rows[2]["nested"], json!({"k": [1, 2]}));
+}
+
+/// The real binary, since a stack overflow aborts the process: the longest
+/// and the most deeply nested queries of a client that may only query leave
+/// the server running for everybody else.
+#[test]
+fn no_query_is_long_or_deep_enough_to_end_the_server() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TokenStore::load(dir.path()).unwrap();
+    let mut token = |t: &str, p: Permission| {
+        let t = TenantId::new(t).unwrap();
+        store.create(t, BTreeSet::from([p]), None, None).unwrap().1
+    };
+    let ingest = token("tenant-a", Permission::Ingest);
+    let attacker = token("tenant-a", Permission::Query);
+    let other = token("tenant-b", Permission::Query);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let config = dir.path().join("strata.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "config_version = 1\ndata_dir = {:?}\nlisten = \"{addr}\"\n[storage]\ndisk_reserve_bytes = 0\ndisk_reserve_ratio = 0.0\n",
+            dir.path()
+        ),
+    )
+    .unwrap();
+    let mut server = Kill(
+        std::process::Command::new(env!("CARGO_BIN_EXE_strata-server"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while let Err(e) = TcpStream::connect(addr) {
+        assert!(started.elapsed() < Duration::from_secs(60), "{e}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let send = |path: &str, token: &str, body: &str| -> (u16, String) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        write!(
+            c,
+            "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut text = String::new();
+        c.read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").expect("the server is gone");
+        (head[9..12].parse().unwrap(), body.to_owned())
+    };
+    let query = |token: &str, sql: &str| {
+        let body = json!({"query": sql}).to_string();
+        let (status, text) = send("/api/v1/query", token, &body);
+        (status, j(&text))
+    };
+    let event = r#"{"service":"a","body":"m1"}"#;
+    assert_eq!(send("/api/v1/ingest", &ingest, event).0, 200);
+
+    let limits = stratadb_query::parser::ParseLimits::default();
+    for (op, not) in [(" OR ", ""), (" AND ", "NOT ")] {
+        let mut sql = "EXPLAIN ANALYZE SELECT service FROM logs WHERE body = 'm'".to_owned();
+        for i in 0.. {
+            let term = format!("{op}body {not}LIKE '%q{i}%'");
+            if sql.len() + term.len() > limits.max_query_bytes {
+                break;
+            }
+            sql.push_str(&term);
+        }
+        let run = sql.replacen("EXPLAIN ANALYZE ", "", 1);
+        assert_eq!(query(&attacker, &sql).0, 200);
+        let (status, b) = query(&attacker, &run);
+        assert_eq!((status, b["rows"].as_array().unwrap().len()), (200, 0));
+    }
+    let nested = |n: usize| {
+        let open = "service = 'x' OR body != 'x' AND NULL != time_bucket(INTERVAL '1 s', ";
+        format!(
+            "SELECT service FROM logs WHERE {}body = 'm1'{}",
+            open.repeat(n),
+            ")".repeat(n)
+        )
+    };
+    assert_eq!(query(&attacker, &nested(limits.max_depth - 1)).0, 200);
+    let (status, b) = query(&attacker, &nested(limits.max_depth));
+    assert_eq!((status, &b["error"]), (400, &json!("invalid_input")));
+    let message = b["message"].as_str().unwrap();
+    assert!(message.contains("nesting exceeds 64"), "{message}");
+    // Nested values, wherever a client can send JSON.
+    let deep = "[".repeat(1 << 20);
+    for body in [
+        format!("{{\"body\":{deep}"),
+        format!("{{\"attributes\":{{\"a\":{deep}"),
+    ] {
+        assert_eq!(send("/api/v1/ingest", &ingest, &body).0, 400);
+        assert_eq!(send("/v1/logs", &ingest, &body).0, 400);
+        assert_eq!(send("/api/v1/query", &attacker, &body).0, 400);
+    }
+
+    let (status, b) = query(&other, "SELECT count(*) AS n FROM logs");
+    assert_eq!((status, &b["rows"][0]["n"]), (200, &json!(0)));
+    assert!(server.0.try_wait().unwrap().is_none());
 }

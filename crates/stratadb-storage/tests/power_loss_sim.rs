@@ -15,6 +15,10 @@
 //!    can appear, and (async) the surviving batches form a prefix;
 //! 4. the recovered database accepts writes, flushes, and reopens;
 //! 5. retrying an acknowledged batch with its idempotency key is a duplicate.
+//!
+//! The `restart_*` tests put a process crash before the power loss: a second
+//! process opens what the first left in the page cache, and the same
+//! invariants hold for every crash point of the second one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics are failures
 
@@ -195,6 +199,71 @@ fn check(dir: &Path, d: Durability, tag: u64, deep: bool) -> Result<TailKind, St
     Ok(truncation)
 }
 
+/// Work of the process restarted at a crash point: whatever it recovered
+/// counts as durable once a WAL sync returned, like its own writes.
+fn restart(dir: &Path, d: Durability, wal_version: u16) {
+    let mut o = opts(dir, d);
+    o.wal.format_version = wal_version;
+    let e = Engine::open(o).unwrap();
+    e.sync_wal().unwrap();
+    let n = batches_present(&e).len() as u64;
+    simfs::set_tag(n);
+    for b in n..(n + 3).min(BATCHES) {
+        e.write_batch_idempotent(&tenant(), batch(b), Some(key(b)))
+            .unwrap();
+        e.sync_wal().unwrap();
+        simfs::set_tag(b + 1);
+        if b == n + 1 {
+            e.flush().unwrap(); // also reclaims the killed process's WAL
+        }
+    }
+}
+
+/// Kill the workload at every `step`-th crash point whose label starts with
+/// `at`, restart it (writing WAL format `wal_version`), and cut power at each
+/// crash point of the restarted process.
+fn simulate_restarts(d: Durability, encrypted: bool, wal_version: u16, at: &str, step: usize) {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ENCRYPTED.store(encrypted, std::sync::atomic::Ordering::SeqCst);
+    let work = tempfile::tempdir().unwrap();
+    let mut kills = record(&work.path().join("live"), d);
+    kills.retain(|k| k.label.starts_with(at));
+    let mut failures = Vec::new();
+    let (mut restarts, mut states) = (0, 0);
+    for (k, kill) in kills.iter().enumerate().step_by(step) {
+        let live = work.path().join(format!("restart-{k}"));
+        simfs::resume(kill, &live, 5000).unwrap();
+        restart(&live, d, wal_version);
+        restarts += 1;
+        for (i, img) in simfs::disable().iter().enumerate() {
+            for v in [Variant::Durable, Variant::Random((k * 7919 + i) as u64)] {
+                let dir = work.path().join("img");
+                img.materialize(v, &dir).unwrap();
+                states += 1;
+                if let Err(why) = check(&dir, d, img.tag, false) {
+                    failures.push(format!(
+                        "killed at [{k}] {}, power lost at {} / {v:?} (tag {}): {why}",
+                        kill.label, img.label, img.tag
+                    ));
+                }
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(&live).unwrap();
+    }
+    eprintln!(
+        "{d:?} restarts (encrypted: {encrypted}, WAL v{wal_version}): {restarts} process crashes, \
+         {states} power-loss states, {} failures",
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} of {states} states violated invariants; first 40:\n{}",
+        failures.len(),
+        failures[..failures.len().min(40)].join("\n")
+    );
+}
+
 /// Returns how many states needed a reordered-tail truncation.
 fn simulate(d: Durability, random_variants: u64) -> usize {
     simulate_with(d, random_variants, false)
@@ -206,6 +275,13 @@ fn simulate_with(d: Durability, random_variants: u64, encrypted: bool) -> usize 
     let work = tempfile::tempdir().unwrap();
     let images = record(&work.path().join("live"), d);
     assert!(images.len() > 100, "too few crash points: {}", images.len());
+    let what = format!("{d:?}{}", if encrypted { " (encrypted)" } else { "" });
+    check_images(&what, &images, d, random_variants)
+}
+
+/// Check every image in several states; returns like [`simulate`].
+fn check_images(what: &str, images: &[CrashImage], d: Durability, random_variants: u64) -> usize {
+    let work = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     let mut states = 0;
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
@@ -232,8 +308,7 @@ fn simulate_with(d: Durability, random_variants: u64, encrypted: bool) -> usize 
         }
     }
     eprintln!(
-        "{d:?}{}: {} crash points, {states} recovered states, {} failures; WAL tails: {kinds:?}",
-        if encrypted { " (encrypted)" } else { "" },
+        "{what}: {} crash points, {states} recovered states, {} failures; WAL tails: {kinds:?}",
         images.len(),
         failures.len()
     );
@@ -283,4 +358,155 @@ fn power_loss_sync_encrypted() {
 #[test]
 fn power_loss_async_encrypted() {
     assert!(simulate_with(Durability::Async, 2, true) > 0);
+}
+
+/// `strata upgrade` turning a plaintext directory into an encrypted one: it
+/// deletes the plaintext segments and WAL files. Power lost anywhere in it
+/// loses no acknowledged batch and no idempotency key, and once it returned no
+/// plaintext file comes back.
+#[test]
+fn power_loss_while_encrypting() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = Durability::Sync;
+    let work = tempfile::tempdir().unwrap();
+    let live = work.path().join("live");
+    ENCRYPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let e = Engine::open(opts(&live, d)).unwrap();
+    for b in 0..BATCHES {
+        e.write_batch_idempotent(&tenant(), batch(b), Some(key(b)))
+            .unwrap();
+        if b == 4 || b == 9 {
+            e.flush().unwrap();
+        }
+    }
+    drop(e);
+    ENCRYPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    simfs::enable(&live, 5000);
+    simfs::set_tag(BATCHES);
+    let e = Engine::open(opts(&live, d)).unwrap();
+    e.upgrade_segments(false).unwrap();
+    simfs::crash_point("done");
+    let images = simfs::disable();
+    drop(e);
+    assert!(images.len() > 20, "too few crash points: {}", images.len());
+    check_images("encrypting upgrade", &images, d, 4);
+
+    let done = images.last().unwrap();
+    for v in [Variant::Durable, Variant::Current]
+        .into_iter()
+        .chain((0..32).map(Variant::Random))
+    {
+        let dir = work.path().join("img");
+        done.materialize(v, &dir).unwrap();
+        let left = stratadb_storage::plaintext_files(&dir).unwrap();
+        assert!(left.is_empty(), "{v:?}: {left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The flush in the upgrade only logs that it could not sync `wal/` after
+/// deleting files there. The upgrade may not return as if it had: power loss
+/// would bring the plaintext back.
+#[test]
+fn encrypting_upgrade_makes_the_wal_deletion_durable() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = Durability::Sync;
+    let work = tempfile::tempdir().unwrap();
+    let live = work.path().join("live");
+    ENCRYPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let e = Engine::open(opts(&live, d)).unwrap();
+    e.write_batch(&tenant(), batch(0)).unwrap();
+    drop(e);
+    ENCRYPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let wal_files = std::fs::read_dir(live.join("wal")).unwrap().count();
+    simfs::enable(&live, 5000);
+    let e = Engine::open(opts(&live, d)).unwrap();
+    // After the last file is deleted, before the directory is synced.
+    let at = format!("error@{wal_files}");
+    stratadb_common::failpoint::set("wal::reclaim::after_delete", &at);
+    let done = e.upgrade_segments(false);
+    stratadb_common::failpoint::clear_all();
+    simfs::crash_point("done");
+    let images = simfs::disable();
+    done.unwrap();
+    drop(e);
+    let dir = work.path().join("img");
+    let last = images.last().unwrap();
+    last.materialize(Variant::Durable, &dir).unwrap();
+    let left = stratadb_storage::plaintext_files(&dir).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The killed process left WAL records un-synced, and encryption starts a new
+/// segment at every open.
+#[test]
+fn restart_async_encrypted() {
+    simulate_restarts(Durability::Async, true, 3, "before fsync ", 5);
+}
+
+/// So does a changed WAL format version.
+#[test]
+fn restart_async_other_wal_version() {
+    simulate_restarts(Durability::Async, false, 2, "before fsync ", 5);
+}
+
+/// The killed process left a rename, a new directory or an unlink un-synced;
+/// the last WAL segment is appended to again.
+#[test]
+fn restart_sync() {
+    simulate_restarts(Durability::Sync, false, 3, "before fsync dir ", 1);
+}
+
+/// `strata wal truncate-damaged`: wherever power is lost, the discarded bytes
+/// are still in the segment or complete in the saved copy.
+#[test]
+#[allow(clippy::disallowed_methods)] // damages and compares raw files
+fn discarding_a_damaged_wal_tail_always_leaves_a_copy() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ENCRYPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let work = tempfile::tempdir().unwrap();
+    let live = work.path().join("live");
+    let mut o = opts(&live, Durability::Sync);
+    o.wal.segment_max_bytes = 1 << 20;
+    let e = Engine::open(o).unwrap();
+    for b in 0..12 {
+        e.write_batch(&tenant(), batch(b)).unwrap();
+    }
+    drop(e);
+    let seg = Path::new("wal").join(stratadb_wal::format::segment_file_name(1));
+    let saved = Path::new("quarantine").join("saved");
+    let mut whole = std::fs::read(live.join(&seg)).unwrap();
+    whole[700] ^= 1;
+    std::fs::write(live.join(&seg), &whole).unwrap();
+    let tail = stratadb_wal::Wal::inspect_tail(&live.join("wal"), None, 0)
+        .unwrap()
+        .unwrap();
+    let cut = tail.offset as usize;
+    assert!(cut > 100 && whole.len() - cut > 1024, "{tail:?}");
+
+    simfs::enable(&live, 100);
+    stratadb_common::fsutil::create_dir_durable(&live.join("quarantine")).unwrap();
+    tail.discard(&live.join(&saved)).unwrap();
+    simfs::crash_point("done");
+    let images = simfs::disable();
+    let mut discarded = 0;
+    for img in &images {
+        let random = (0..32).map(Variant::Random);
+        for v in [Variant::Durable, Variant::Current]
+            .into_iter()
+            .chain(random)
+        {
+            let dir = work.path().join("img");
+            img.materialize(v, &dir).unwrap();
+            let now = std::fs::read(dir.join(&seg)).unwrap();
+            assert_eq!(now[..cut], whole[..cut], "{} {v:?}", img.label);
+            if now != whole {
+                discarded += 1;
+                let copy = std::fs::read(dir.join(&saved)).unwrap_or_default();
+                assert!(copy == whole[cut..], "{} {v:?}: tail lost", img.label);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+    assert!(discarded > 0);
 }

@@ -125,7 +125,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryCfg {
     /// Scan threads (0 or absent: engine default).
@@ -139,6 +139,20 @@ pub struct QueryCfg {
     /// workers); absent = engine default.
     #[serde(default)]
     pub target_ms_per_worker: Option<f64>,
+}
+
+/// The engine's own defaults. Not derived: a derived `Default` turned
+/// `vectorized` and `map_projection` off in every scenario without a
+/// `[query_options]` section, so those runs measured the reference paths.
+impl Default for QueryCfg {
+    fn default() -> Self {
+        Self {
+            parallelism: 0,
+            vectorized: yes(),
+            map_projection: yes(),
+            target_ms_per_worker: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1075,6 +1089,18 @@ query = "count"
         )
         .unwrap();
         assert_eq!(saved["scenario"], "mini");
+    }
+
+    #[test]
+    fn a_scenario_without_query_options_measures_the_engine_defaults() {
+        let absent: Scenario = toml::from_str(MINI).unwrap();
+        let empty: Scenario = toml::from_str(&format!("{MINI}\n[query_options]\n")).unwrap();
+        let engine = QueryOptions::default();
+        for q in [&absent.query_options, &empty.query_options] {
+            assert_eq!(q.vectorized, engine.enable_vectorized);
+            assert_eq!(q.map_projection, engine.enable_map_projection);
+            assert_eq!((q.parallelism, q.target_ms_per_worker), (0, None));
+        }
     }
 
     #[test]

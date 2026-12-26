@@ -119,6 +119,12 @@ impl Walk<'_> {
     }
 }
 
+/// Control characters are U+0000..=U+001F and U+007F..=U+009F, so text of
+/// printable ASCII bytes needs no decoding.
+fn has_control(s: &str) -> bool {
+    s.bytes().any(|b| !(b' '..=b'~').contains(&b)) && s.chars().any(char::is_control)
+}
+
 fn validate_key(path: &str, k: &str, lim: &Limits) -> Result<()> {
     if k.is_empty() {
         return Err(invalid(path, "empty attribute key"));
@@ -129,7 +135,7 @@ fn validate_key(path: &str, k: &str, lim: &Limits) -> Result<()> {
             format!("key longer than {} bytes", lim.max_key_bytes),
         ));
     }
-    if k.chars().any(char::is_control) {
+    if has_control(k) {
         return Err(invalid(path, "attribute key contains control characters"));
     }
     Ok(())
@@ -152,7 +158,7 @@ fn short_string(field: &str, v: &Option<String>, max: usize) -> Result<()> {
         if s.is_empty() || s.len() > max {
             return Err(invalid(field, format!("must be 1..={max} bytes")));
         }
-        if s.chars().any(char::is_control) {
+        if has_control(s) {
             return Err(invalid(field, "contains control characters"));
         }
     }
@@ -205,6 +211,16 @@ mod tests {
             1_000 * HOUR_NS,
             1_000 * HOUR_NS,
         )
+    }
+
+    #[test]
+    fn control_characters() {
+        for c in (0..=0x2ff).filter_map(char::from_u32) {
+            for s in [c.to_string(), format!("ab{c}"), format!("\u{e9}{c}z")] {
+                assert_eq!(has_control(&s), s.chars().any(char::is_control), "{s:?}");
+            }
+        }
+        assert!(!has_control(""));
     }
 
     #[test]

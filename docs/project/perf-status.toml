@@ -43,7 +43,7 @@ evidence = "crates/stratadb-query/src/exec.rs scan_dop (< 2 ms estimated -> at m
 
 [req."STRATA-SYS-01-012"]
 status = "PARTIAL"
-evidence = "crates/stratadb-storage/src/engine.rs open (manifest + segment footers; full verify only with verify_on_open)"
+evidence = "crates/stratadb-storage/src/engine.rs open (manifest + segment footers; full verify only with verify_segments_on_open)"
 note = "every segment file is opened eagerly (fd held), not lazily"
 
 [req."STRATA-SYS-01-014"]
@@ -82,7 +82,7 @@ note = "MAY; BOLT only after PGO exists (ADR-0026)"
 [req."STRATA-SYS-18-005"]
 status = "PARTIAL"
 evidence = "Cargo.toml [profile.release-checked]; .github/workflows/nightly.yml"
-note = "nightly job defined; no run recorded yet"
+note = "runs nightly; 18 of the 19 runs on 29ceb2e passed (one timing failure, CLIENT_BOUND)"
 
 [req."STRATA-SYS-18-006"]
 status = "PARTIAL"
@@ -161,7 +161,7 @@ note = "the manifest mutex is held across flush I/O (it serializes flushes)"
 
 [req."STRATA-SYS-03-015"]
 status = "IMPLEMENTED"
-evidence = "crates/stratadb-common/src/threads.rs (Role::thread_name, <= 15 bytes); sx-net-NN (tokio thread_name_fn), sx-work-NN, sx-blk-NN, sx-maint; thread_inventory_lists_named_engine_threads; real server: 12 OS threads = 12 registered sx-*/main"
+evidence = "crates/stratadb-common/src/threads.rs (Role::thread_name, <= 15 bytes); sx-net-NN (tokio thread_name_fn), sx-work-NN, sx-blk-NN, sx-maint, sx-maint-wal (async durability only); thread_inventory_lists_named_engine_threads; real server: 12 OS threads = 12 registered sx-*/main"
 note = "the process main thread keeps the name `main` (renaming it needs pthread_setname_np, i.e. unsafe); no sx-wal/sx-cat/sx-metrics roles exist because those subsystems run on caller threads"
 
 [req."STRATA-SYS-03-010"]
@@ -171,7 +171,7 @@ note = "shared MPMC queues behind a mutex, not per-worker SPSC queues with cache
 
 [req."STRATA-SYS-03-014"]
 status = "IMPLEMENTED"
-evidence = "apps/stratadb-server/src/lib.rs ThreadPlan (net + scan + blocking + 4 <= 2 x cpus + 32, enforced at config resolution; test thread_plan_respects_the_budget); thread registry crates/stratadb-common/src/threads.rs; GET /api/v1/admin/threads (role, name, CPU time, affinity) + strata_threads metrics"
+evidence = "apps/stratadb-server/src/lib.rs ThreadPlan (net + scan + blocking + 7 <= 2 x cpus + 32, enforced at config resolution; test thread_plan_respects_the_budget); thread registry crates/stratadb-common/src/threads.rs; GET /api/v1/admin/threads (role, name, CPU time, affinity) + strata_threads metrics"
 note = "inventory is an HTTP endpoint (no SQL system tables yet); CPU time is self-recorded by each thread; affinity is always `unpinned` (no pinning)"
 
 [req."STRATA-SYS-03-002"]
@@ -258,6 +258,16 @@ evidence = "crates/stratadb-query/src/groups.rs (aHash, per-query random seed)"
 status = "PARTIAL"
 evidence = "engine write stall on frozen-memtable backlog (crates/stratadb-storage/src/engine.rs)"
 note = "a hard stall with timeout, not a smooth per-insert delay"
+
+[req."STRATA-SYS-04-019"]
+status = "PARTIAL"
+evidence = "crates/stratadb-query/src/exec/late.rs: filter columns are read first, then the first ORDER BY key for top-k, then the rest only for the rows left; a source with none left is not read further (ScanSource::read_with, crates/stratadb-segment/src/select.rs); crates/stratadb-query/tests/late.rs on/off equivalence; ADR-0063"
+note = "a chunk is read whole (no granules); the filter selectivity estimate does not switch it off above 0.5"
+
+[req."STRATA-ARCH-03-009"]
+status = "PARTIAL"
+evidence = "crates/stratadb-query/src/exec/late.rs Fetch: each stage asks a source for exactly the columns and attribute keys it needs, filter columns before output columns; EXPLAIN names the stages; crates/stratadb-query/tests/late.rs; ADR-0063"
+note = "decided by the executor per scan; there is no separate compiler or multi-operator plan"
 
 [req."STRATA-SYS-14-003"]
 status = "IMPLEMENTED"
@@ -558,12 +568,12 @@ note = "the default is fixed at 128, not derived from a measured saturation queu
 # ------------------------------------------------------------- A1-1 --
 [req."STRATA-ARCH-02-012"]
 status = "IMPLEMENTED"
-evidence = "crates/stratadb-storage/src/memtable.rs: per-tenant append-only column chunks (atomics / write-once cells), capacity doubling 64 -> 65,536 then a new chunk; no per-row node allocation; tests rows_round_trip_across_growing_chunks; ADR-0033"
+evidence = "crates/stratadb-storage/src/memtable.rs: per-tenant append-only column chunks (write-once parts: column vectors for pieces of 256 rows on, shared blocks of row slots for those below 64), capacity doubling 64 -> 65,536 then a new chunk; no per-row node allocation; tests rows_round_trip_across_growing_chunks, windows_cover_the_rows_and_follow_the_parts; ADR-0033"
 
 [req."STRATA-ARCH-02-013"]
 status = "PARTIAL"
-evidence = "scan::MemChunk: chunk windows scanned as tiny unsorted parts through ScanSource, pruned by per-chunk zone maps (min/max event time, min/max seq, severity set) widened on append; QueryStats.memory_chunks_pruned; benchmarks/scenarios/memtable.toml asserts pruning; report 2026-11-27-columnar-memtable (3.1-3.2x on time/severity filters)"
-note = "zone maps are updated per row with atomic min/max, not vectorized; no key or Bloom filters per chunk"
+evidence = "scan::MemChunk: chunk windows scanned as tiny unsorted parts through ScanSource, pruned by per-chunk and per-part zone maps (min/max event time, min/max seq, severity set); a window that is one part shares its columns; QueryStats.memory_chunks_pruned; benchmarks/scenarios/memtable.toml asserts pruning; report 2026-11-27-columnar-memtable (3.1-3.2x on time/severity filters)"
+note = "zone maps are computed per part in a scalar loop, not vectorized; no key or Bloom filters per chunk"
 
 [req."STRATA-ARCH-02-014"]
 status = "IMPLEMENTED"
@@ -571,7 +581,7 @@ evidence = "engine.rs freeze_active: std::mem::replace of the active Arc<Memtabl
 
 [req."STRATA-ARCH-04-002"]
 status = "PARTIAL"
-evidence = "memtable.rs TenantMem: writer stores cells then published.store(rows, Release); readers load(Acquire) and read only [0, rows); test concurrent_readers_see_whole_batches"
+evidence = "memtable.rs TenantMem: writer stores a batch's rows then published.store(rows, Release); readers load(Acquire) and read only [0, rows); tests concurrent_readers_see_whole_batches, tests/memtable_mixed.rs"
 note = "the published count is per tenant (making multi-chunk batches atomic); readers take the tenant map and chunk-list reader locks once per snapshot to copy pointers (no lock per row or chunk)"
 
 # ------------------------------------------------------------- A1-2 --
@@ -842,14 +852,14 @@ note = "unpaginated results only; any write or flush to the tenant misses (conse
 
 [req."STRATA-SYS-06-002"]
 status = "PARTIAL"
-evidence = "HTTP results stream with \"stream\": true: unsorted row queries hand 4096-row blocks to QueryOptions::stream during the scan; blocks are encoded on the blocking pool into a 16-block bounded queue (max_result_queue_blocks), forwarded into a pulled response body (backpressure pauses the query; a disconnect cancels it); errors before the first block keep status codes, later ones end the body with partial/error; crates/stratadb-query/tests/stream.rs, apps/stratadb-server/tests/stream.rs (disconnect test fails without cancellation); ADR-0047"
+evidence = "HTTP results stream with \"stream\": true: unsorted row queries hand 4096-row blocks to QueryOptions::stream during the scan; blocks are encoded on the blocking pool into a 16-block bounded queue (max_result_queue_blocks), forwarded into a pulled response body (backpressure pauses the query; a disconnect cancels it); errors before the first block keep status codes, later ones end the body with partial/error; crates/stratadb-query/tests/stream.rs, apps/stratadb-server/tests/stream.rs (disconnect test fails without cancellation); a client that takes no data for 30 s, or one block for longer than the query timeout, ends its query (net::serve, apps/stratadb-server/tests/connections.rs); ADR-0047, ADR-0018"
 note = "result direction only and opt-in; ingest bodies are not streamed; no native protocol; pagination not streamed"
 
 # ------------------------------------------------- column statistics --
 [req."STRATA-ARCH-08-007"]
 status = "IMPLEMENTED"
 evidence = "segment footer extension tag 4 (stratadb_segment::stats): per-field presence, nulls, types and min/max (numbers rounded to f64, exact timestamps, 64-byte string/bytes prefixes) for every top-level field and up to 256 attribute/resource keys; comparisons and IN lists prune segments (Pruned::Stats, segments_pruned_stats); soundness proptests vs the engine's comparison semantics plus exhaustive prefix-boundary cases (7 mutations caught); tests/column_stats.rs on/off equivalence; golden fixture tests/fixtures/column-stats-v1; ADR-0048"
-note = "segments are the partitions; older segments get statistics through `strata index rebuild`"
+note = "segments are the partitions; older segments get statistics through `strata indexes rebuild`"
 
 # ------------------------------------------------- compaction throttle --
 [req."STRATA-SYS-04-022"]

@@ -172,7 +172,7 @@ pub fn generate_key_file(path: &Path) -> Result<SecretKey> {
         .map_err(|e| Error::io(format!("writing {}", path.display()), e))?;
     stratadb_common::fsutil::sync_file(&f, path, false)
         .map_err(|e| Error::io(format!("fsyncing {}", path.display()), e))?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(parent) = path.parent() {
         stratadb_common::fsutil::fsync_dir(parent)?;
     }
     Ok(key)

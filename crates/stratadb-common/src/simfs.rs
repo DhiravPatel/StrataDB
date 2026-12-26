@@ -155,6 +155,56 @@ pub fn enable(root: &Path, max_images: usize) {
     ENABLED.store(true, Ordering::SeqCst);
 }
 
+/// Continue after a process crash at `image`: write what the next process finds
+/// (the page-cache state) into the empty directory `root` and record there.
+/// Only what `image` had fsynced counts as durable, so a power loss after the
+/// restart can still take whatever the killed process left un-synced.
+pub fn resume(image: &CrashImage, root: &Path, max_images: usize) -> std::io::Result<()> {
+    image.materialize(Variant::Current, root)?;
+    let (dirs, _) = walk(root);
+    // The copy has new inode numbers.
+    let mut inodes: HashMap<u64, u64> = HashMap::new();
+    for (dir, listing) in &image.current_dirs {
+        for (name, (old, _)) in listing {
+            if let Some((new, _)) = dirs.get(dir).and_then(|l| l.get(name)) {
+                inodes.insert(*old, *new);
+            }
+        }
+    }
+    // A durable file whose un-synced unlink the process saw is not in the
+    // copy: give it a number no real inode has.
+    let mut unlinked = u64::MAX;
+    let mut map = |old: u64| {
+        *inodes.entry(old).or_insert_with(|| {
+            unlinked -= 1;
+            unlinked
+        })
+    };
+    let mut durable_dirs = HashMap::new();
+    for (dir, listing) in &image.durable_dirs {
+        let l: Listing = listing
+            .iter()
+            .map(|(name, (ino, kind))| (name.clone(), (map(*ino), *kind)))
+            .collect();
+        durable_dirs.insert(dir.clone(), l);
+    }
+    let durable_files = image
+        .durable_files
+        .iter()
+        .map(|(ino, b)| (map(*ino), Arc::clone(b)))
+        .collect();
+    *lock() = Some(State {
+        root: root.to_path_buf(),
+        durable_dirs,
+        durable_files,
+        tag: image.tag,
+        images: Vec::new(),
+        max_images,
+    });
+    ENABLED.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 /// Stop recording and return the captured images.
 pub fn disable() -> Vec<CrashImage> {
     ENABLED.store(false, Ordering::SeqCst);
@@ -551,6 +601,23 @@ mod tests {
             }
         }
         assert!(saw_reorder, "random variants must include reordered writes");
+
+        // Process crash at "end", restart: the next process sees everything,
+        // but only the state synced before the crash is durable until it syncs.
+        let again = dir.path().join("again");
+        resume(img, &again, 100).unwrap();
+        assert_eq!(read(&again.join("a")).len(), 1200);
+        crash_point("restarted");
+        let fa = fs::File::open(again.join("a")).unwrap();
+        crate::fsutil::sync_file(&fa, &again.join("a"), false).unwrap();
+        let imgs = disable();
+        for (label, len, b) in [("restarted", 600, false), ("after fsync a", 1200, false)] {
+            let img = imgs.iter().find(|i| i.label == label).unwrap();
+            let d = dir.path().join(label);
+            img.materialize(Variant::Durable, &d).unwrap();
+            assert_eq!(read(&d.join("a")).len(), len, "{label}");
+            assert_eq!(d.join("b").exists(), b, "{label}");
+        }
 
         // Replace-rename: `m` always holds the old or the new content.
         let _g2 = ();

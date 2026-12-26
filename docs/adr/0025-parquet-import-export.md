@@ -58,6 +58,18 @@ This verification found and fixed two bugs: an unsupported codec made the
 import loop forever (every row returned the same read error; read errors now
 abort the import), and nested columns were imported as debug-formatted strings.
 
+### Update 2026-12-26: `parquet` 59.3.3, without the `thrift` crate
+`cargo audit` failed on RUSTSEC-2026-0435 (`thrift` 0.17.0 allocates a buffer
+of whatever length the file states), and no `parquet` 54 release fixes it.
+`parquet` 59 decodes its metadata itself and no longer depends on `thrift`;
+59.3.3 is the first 59 release not affected by RUSTSEC-2026-0595 (Bloom
+filters of encrypted files, which StrataDB does not write). The lockfile is
+12 packages smaller: gone are the unmaintained `paste` and the second versions of
+`lz4_flex`, `hashbrown` and `twox-hash`; `parquet` and everything below it is
+31 crates on macOS. gzip needs the feature `flate2-rust_backend`: `flate2`
+alone no longer selects a backend. The schema and the supported codecs are
+unchanged, and files written before this update import as before.
+
 ## Evidence and limits
 CLI tests: Parquet export → import into a new database → NDJSON exports
 byte-identical (250 varied events, 3 row groups); schema and logical types

@@ -80,6 +80,9 @@ class QueryResult:
 
 
 class Client:
+    """``ca_file`` (PEM) replaces the system's trusted CAs: with a private CA
+    alone in it, a certificate issued by a public CA is refused."""
+
     def __init__(self, endpoint: str, token: str, *, timeout: float = 30.0, max_retries: int = 5,
                  base_backoff: float = 0.1, max_backoff: float = 10.0, gzip_min_bytes: int = 1024,
                  ca_file: Optional[str] = None, cancel: Optional[threading.Event] = None,

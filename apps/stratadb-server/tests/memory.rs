@@ -128,7 +128,7 @@ async fn query(s: &Srv, token: &str, sql: &str) -> (u16, Value) {
 
 async fn ingest(s: &Srv, token: &str, n: usize) {
     let body: String = (0..n)
-        .map(|i| json!({"service": "api", "body": format!("request {i} handled with a fairly long message body")}).to_string() + "\n")
+        .map(|i| json!({"service": "api", "trace_id": format!("{i:032x}"), "body": format!("request {i} handled with a fairly long message body")}).to_string() + "\n")
         .collect();
     let (st, b) = http(
         s,
@@ -142,6 +142,24 @@ async fn ingest(s: &Srv, token: &str, n: usize) {
     assert_eq!(st, 200, "{b}");
 }
 
+/// A batch that can never fit the ingest region must be split: retrying it, as
+/// for a region that is full now, would go on forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_ingest_batch_is_not_retryable() {
+    let s = start().await;
+    s.mem.ingest.set_limit(64 << 10);
+    let line = json!({"body": "x".repeat(100)}).to_string() + "\n";
+    let path = "/api/v1/ingest/batch";
+    let ndjson = "application/x-ndjson";
+    let (st, b) = http(&s, "POST", path, &s.small, ndjson, &line.repeat(2000)).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!((st, &v["retryable"]), (429, &json!(false)), "{v}");
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains("send smaller batches"), "{msg}");
+    let (st, b) = http(&s, "POST", path, &s.small, ndjson, &line).await;
+    assert_eq!(st, 200, "{b}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tenant_quotas_regions_and_visibility() {
     let s = start().await;
@@ -152,10 +170,11 @@ async fn tenant_quotas_regions_and_visibility() {
     assert_eq!(s.mem.query.used(), 0);
 
     // The big tenant's query fits; the small tenant's quota (32 KiB) does not
-    // cover a body batch of 2000 rows.
-    let (st, v) = query(&s, &s.big, "SELECT count(*) FROM logs WHERE body = 'x'").await;
+    // cover the trace ids of its rows, which a query copies.
+    let copies = "SELECT count(*) FROM logs WHERE trace_id = 'x'";
+    let (st, v) = query(&s, &s.big, copies).await;
     assert_eq!(st, 200, "{v}");
-    let (st, v) = query(&s, &s.small, "SELECT count(*) FROM logs WHERE body = 'x'").await;
+    let (st, v) = query(&s, &s.small, copies).await;
     assert_eq!(st, 429, "{v}");
     assert_eq!(v["error"], "resource_exhausted");
     let msg = v["message"].as_str().unwrap();
@@ -165,13 +184,21 @@ async fn tenant_quotas_regions_and_visibility() {
         ),
         "{msg}"
     );
+    // No other query holds memory: this one alone is over the quota.
+    assert_eq!(v["retryable"], false, "{v}");
     assert!(!msg.contains("tenant:big"), "{msg}");
     // Every reservation was returned.
     assert_eq!(s.mem.query.used(), 0);
-    // A query without a body column fits the small quota.
-    let (st, v) = query(&s, &s.small, "SELECT count(*) FROM logs").await;
-    assert_eq!(st, 200, "{v}");
-    assert_eq!(v["rows"][0]["count(*)"], 2000);
+    // A query without that column fits the small quota, and so does one that
+    // shares a column with the memtable instead of copying it (ADR-0033).
+    for sql in [
+        "SELECT count(*) FROM logs",
+        "SELECT count(*) FROM logs WHERE body != 'x'",
+    ] {
+        let (st, v) = query(&s, &s.small, sql).await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["rows"][0]["count(*)"], 2000);
+    }
 
     // Operators see the budget and the tree (tenants included).
     let (st, b) = http(

@@ -1,0 +1,65 @@
+/* Browser panels, Processes and the Query Log (js/panels/*, js/querylog.js). */
+
+/* A panel: a bar of tools, then a canvas that takes the rest ---------------- */
+.follow-panel, .panel-page { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bg-empty); }
+.follow-panel > .state { flex: none; padding: 32px 16px; font-size: 12.8px; }
+.panel-bar { flex: none; display: flex; align-items: flex-start; gap: 8px; min-height: 45px; padding: 8px 8px 4px; background: var(--bg); }
+.panel-bar.lined { border-bottom: 1px solid var(--border); }
+.panel-bar .toolbar { flex: none; padding: 0; gap: 8px; }
+.panel-note { flex: 1; min-width: 0; padding: 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel-search { flex: 0 1 300px; }
+.panel-canvas { flex: 1; min-height: 0; padding: 8px; overflow: auto; --ico-cut: var(--bg-empty); }
+
+/* The table fills the canvas; the space below the last row stays empty. */
+.panel-canvas > .table-wrap { height: 100%; }
+.object-cell { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; vertical-align: top; }
+
+/* Properties of one object --------------------------------------------------- */
+.panel-canvas.form .group { background: var(--bg); }
+.panel-canvas.form .group-head { gap: 4px; padding: 0 9px; background: var(--bg-header); }
+.panel-canvas.form .group-caret { width: 24px; height: 24px; margin-left: -1px; }
+.panel-canvas.form .group-body { padding: 8px; }
+.panel-canvas.form .form-row { min-height: 34px; padding: 0; align-items: start; }
+.panel-canvas.form .form-row + .form-row { margin-top: 8px; }
+.panel-canvas.form .input[readonly] { background: light-dark(var(--input-readonly), var(--input)); }
+
+/* SQL ------------------------------------------------------------------------- */
+.sql-panel { display: flex; min-height: 100%; background: var(--ed-bg); color: var(--ed-text); font: var(--fs)/19.6px var(--mono); letter-spacing: 0; }
+.sql-gutter { flex: none; min-width: 46px; padding: 4px 25px 4px 5px; text-align: right; background: var(--ed-gutter); color: var(--ed-gutter-text); user-select: none; }
+.sql-view { flex: 1; padding: 4px 6px; white-space: pre; outline-offset: -2px; }
+.sql-view ::selection { background: var(--ed-selection); }
+
+/* Processes -------------------------------------------------------------------- */
+.watcher { display: flex; flex-direction: column; gap: 8px; height: 100%; padding: 8px; }
+.watcher > div + div:nth-child(2) { margin-top: -8px; }
+.watcher-command { max-height: 90px; min-height: 50px; overflow: auto; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-subtle); font: inherit; letter-spacing: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.watcher-row { display: flex; align-items: center; gap: 4px; }
+.watcher-row > .ico { color: inherit; }
+.watcher-row .btn { min-height: 29px; padding-block: 3px; }
+.watcher-log { flex: 1; min-height: 60px; overflow: auto; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); overflow-wrap: anywhere; }
+.watcher-status { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; min-height: 36px; margin-right: 4px; padding: 4px 30px; border: 1px solid var(--border-strong); border-radius: var(--radius); background: var(--info-soft); --ico-cut: var(--info-soft); }
+.watcher-status > .ico, .watcher-status > .spinner { position: absolute; left: 5px; }
+.watcher-status.ok { border-color: var(--ok-border); background: var(--ok-soft); }
+.watcher-status.ok > .ico { color: var(--ok); }
+.watcher-status.bad { border-color: var(--bad-border); background: var(--bad-soft); }
+.watcher-status.bad > .ico { color: var(--bad); }
+
+/* Query Log --------------------------------------------------------------------- */
+.querylog-filters { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 4px 8px 8px; background: var(--bg); }
+.querylog-filter { display: inline-flex; align-items: center; gap: 6px; }
+.querylog-filters .input { width: 150px; height: var(--icon-btn-h); padding: 0 8px; }
+.querylog-filters .input.wide { width: 180px; }
+.querylog-filters .input[type="number"] { width: 72px; }
+.querylog-filters .btn { min-height: var(--icon-btn-h); padding-block: 2px; }
+.querylog-body { flex: 1; min-height: 0; }
+.querylog-rows { height: 100%; }
+.querylog-details { min-height: 100%; padding: 8px; background: var(--bg); }
+.querylog-details > .state { font-size: 12.8px; }
+.querylog-head { display: flex; flex-wrap: wrap; gap: 4px 48px; margin: 0 0 8px; }
+.querylog-head > div { display: flex; flex-direction: column; }
+.querylog-head dd { margin: 0; }
+.querylog-failed { color: var(--bad); }
+.querylog-query { margin-bottom: 8px; border: 1px solid var(--border); border-radius: var(--radius); }
+.querylog-query .btn { min-height: 26px; padding-block: 1px; }
+.querylog-query .btn-group > :first-child { border-top-left-radius: var(--radius); }
+.querylog-query pre { max-height: 220px; overflow: auto; padding: 8px 6px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -14,12 +14,13 @@
 //! * Supplying two aliases of the same field, or a top-level key that also
 //!   appears inside `attributes`, is rejected rather than silently resolved.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use stratadb_common::time::parse_rfc3339;
 use stratadb_common::{Error, Result, TenantId};
 
 use crate::event::{Event, Severity};
+use crate::tape::{MapBuilder, Node, Tape};
 use crate::validate::{validate_event, Limits};
 use crate::value::Value;
 
@@ -27,112 +28,198 @@ fn invalid(field: &str, why: impl std::fmt::Display) -> Error {
     Error::invalid_input(format!("field `{field}`: {why}"))
 }
 
-/// Convert a JSON value to a typed [`Value`]. Integers that fit in i64 become
-/// `Int`; larger non-negative integers become `UInt`; other numbers `Float`.
-pub fn json_to_value(v: &serde_json::Value, depth: usize, lim: &Limits) -> Result<Value> {
+/// The value at `at` as a typed [`Value`], or `None` if it nests too deeply
+/// ([`limited`]). Integers that fit in i64 become `Int`; larger non-negative
+/// integers become `UInt`; other numbers `Float`.
+fn value_at(t: &mut Tape<'_>, at: usize, depth: usize, lim: &Limits) -> Option<Value> {
     if depth > lim.max_depth {
-        return Err(invalid(
-            "attributes",
-            format!("nesting exceeds {}", lim.max_depth),
-        ));
+        return None;
     }
-    Ok(match v {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if let Some(u) = n.as_u64() {
-                Value::UInt(u)
-            } else {
-                match n.as_f64() {
-                    Some(f) if f.is_finite() => Value::Float(f),
-                    _ => return Err(invalid("attributes", "number not representable")),
-                }
+    Some(match *t.node(at) {
+        Node::Null => Value::Null,
+        Node::Bool(b) => Value::Bool(b),
+        Node::Int(i) => Value::Int(i),
+        Node::UInt(u) => Value::UInt(u),
+        Node::Float(f) => Value::Float(f),
+        Node::Str(_) => Value::String(t.take_str(at).unwrap_or_default()),
+        Node::Bytes(b) => Value::Bytes(b.to_vec()),
+        Node::Array(_) => {
+            let (mut items, mut i, end) = (Vec::new(), at + 1, t.after(at));
+            while i < end {
+                items.push(value_at(t, i, depth + 1, lim)?);
+                i = t.after(i);
             }
+            Value::List(items)
         }
-        serde_json::Value::String(s) => Value::String(s.clone()),
-        serde_json::Value::Array(a) => Value::List(
-            a.iter()
-                .map(|x| json_to_value(x, depth + 1, lim))
-                .collect::<Result<_>>()?,
-        ),
-        serde_json::Value::Object(o) => Value::Map(json_object_to_map(o, depth + 1, lim)?),
+        Node::Object(_) => Value::Map(map_at(t, at, depth + 1, lim)?),
     })
 }
 
-fn json_object_to_map(
-    o: &serde_json::Map<String, serde_json::Value>,
+/// The object at `at`, its values at nesting `depth`; `None` as in [`value_at`].
+fn map_at(
+    t: &mut Tape<'_>,
+    at: usize,
     depth: usize,
     lim: &Limits,
-) -> Result<BTreeMap<String, Value>> {
-    o.iter()
-        .map(|(k, v)| Ok((k.clone(), json_to_value(v, depth, lim)?)))
-        .collect()
-}
-
-fn take_alias<'a>(
-    o: &'a serde_json::Map<String, serde_json::Value>,
-    names: &[&str],
-) -> Result<Option<&'a serde_json::Value>> {
-    let mut found: Option<(&str, &serde_json::Value)> = None;
-    for n in names {
-        if let Some(v) = o.get(*n) {
-            if let Some((prev, _)) = found {
-                return Err(invalid(
-                    n,
-                    format!("conflicts with `{prev}`; supply only one"),
-                ));
-            }
-            found = Some((n, v));
-        }
+) -> Option<BTreeMap<String, Value>> {
+    let (mut k, end) = (at + 1, t.after(at));
+    if k < end && depth > lim.max_depth {
+        return None;
     }
-    Ok(found.map(|(_, v)| v))
+    let mut m = MapBuilder::new((end - k) / 2);
+    // Keys of values nested too deeply, unless a repeat of the key replaced them.
+    let mut failed = BTreeSet::new();
+    while k < end {
+        let key = t.take_str(k).unwrap_or_default();
+        if let Some(v) = value_at(t, k + 1, depth, lim) {
+            if !failed.is_empty() {
+                failed.remove(&key);
+            }
+            m.insert(key, v);
+        } else {
+            failed.insert(key);
+        }
+        k = t.after(k + 1);
+    }
+    failed.is_empty().then(|| m.finish())
 }
 
-fn opt_string(field: &str, v: Option<&serde_json::Value>) -> Result<Option<String>> {
-    match v {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+/// The error for a `None` of [`value_at`] and [`map_at`].
+fn limited<T>(v: Option<T>, lim: &Limits) -> Result<T> {
+    v.ok_or_else(|| invalid("attributes", format!("nesting exceeds {}", lim.max_depth)))
+}
+
+/// Position of the field given as `a` or `b`, which exclude each other.
+fn alias(
+    (a, at_a): (&str, Option<usize>),
+    (b, at_b): (&str, Option<usize>),
+) -> Result<Option<usize>> {
+    if at_a.is_some() && at_b.is_some() {
+        return Err(invalid(b, format!("conflicts with `{a}`; supply only one")));
+    }
+    Ok(at_a.or(at_b))
+}
+
+fn opt_string(t: &mut Tape<'_>, field: &str, at: Option<usize>) -> Result<Option<String>> {
+    match at.map(|at| (at, t.node(at))) {
+        None | Some((_, Node::Null)) => Ok(None),
+        Some((at, Node::Str(_))) => Ok(t.take_str(at)),
         Some(_) => Err(invalid(field, "must be a string")),
     }
 }
 
-const KNOWN: &[&str] = &[
-    "event_time",
-    "timestamp",
-    "service",
-    "severity",
-    "level",
-    "body",
-    "message",
-    "trace_id",
-    "span_id",
-    "event_id",
-    "attributes",
-    "resource",
-    "resource_attributes",
-];
+/// `opt_string` for hex IDs.
+fn opt_id(t: &mut Tape<'_>, field: &str, at: Option<usize>) -> Result<Option<String>> {
+    let mut id = opt_string(t, field, at)?;
+    if let Some(id) = &mut id {
+        id.make_ascii_lowercase();
+    }
+    Ok(id)
+}
+
+fn opt_map(
+    t: &mut Tape<'_>,
+    field: &str,
+    at: Option<usize>,
+    lim: &Limits,
+) -> Result<BTreeMap<String, Value>> {
+    match at.map(|at| (at, t.node(at))) {
+        None | Some((_, Node::Null)) => Ok(BTreeMap::new()),
+        Some((at, Node::Object(_))) => limited(map_at(t, at, 1, lim), lim),
+        Some(_) => Err(invalid(field, "must be an object")),
+    }
+}
+
+/// Positions of an event's top-level values; a repeated key's last one.
+#[derive(Default)]
+struct Fields {
+    event_time: Option<usize>,
+    timestamp: Option<usize>,
+    service: Option<usize>,
+    severity: Option<usize>,
+    level: Option<usize>,
+    body: Option<usize>,
+    message: Option<usize>,
+    trace_id: Option<usize>,
+    span_id: Option<usize>,
+    event_id: Option<usize>,
+    attributes: Option<usize>,
+    resource: Option<usize>,
+    resource_attributes: Option<usize>,
+    /// Every occurrence of any other key.
+    other: Vec<usize>,
+}
+
+impl Fields {
+    fn find(t: &Tape<'_>, at: usize) -> Self {
+        let mut f = Self::default();
+        for (k, v) in t.entries(at) {
+            let field = match k {
+                "event_time" => &mut f.event_time,
+                "timestamp" => &mut f.timestamp,
+                "service" => &mut f.service,
+                "severity" => &mut f.severity,
+                "level" => &mut f.level,
+                "body" => &mut f.body,
+                "message" => &mut f.message,
+                "trace_id" => &mut f.trace_id,
+                "span_id" => &mut f.span_id,
+                "event_id" => &mut f.event_id,
+                "attributes" => &mut f.attributes,
+                "resource" => &mut f.resource,
+                "resource_attributes" => &mut f.resource_attributes,
+                _ => {
+                    if f.other.is_empty() {
+                        f.other.reserve(16);
+                    }
+                    f.other.push(v);
+                    continue;
+                }
+            };
+            *field = Some(v);
+        }
+        f
+    }
+}
+
+/// The severity that `Severity::as_str` spells `s`. Other spellings go to
+/// `Severity::parse`, and are kept in `severity_text`.
+fn canonical_severity(s: &str) -> Option<Severity> {
+    Some(match s {
+        "UNSPECIFIED" => Severity::Unspecified,
+        "TRACE" => Severity::Trace,
+        "DEBUG" => Severity::Debug,
+        "INFO" => Severity::Info,
+        "WARN" => Severity::Warn,
+        "ERROR" => Severity::Error,
+        "FATAL" => Severity::Fatal,
+        _ => return None,
+    })
+}
+
 const RESERVED: &[&str] = &["ingest_time", "schema_version"];
 
-/// Build a canonical event from one JSON object and validate it.
-pub fn event_from_json(
-    v: &serde_json::Value,
+/// Build a canonical event from the value at `at` and validate it.
+fn event_at(
+    t: &mut Tape<'_>,
+    at: usize,
     tenant: &TenantId,
     ingest_time: i64,
     lim: &Limits,
 ) -> Result<Event> {
-    let o = v
-        .as_object()
-        .ok_or_else(|| Error::invalid_input("event must be a JSON object"))?;
+    if !matches!(t.node(at), Node::Object(_)) {
+        return Err(Error::invalid_input("event must be a JSON object"));
+    }
+    let f = Fields::find(t, at);
     let mut ev = Event::new(tenant.clone(), ingest_time, ingest_time);
 
-    if let Some(t) = take_alias(o, &["event_time", "timestamp"])? {
-        ev.event_time = match t {
-            serde_json::Value::String(s) => parse_rfc3339(s)?,
-            serde_json::Value::Number(n) => n
-                .as_i64()
-                .ok_or_else(|| invalid("event_time", "integer nanoseconds expected"))?,
+    if let Some(at) = alias(("event_time", f.event_time), ("timestamp", f.timestamp))? {
+        ev.event_time = match t.node(at) {
+            Node::Str(s) => parse_rfc3339(s)?,
+            Node::Int(n) => *n,
+            Node::UInt(_) | Node::Float(_) => {
+                return Err(invalid("event_time", "integer nanoseconds expected"))
+            }
             _ => {
                 return Err(invalid(
                     "event_time",
@@ -141,64 +228,143 @@ pub fn event_from_json(
             }
         };
     }
-    ev.service = opt_string("service", o.get("service"))?;
-    match take_alias(o, &["severity", "level"])? {
-        None | Some(serde_json::Value::Null) => {}
-        Some(serde_json::Value::String(s)) => match Severity::parse(s) {
-            Some(sev) => {
-                ev.severity = sev;
-                if s != sev.as_str() {
-                    ev.severity_text = Some(s.clone());
+    ev.service = opt_string(t, "service", f.service)?;
+    if let Some(at) = alias(("severity", f.severity), ("level", f.level))? {
+        match t.node(at) {
+            Node::Null => {}
+            Node::Str(s) => {
+                if let Some(sev) = canonical_severity(s) {
+                    ev.severity = sev;
+                } else {
+                    ev.severity = Severity::parse(s).unwrap_or_default();
+                    ev.severity_text = t.take_str(at);
                 }
             }
-            None => ev.severity_text = Some(s.clone()),
-        },
-        Some(serde_json::Value::Number(n)) => {
-            let n = n
-                .as_i64()
-                .ok_or_else(|| invalid("severity", "integer severity number expected"))?;
-            ev.severity = Severity::from_otlp_number(n);
-            ev.severity_text = Some(n.to_string());
+            Node::Int(n) => {
+                ev.severity = Severity::from_otlp_number(*n);
+                ev.severity_text = Some(n.to_string());
+            }
+            Node::UInt(_) | Node::Float(_) => {
+                return Err(invalid("severity", "integer severity number expected"))
+            }
+            _ => return Err(invalid("severity", "must be a string or number")),
         }
-        Some(_) => return Err(invalid("severity", "must be a string or number")),
     }
-    if let Some(b) = take_alias(o, &["body", "message"])? {
-        ev.body = Some(json_to_value(b, 1, lim)?);
+    if let Some(at) = alias(("body", f.body), ("message", f.message))? {
+        ev.body = Some(limited(value_at(t, at, 1, lim), lim)?);
     }
-    ev.trace_id = opt_string("trace_id", o.get("trace_id"))?.map(|s| s.to_ascii_lowercase());
-    ev.span_id = opt_string("span_id", o.get("span_id"))?.map(|s| s.to_ascii_lowercase());
-    ev.event_id = opt_string("event_id", o.get("event_id"))?;
-    match o.get("attributes") {
-        None | Some(serde_json::Value::Null) => {}
-        Some(serde_json::Value::Object(a)) => ev.attributes = json_object_to_map(a, 1, lim)?,
-        Some(_) => return Err(invalid("attributes", "must be an object")),
-    }
-    match take_alias(o, &["resource", "resource_attributes"])? {
-        None | Some(serde_json::Value::Null) => {}
-        Some(serde_json::Value::Object(a)) => {
-            ev.resource_attributes = json_object_to_map(a, 1, lim)?
+    ev.trace_id = opt_id(t, "trace_id", f.trace_id)?;
+    ev.span_id = opt_id(t, "span_id", f.span_id)?;
+    ev.event_id = opt_string(t, "event_id", f.event_id)?;
+    ev.attributes = opt_map(t, "attributes", f.attributes, lim)?;
+    let resource = alias(
+        ("resource", f.resource),
+        ("resource_attributes", f.resource_attributes),
+    )?;
+    ev.resource_attributes = opt_map(t, "resource_attributes", resource, lim)?;
+
+    // In key order, so that of several errors always the same one is reported.
+    let mut other = f.other;
+    other.sort_by(|a, b| t.str(a - 1).cmp(&t.str(b - 1)));
+    let mut extra = MapBuilder::new(other.len());
+    for (i, &at) in other.iter().enumerate() {
+        if other
+            .get(i + 1)
+            .is_some_and(|n| t.str(n - 1) == t.str(at - 1))
+        {
+            continue; // repeated key
         }
-        Some(_) => return Err(invalid("resource_attributes", "must be an object")),
-    }
-    for (k, v) in o {
-        if KNOWN.contains(&k.as_str()) {
-            continue;
-        }
+        let k = t.take_str(at - 1).unwrap_or_default();
         if RESERVED.contains(&k.as_str()) {
-            return Err(invalid(k, "reserved field is assigned by the server"));
+            return Err(invalid(&k, "reserved field is assigned by the server"));
         }
-        if ev.attributes.contains_key(k) {
-            return Err(invalid(k, "present both at top level and in `attributes`"));
+        if ev.attributes.contains_key(&k) {
+            return Err(invalid(&k, "present both at top level and in `attributes`"));
         }
-        ev.attributes.insert(k.clone(), json_to_value(v, 1, lim)?);
+        extra.insert(k, limited(value_at(t, at, 1, lim), lim)?);
+    }
+    let extra = extra.finish();
+    if ev.attributes.is_empty() {
+        ev.attributes = extra;
+    } else {
+        ev.attributes.extend(extra);
     }
     validate_event(&ev, lim)?;
     Ok(ev)
 }
 
+/// Build a canonical event from one parsed JSON value and validate it.
+pub fn event_from_json(
+    v: &serde_json::Value,
+    tenant: &TenantId,
+    ingest_time: i64,
+    lim: &Limits,
+) -> Result<Event> {
+    let mut t = Tape::default();
+    t.push_json(v);
+    event_at(&mut t, 0, tenant, ingest_time, lim)
+}
+
+fn parse<'a>(t: &mut Tape<'a>, text: &'a str) -> Result<()> {
+    t.read_str(text)
+        .map_err(|e| Error::invalid_input(format!("invalid JSON: {e}")))
+}
+
+/// Build a canonical event from the text of one JSON object and validate it.
+/// Equivalent to parsing `text` and calling [`event_from_json`], but cheaper.
+pub fn event_from_str(
+    text: &str,
+    tenant: &TenantId,
+    ingest_time: i64,
+    lim: &Limits,
+) -> Result<Event> {
+    let mut t = Tape::default();
+    parse(&mut t, text)?;
+    event_at(&mut t, 0, tenant, ingest_time, lim)
+}
+
+/// [`event_from_str`] for every line of `text` that is not blank.
+pub fn events_from_ndjson<'a>(
+    text: &'a str,
+    tenant: &'a TenantId,
+    ingest_time: i64,
+    lim: &'a Limits,
+) -> impl Iterator<Item = Result<Event>> + 'a {
+    let mut t = Tape::default();
+    text.lines().filter(|l| !l.trim().is_empty()).map(move |l| {
+        parse(&mut t, l)?;
+        event_at(&mut t, 0, tenant, ingest_time, lim)
+    })
+}
+
+/// Events of one JSON document: an object, or an array with one outcome per
+/// item. Fails if it is neither or not valid JSON.
+pub fn events_from_document<'a>(
+    text: &'a str,
+    tenant: &'a TenantId,
+    ingest_time: i64,
+    lim: &'a Limits,
+) -> Result<impl Iterator<Item = Result<Event>> + 'a> {
+    let mut t = Tape::default();
+    parse(&mut t, text)?;
+    // From the first to the end of the last record.
+    let (mut at, end) = match t.node(0) {
+        Node::Array(_) => (1, t.after(0)),
+        Node::Object(_) => (0, t.after(0)),
+        _ => return Err(Error::invalid_input("expected a JSON object or array")),
+    };
+    Ok(std::iter::from_fn(move || {
+        (at < end).then(|| {
+            let ev = event_at(&mut t, at, tenant, ingest_time, lim);
+            at = t.after(at);
+            ev
+        })
+    }))
+}
+
 /// JSON form of a value (export/query output). JSON-native types map 1:1;
 /// `Timestamp` becomes an RFC 3339 string and `Bytes` a lowercase hex string,
-/// so those two do not round-trip through [`json_to_value`] (they come back as
+/// so those two do not round-trip through [`event_from_json`] (they come back as
 /// strings).
 pub fn value_to_json(v: &Value) -> serde_json::Value {
     use serde_json::Value as J;

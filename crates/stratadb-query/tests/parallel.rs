@@ -185,6 +185,7 @@ fn budgets_and_errors_are_query_wide() {
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ResourceExhausted, "{err}");
+    assert!(!err.is_retryable());
     // Memory budget likewise.
     let o = QueryOptions {
         max_memory_bytes: 20_000,
@@ -197,6 +198,7 @@ fn budgets_and_errors_are_query_wide() {
     )
     .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ResourceExhausted, "{err}");
+    assert!(!err.is_retryable());
     // A data-dependent error (min over strings and ints) surfaces, not a
     // worker-cancellation symptom.
     let err = execute(&snap, "SELECT min(attributes['mixed']) FROM logs", &opts(8)).unwrap_err();

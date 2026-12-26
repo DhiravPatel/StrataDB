@@ -191,23 +191,30 @@ pub fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("system").join("query_log")
 }
 
+/// Options of the query log engine under `data_dir`, without what it takes
+/// from the main engine and the configuration.
+pub fn engine_options(data_dir: &Path) -> EngineOptions {
+    let mut o = EngineOptions::new(dir(data_dir));
+    // A batch is written every flush interval; one fsync per batch.
+    o.wal.durability = Durability::Sync;
+    o.memtable_max_bytes = 16 * 1024 * 1024;
+    o.bloom_attribute_keys = vec!["query_id".into(), "fingerprint".into()];
+    o.maint_thread_index = 1;
+    o
+}
+
 impl QueryLog {
     /// Open the query log engine next to the main one. It shares the main
     /// engine's I/O engine, encryption key and disk reserve.
     pub fn open(data_dir: &Path, main: &EngineOptions, cfg: &QueryLogConfig) -> Result<Self> {
-        let d = dir(data_dir);
-        std::fs::create_dir_all(&d).ctx(|| format!("creating {}", d.display()))?;
-        let mut o = EngineOptions::new(&d);
+        let mut o = engine_options(data_dir);
+        let d = &o.data_dir;
+        stratadb_common::fsutil::create_dir_durable(d)?;
         o.io = main.io.clone();
         o.encryption = main.encryption.clone();
         o.disk_reserve_bytes = main.disk_reserve_bytes;
         o.disk_reserve_ratio = main.disk_reserve_ratio;
-        // A batch is written every flush interval; one fsync per batch.
-        o.wal.durability = Durability::Sync;
-        o.memtable_max_bytes = 16 * 1024 * 1024;
         o.default_retention = Some(cfg.retention);
-        o.bloom_attribute_keys = vec!["query_id".into(), "fingerprint".into()];
-        o.maint_thread_index = 1;
         // Accounted in the same regions as the main engine.
         o.memory = main.memory.as_ref().map(|t| t.child("query_log", 0));
         o.cache_memory = main.cache_memory.as_ref().map(|t| t.child("query_log", 0));

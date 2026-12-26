@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
-use stratadb_client::{Client, ClientConfig, ClientError};
+use stratadb_client::{Client, ClientConfig, ClientError, MetricsHook};
 use stratadb_common::TenantId;
 use stratadb_server::auth::{Permission, TokenStore};
 use stratadb_server::{router, AppState, ServerConfig};
@@ -24,7 +24,7 @@ struct Server {
     _rt: tokio::runtime::Runtime,
 }
 
-fn server(tls: Option<(std::path::PathBuf, std::path::PathBuf)>) -> Server {
+fn server(tls: Option<(std::path::PathBuf, std::path::PathBuf)>, cfg: ServerConfig) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let mut store = TokenStore::load(dir.path()).unwrap();
     let (_, token) = store
@@ -41,7 +41,7 @@ fn server(tls: Option<(std::path::PathBuf, std::path::PathBuf)>) -> Server {
     let app = router(AppState::new(
         engine,
         TokenStore::load(dir.path()).unwrap(),
-        ServerConfig::default(),
+        cfg,
     ));
     let scheme = if tls.is_some() { "https" } else { "http" };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -72,7 +72,7 @@ fn server(tls: Option<(std::path::PathBuf, std::path::PathBuf)>) -> Server {
 }
 
 fn http_server() -> Server {
-    server(None)
+    server(None, ServerConfig::default())
 }
 
 #[test]
@@ -162,6 +162,51 @@ fn ingest_query_dedup_and_errors_against_real_server() {
     assert!(!format!("{:?}", ClientConfig::new(&s.url, &s.token)).contains(&s.token));
 }
 
+/// A result over the row limit answers 429 but can never succeed: the client
+/// must not repeat the query.
+#[test]
+fn a_query_over_its_row_limit_is_sent_once() {
+    struct Attempts(Mutex<Vec<Option<u16>>>);
+    impl MetricsHook for Attempts {
+        fn on_attempt(&self, _: &str, _: u32, status: Option<u16>, _: Duration) {
+            self.0.lock().unwrap().push(status);
+        }
+    }
+    let s = server(
+        None,
+        ServerConfig {
+            max_query_rows: 2,
+            ..ServerConfig::default()
+        },
+    );
+    Client::new(ClientConfig::new(&s.url, &s.token))
+        .unwrap()
+        .ingest(&[
+            json!({"body": "a"}),
+            json!({"body": "b"}),
+            json!({"body": "c"}),
+        ])
+        .unwrap();
+    let attempts = Arc::new(Attempts(Mutex::new(Vec::new())));
+    let mut cfg = fast(&s.url);
+    cfg.token = s.token.clone();
+    cfg.metrics = Some(Arc::clone(&attempts) as Arc<dyn MetricsHook>);
+    match Client::new(cfg)
+        .unwrap()
+        .query("SELECT body FROM logs")
+        .unwrap_err()
+    {
+        ClientError::Server {
+            status: 429,
+            kind,
+            retryable: false,
+            ..
+        } => assert_eq!(kind, "resource_exhausted"),
+        e => panic!("unexpected {e:?}"),
+    }
+    assert_eq!(*attempts.0.lock().unwrap(), vec![Some(429)]);
+}
+
 #[test]
 fn tls_with_custom_ca() {
     let dir = tempfile::tempdir().unwrap();
@@ -169,7 +214,7 @@ fn tls_with_custom_ca() {
     let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
     std::fs::write(&cert, ck.cert.pem()).unwrap();
     std::fs::write(&key, ck.signing_key.serialize_pem()).unwrap();
-    let s = server(Some((cert, key)));
+    let s = server(Some((cert, key)), ServerConfig::default());
     // Untrusted certificate → transport error (not retried forever).
     let mut cfg = ClientConfig::new(&s.url, &s.token);
     cfg.max_retries = 0;

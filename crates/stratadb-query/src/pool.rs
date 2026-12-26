@@ -215,6 +215,7 @@ impl ScanPool {
             let inner = Arc::clone(&inner);
             let spawned = std::thread::Builder::new()
                 .name(stratadb_common::threads::Role::Work.thread_name(i))
+                .stack_size(stratadb_common::threads::STACK_BYTES)
                 .spawn(move || worker(&inner));
             if spawned.is_ok() {
                 started += 1;

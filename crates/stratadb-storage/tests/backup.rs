@@ -185,6 +185,65 @@ fn refuses_to_overwrite() {
     restore_backup(&dest, &empty, None).unwrap();
 }
 
+/// `dir/`, as a shell completes it, is `dir`: also for the temporary directory,
+/// which must stay outside of it.
+#[test]
+fn a_trailing_slash_changes_nothing() {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let a = t("a");
+    let e = Engine::open(opts(&root.path().join("live"))).unwrap();
+    e.write_batch(&a, vec![ev(&a, "1".into())]).unwrap();
+    for (dest, target) in [("bk1/", "r1/"), ("bk2/", "r2/")] {
+        let (dest, target) = (root.path().join(dest), root.path().join(target));
+        if dest.ends_with("bk2") {
+            std::fs::create_dir(&dest).unwrap();
+            std::fs::create_dir(&target).unwrap();
+        }
+        e.backup(&dest).unwrap();
+        assert_eq!(restore_backup(&dest, &target, None).unwrap().rows, 1);
+    }
+}
+
+/// `<name>.tmp` is where the backup `<name>` is assembled: listings skip it and
+/// the next backup to `<name>` deletes it, so nothing is published there.
+#[test]
+fn refuses_the_name_of_an_unfinished_backup() {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let a = t("a");
+    let e = Engine::open(opts(&root.path().join("live"))).unwrap();
+    e.write_batch(&a, vec![ev(&a, "1".into())]).unwrap();
+    let dest = root.path().join("bk.tmp");
+    assert_eq!(e.backup(&dest).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert!(!dest.exists());
+}
+
+/// Two backups to one destination at the same moment (a repeated request): one
+/// is published whole, the other finds it there.
+#[test]
+fn concurrent_backups_to_one_destination() {
+    let _serial = serial();
+    let root = tempfile::tempdir().unwrap();
+    let a = t("a");
+    let e = Engine::open(opts(&root.path().join("live"))).unwrap();
+    for i in 0..4 {
+        e.write_batch(&a, vec![ev(&a, format!("{i}"))]).unwrap();
+        e.flush().unwrap();
+    }
+    for round in 0..5 {
+        let dest = root.path().join(format!("bk{round}"));
+        let done: Vec<_> = std::thread::scope(|s| {
+            let both = [(); 2].map(|()| s.spawn(|| e.backup(&dest)));
+            both.into_iter().map(|b| b.join().unwrap()).collect()
+        });
+        let refused: Vec<_> = done.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(refused.len(), 1, "{done:?}");
+        assert_eq!(refused[0].kind(), ErrorKind::AlreadyExists, "{done:?}");
+        assert_eq!(verify_backup(&dest, None).unwrap().rows, 4);
+    }
+}
+
 #[test]
 fn interrupted_backup_is_not_published() {
     let _serial = serial();

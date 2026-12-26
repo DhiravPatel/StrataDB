@@ -14,6 +14,8 @@
 | `[tls] cert`, `key` | `STRATADB_TLS_CERT`, `STRATADB_TLS_KEY` | none | PEM; both or neither |
 | `[limits] max_body_bytes` | flag only | 8 MiB | |
 | `[limits] max_decompressed_bytes` | — | 32 MiB | gzip bomb protection |
+| `[limits] max_connections` | — | 10 000 | open client connections (1–1 000 000; at most a quarter of the soft `RLIMIT_NOFILE`); further clients wait for a free one, and a warning is logged |
+| `[limits] shutdown_timeout_ms` | — | 30 000 | time open requests get to finish after SIGTERM; then their connections are closed and their queries cancelled. Allow at least 10 s more, plus the final flush, in the service manager (systemd `TimeoutStopSec`, 60 s in the unit provided; `docker stop`, 10 s by default; Kubernetes `terminationGracePeriodSeconds`, 30 s by default) |
 | `[limits] max_concurrent_ingest` / `max_concurrent_queries` | — | 32 / 16 | ingest: excess → 429. Queries: the global limit over all classes; beyond it queries wait in the `[workload]` queue |
 | `[workload] interactive_slots` / `normal_slots` / `batch_slots` | — | all / 3/4 / 1/4 of `max_concurrent_queries` | concurrent queries per class (spec VIII.11, ADR-0036); batch is adapted by the AIMD controller between `batch_slots_min` (1) and this value |
 | `[workload] queue_max` / `queue_timeout_ms` | — | 64 / 5000 | queries waiting for a slot (all classes); longest wait (also bounded by the query timeout). Beyond either → 429 `TOO_MANY_QUERIES` with `retry_after_ms` |
@@ -30,14 +32,15 @@
 | `[limits] result_cache_bytes` | — | 0 (off) | whole-query result cache for requests with `use_query_cache: true` (ADR-0046); charged to and capped at the cache memory region |
 | `[limits] partial_cache_bytes` | — | 0 (off) | per-segment partial aggregate cache (ADR-0045): repeated aggregate queries reuse each unchanged segment's partial; charged to and capped at the cache memory region |
 | `[storage] column_cache_bytes` | — | 0 (off) | decoded segment column cache (SLRU, scan resistant), charged to the cache memory region and capped at it; useful when the same queries repeat over the same segments |
-| `[storage] merge_max_write_bytes_per_sec` | — | automatic | write-rate limit of compaction, retention rewrites, upgrades and index rebuilds (bytes/s; 0 = unlimited; at least 1 MiB/s when set). Automatic: 50% of the device write bandwidth measured from flushes (64 MiB/s until a flush of at least 4 MiB was measured; never below 8 MiB/s), ×4 while no query runs or waits and nothing is ingested. Flushes are never throttled, and a paced rewrite finishes at full speed when a flush, backup or retention call waits for it, or at shutdown. Settable live: `PUT /api/v1/admin/compaction/throttle` (ADR-0059) |
+| `[storage] merge_max_write_bytes_per_sec` | — | automatic | write-rate limit of compaction, retention rewrites, upgrades and index rebuilds (bytes/s; 0 = unlimited; at least 1 MiB/s when set). Automatic: 50% of the device write bandwidth measured from flushes (64 MiB/s until a flush of at least 4 MiB was measured; never below 8 MiB/s), ×4 while no query runs or waits and nothing is ingested. Flushes are never throttled, and a paced rewrite finishes at full speed when a flush is due, a flush, backup or retention call waits for it, or at shutdown. Settable live: `PUT /api/v1/admin/compaction/throttle` (ADR-0059) |
 | `[storage] old_segments_lifetime_s` | — | 480 | seconds a replaced segment file is kept after its last reader (0–86400; spec `old_parts_lifetime`); disk is freed that much later after compaction or retention |
 | `[storage] max_open_files` | — | 50% of the soft `RLIMIT_NOFILE` | segment files kept open (LRU; at least 16); cold files are closed and reopened on demand. The server first raises the soft limit to the hard limit |
 | `[limits] net_threads` | — | effective CPUs | async network runtime threads (`sx-net-NN`) |
 | `[limits] blocking_threads` | — | rest of the budget, at most ingest + query permits | maximum `sx-blk-NN` threads running commits, queries and admin operations (started on demand); at least 2 |
 
-**Thread budget (spec STRATA-SYS-03-014).** `net + scan + blocking + 6` (main,
-`sx-maint-00`, the query log's `sx-maint-01` and writer `sx-maint-02`, 2 reserved
+**Thread budget (spec STRATA-SYS-03-014).** `net + scan + blocking + 7` (main,
+`sx-maint-00`, the WAL sync thread `sx-maint-wal` of `async` durability, the query
+log's `sx-maint-01` and writer `sx-maint-02`, 2 reserved
 tokio blocking threads) must not exceed
 `2 × effective_cpus + 32`. The server refuses to start otherwise; the effective
 plan is printed at startup and by `strata-server config`, and live
@@ -68,8 +71,8 @@ shows what was read.
 | `[storage] bloom_attribute_keys` | — | request_id, user_id, session_id, correlation_id | new segments; `strata indexes rebuild` applies it to existing ones |
 | `[storage] ngram_index` | — | true | trigram filters on `body` prune `LIKE`/`ILIKE` scans; new segments only |
 | `[storage] ngram_attribute_keys` | — | none | string attributes indexed the same way; new segments only |
-| `[storage] column_stats` | — | true | per-segment min/max, presence and null counts per column: pruning and top-k skipping (ADR-0048); new segments, `strata index rebuild` for existing ones |
-| `[storage] column_sketches` | — | true | per-segment NDV sketches, most common values and histograms for cardinality estimates (ADR-0049); never used to prune; costs a median ≈ 15% of flush time (report 2026-12-03-cardinality-estimation); new segments, `strata index rebuild` for existing ones |
+| `[storage] column_stats` | — | true | per-segment min/max, presence and null counts per column: pruning and top-k skipping (ADR-0048); new segments, `strata indexes rebuild` for existing ones |
+| `[storage] column_sketches` | — | true | per-segment NDV sketches, most common values and histograms for cardinality estimates (ADR-0049); never used to prune; costs a median ≈ 15% of flush time (report 2026-12-03-cardinality-estimation); new segments, `strata indexes rebuild` for existing ones |
 | `[encryption] key_file` | `STRATADB_KEY_FILE`, `--key-file` | none | enables encryption at rest (ADR-0024, runbooks/encryption.md); restart required |
 | `[backup] dir` | `STRATADB_BACKUP_DIR` | none | enables HTTP backups |
 | `[security] insecure_allow_remote_without_tls` | flag | false | dev only |

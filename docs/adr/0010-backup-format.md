@@ -9,7 +9,9 @@ Directory backup: `BACKUP` (envelope `STRATADB-BACKUP v1 sha256=<hex> len=<n>`
 byte-identical copies of committed segments. Procedure: flush → capture
 manifest and pin segment handles under the manifest lock → copy + hash →
 verify each copy by reopening it → write `MANIFEST` and `BACKUP` → fsync tree
-→ rename `<dest>.tmp` → `<dest>`. Consistency point: the captured
+→ rename `<dest>.tmp` → `<dest>`. A killed backup leaves `<dest>.tmp`
+behind: listings skip that name, it is refused as a destination, and the next
+backup to `<dest>` replaces it. One backup runs at a time. Consistency point: the captured
 manifest's `flushed_through_seq` (all writes acknowledged before the call).
 Auth tokens are excluded. Paths in `BACKUP` must match the derived segment
 layout (path traversal rejected).

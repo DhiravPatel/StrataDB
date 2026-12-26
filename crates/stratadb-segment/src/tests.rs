@@ -4,6 +4,8 @@ use proptest::prelude::*;
 use stratadb_common::ErrorKind;
 use stratadb_schema::Value;
 
+mod decode_reference;
+
 fn tenant() -> TenantId {
     TenantId::new("tenant-a").unwrap()
 }
@@ -34,7 +36,7 @@ fn write(dir: &Path, events: &[Event]) -> WrittenSegment {
         .map(|(i, e)| RowRef {
             seq: 10 + i as u64 / 3,
             idx: (i % 3) as u32,
-            event: e,
+            event: e.into(),
         })
         .collect();
     write_segment(
@@ -136,12 +138,12 @@ fn rejects_cross_tenant_rows_and_empty_segments() {
         RowRef {
             seq: 1,
             idx: 0,
-            event: &mine,
+            event: (&mine).into(),
         },
         RowRef {
             seq: 1,
             idx: 1,
-            event: &other,
+            event: (&other).into(),
         },
     ];
     let p = dir.path().join(segment_file_name(9));
@@ -157,7 +159,7 @@ fn extensions_roundtrip_and_unknown_required_rejected() {
     let mut rows = vec![RowRef {
         seq: 1,
         idx: 0,
-        event: &ev,
+        event: (&ev).into(),
     }];
     let p = dir.path().join("x.sseg");
     let ext = Extension {
@@ -205,7 +207,7 @@ proptest! {
             e
         }).collect();
         let mut rows: Vec<RowRef<'_>> = events.iter().enumerate()
-            .map(|(i, e)| RowRef { seq: i as u64 + 1, idx: 0, event: e }).collect();
+            .map(|(i, e)| RowRef { seq: i as u64 + 1, idx: 0, event: e.into() }).collect();
         let w = write_segment(&dir.path().join("s.sseg"), 1, &tenant(), &mut rows, 0).unwrap();
         let r = SegmentReader::open(&w.path).unwrap();
         r.verify().unwrap();
@@ -226,7 +228,7 @@ fn v2_compression_roundtrip_and_fallback() {
         .map(|(i, e)| RowRef {
             seq: i as u64 + 1,
             idx: 0,
-            event: e,
+            event: e.into(),
         })
         .collect();
     let on = write_segment_opts(
@@ -271,7 +273,7 @@ fn v2_compression_roundtrip_and_fallback() {
     let mut r1 = vec![RowRef {
         seq: 1,
         idx: 0,
-        event: &one[0],
+        event: (&one[0]).into(),
     }];
     let tiny = write_segment_opts(
         &dir.path().join("tiny.sseg"),
@@ -330,7 +332,7 @@ fn v3_shredding_preserves_rows_null_vs_missing_and_detects_corruption() {
         .map(|(i, e)| RowRef {
             seq: i as u64 + 1,
             idx: 0,
-            event: e,
+            event: e.into(),
         })
         .collect();
     let on = write_segment_opts(
@@ -541,7 +543,7 @@ proptest! {
         let mut refs: Vec<RowRef<'_>> = events
             .iter()
             .enumerate()
-            .map(|(i, e)| RowRef { seq: 1 + i as u64, idx: 0, event: e })
+            .map(|(i, e)| RowRef { seq: 1 + i as u64, idx: 0, event: e.into() })
             .collect();
         let path = dir.path().join(segment_file_name(1));
         let opts = WriteOptions { compress: true, shred };
@@ -617,7 +619,7 @@ fn false_negatives_are_detected() {
             .map(|e| RowRef {
                 seq: 1,
                 idx: 0,
-                event: e,
+                event: e.into(),
             })
             .collect()
     }
@@ -670,7 +672,7 @@ fn throttled_writes_are_identical_and_paced() {
             .map(|(i, e)| RowRef {
                 seq: i as u64,
                 idx: 0,
-                event: e,
+                event: e.into(),
             })
             .collect();
         write_segment_throttled(

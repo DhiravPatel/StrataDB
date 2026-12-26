@@ -390,6 +390,12 @@ fn budgets_and_cancellation_are_enforced() {
     let e = fixture(dir.path());
     let snap = e.snapshot(&tenant("a"));
     let run = |o: QueryOptions, sql: &str| execute(&snap, sql, &o).unwrap_err().kind();
+    // A limit of the query itself: the identical query would meet it again.
+    let limited = |o: QueryOptions, sql: &str| {
+        let e = execute(&snap, sql, &o).unwrap_err();
+        assert!(!e.is_retryable(), "{sql}: {e}");
+        e.kind()
+    };
     let o = QueryOptions {
         timeout: Duration::ZERO,
         ..Default::default()
@@ -406,7 +412,7 @@ fn budgets_and_cancellation_are_enforced() {
     };
     // (count(body) must read rows; a plain count(*) reads none.)
     assert_eq!(
-        run(o, "SELECT count(body) FROM logs"),
+        limited(o, "SELECT count(body) FROM logs"),
         ErrorKind::ResourceExhausted
     );
     let o = QueryOptions {
@@ -414,7 +420,7 @@ fn budgets_and_cancellation_are_enforced() {
         ..Default::default()
     };
     assert_eq!(
-        run(o.clone(), "SELECT event_id FROM logs"),
+        limited(o.clone(), "SELECT event_id FROM logs"),
         ErrorKind::ResourceExhausted
     );
     assert_eq!(
@@ -428,7 +434,10 @@ fn budgets_and_cancellation_are_enforced() {
         max_memory_bytes: 1000,
         ..Default::default()
     };
-    assert_eq!(run(o, "SELECT * FROM logs"), ErrorKind::ResourceExhausted);
+    assert_eq!(
+        limited(o, "SELECT * FROM logs"),
+        ErrorKind::ResourceExhausted
+    );
     // Type errors in aggregates are explicit.
     assert_eq!(
         run(QueryOptions::default(), "SELECT sum(service) FROM logs"),

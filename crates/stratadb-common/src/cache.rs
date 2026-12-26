@@ -364,7 +364,11 @@ mod tests {
         let held = c.bytes();
         assert!(held > 150_000, "{held}");
         let freed = c.set_byte_budget(held - 50_000);
-        assert!((50_000..50_000 + 2_500).contains(&freed), "{freed}");
+        // The budget is the same for every shard, so it is rounded down.
+        let excess = held - c.byte_budget();
+        assert!((50_000..50_000 + SHARDS).contains(&excess), "{excess}");
+        // Less than one entry (of at most 2,499 bytes) beyond the excess.
+        assert!((excess..excess + 2_499).contains(&freed), "{freed}");
         assert_eq!(c.bytes(), held - freed);
     }
 

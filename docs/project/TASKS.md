@@ -27,7 +27,7 @@ Legend: ✅ done (tested) · ▶ next · ☐ pending. IDs follow spec §35.
 12. ✅ **H-011** fuzz targets (WAL parser, segment reader, manifest, query parser).
 13. ✅ Disk high-watermark admission control (spec §28.4).
 14. ☐ Parquet evaluation per ADR-0001.
-15. ✅ **H-003** TLS. ✅ token hot-reload; ✅ per-tenant ingest rate + storage quotas (☐ CPU/memory/I/O quotas, SYS-01-023).
+15. ✅ **H-003** TLS. ✅ token hot-reload; ✅ per-tenant ingest rate, storage and query-memory quotas (☐ CPU and I/O quotas, SYS-01-023).
 16. ✅ **H-004** audit log.
 17. ✅ OpenAPI document; ☐ SDK generation from it.
 
@@ -54,7 +54,7 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
 - ☐ **P0-11** fio/STREAM baselines in manifests (SYS-01-008); startup-vs-part-count benchmark (SYS-01-013).
 - ☐ **P0-12** Dedicated HW-REF-1 runner + CI gate (SYS-01-002, SYS-19-006). Owner action.
 
-### Phase 10: P1 + A0 (next, in order)
+### Phase 10: P1 + A0 (done, except the ☐ items)
 1. ✅ **P1-1** Shared scan worker pool (`sx-work-NN`, bounded queue,
    caller-runs when busy) and cost-based DOP (SYS-01-010/006, 11-008 partial);
    report 2026-11-26-scan-pool.
@@ -67,7 +67,7 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
    backend (SYS-04-001/002); fd budget and LRU (SYS-02-037). Done for reads
    (ADR-0027). ✅ **P1-3b** writes (segment writer, WAL, manifest, backup)
    and WAL replay routed; write-fault tests (report 2026-11-26-io-write-path).
-   ☐ in-flight bounds (SYS-04-008); io_uring backend (Linux).
+   ✅ in-flight bounds (SYS-04-008): see P1-8. ☐ io_uring backend (Linux).
    ✅ **P1-3c** Compaction write throttle (SYS-04-022, ADR-0059):
    - a token bucket paces background rewrites in 1 MiB chunks;
    - automatic = 50% of the flush-measured device bandwidth, ×4 when
@@ -106,8 +106,9 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
 7. ✅ **A0-2** `system.query_log` (tenant-scoped, second engine, bounded
    non-blocking recording), fingerprints, per-query CPU time, timing headers
    (SYS-01-007, SYS-11-006, SYS-13-009); ADR-0029.
-   ☐ Cluster-admin cross-tenant view; per-operator est/actual rows
-   (SYS-12-004); fingerprint from the parser's tokens.
+   ◐ Per-operator est/actual rows (SYS-12-004): filter and aggregation only
+   (ADR-0049). ☐ Cluster-admin cross-tenant view; fingerprint from the
+   parser's tokens.
 8. ✅ **P1-6** Memory accounting hierarchy (ADR-0030):
    - the process budget (0.80 of the cgroup or physical limit) splits into
      control, ingest, cache, background and query regions; the query pool
@@ -140,7 +141,7 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
    - `strata_wal_bytes_total`.
    Report 2026-11-26-columnar-wal: 3.3× fewer WAL bytes per event, +19%
    ingest CPU (LZ4), replay slightly faster.
-   ☐ Decode straight into a columnar memtable (phase 11, A1).
+   ✅ Decode straight into a columnar memtable: done in A1-1 (ADR-0033).
 10. ✅ **P1-8** (ADR-0032):
     - a single fsync in flight per WAL (SYS-07-005): a rotation-during-sync
       bug was found and fixed;
@@ -152,7 +153,7 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
     ☐ Futex-word wake-ups with decoupled leader election, measured on HW-REF-1;
     a device default derived from measured saturation queue depth.
 
-**Phase 10 is complete except the items marked ☐ above. Next: phase 11 (A1 + P2).**
+**Phase 10 is complete except the items marked ☐ above.**
 
 ### Phase 11: A1 + P2 (in order)
 1. ✅ **A1-1** Columnar memtable (ADR-0033):
@@ -163,7 +164,10 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
      SYS-07-002 now implemented);
    - report 2026-11-27-columnar-memtable: 3.1–3.2× on time/severity filters
      over unflushed rows.
-   ☐ Bloom/key filters per chunk; flush straight from columns.
+   - parts per batch, shared with queries, and flush straight from them
+     (2026-12-26).
+   - batches below 64 rows share blocks of row slots (2026-12-26).
+   ☐ Bloom/key filters per chunk.
 2. ✅ **A1-2** Typed string columns and selection vectors (ADR-0034):
    - `StrColumn` (plain text, offsets and validity; or dictionary plus
      codes; shared immutable buffers);
@@ -318,3 +322,47 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
     - The object browser uses `schema` and `whoami`.
     - New proxies: `whoami`, `schema` and `queries`, and the backup list
       and throttle admin views.
+    - The UI was replaced on 2026-12-26 (item 16); the backend stays.
+
+13. ✅ **Late materialization** (ADR-0063; SYS-04-019 and ARCH-03-009 PARTIAL):
+    sources read in stages, strings read in place, coded `time_bucket` keys.
+    ☐ Granules; one read of a map whose key is also in the filter; serving a key
+    from a cached whole map.
+14. ✅ **Work of 2026-12-26** on the write path: JSON and OTLP mapping from a tape,
+    one pass for all index builders, verification without rows, flush from
+    borrowed rows, flush priority over paced merges.
+15. ☐ **Benchmark reports** for 13 and 14 (standard, memtable and ingest scenarios,
+    also with one-row batches) on AC power and an idle machine. Until then no
+    speed-up is claimed.
+16. ✅ **StrataStudio after pgAdmin 4** (ADR-0062): one dock for all tabs,
+    workspaces, object dialogs, a new Query Tool (scripts, completion, Explain
+    diagram, Graph Visualiser, exact numbers), preferences with a shortcut editor,
+    three themes, embedded fonts. A saved token stays with its server.
+    ☐ Automated UI tests (needs a decision on a JavaScript toolchain, ADR-0041).
+    ☐ Firefox and Safari, Windows and Linux, a screen reader, touch, zoom of 200 %,
+    TLS servers through the UI.
+    ☐ An image or unit for `strata-studio`.
+
+### Open from the reviews of 2026-12-26
+- ☐ Tie the OTLP copy limit (`MAX_SHARED_EVENTS`) to the memory budget, or share
+  resource fields between records.
+- ☐ Parquet import: map JSON columns through the tape instead of `serde_json::Value`.
+- ☐ Audit log: rotation, repair of a torn last line; login limits per client.
+- ☐ A connection limit per client; configurable HTTP timeouts.
+- ☐ End a retention pass early for a due flush; account the memory of index builders.
+- ☐ Duplicate conditions in a filter: a hash set instead of comparing all pairs.
+- ☐ Simulate power loss while a flush or merge overlaps with writers.
+- ☐ Refuse a backup destination that is a symlink before copying.
+- ☐ `keys rotate-dek` for the query log.
+- ☐ Tests for the memory reservation of the top-k stage, and a cost guard for
+  queries over memtables filled by small batches.
+- ☐ `rows_materialized` in the query stats JSON and `system.query_log`.
+- ☐ Regenerate `fuzz/Cargo.lock`.
+
+### Other open items
+- ☐ Query 08: cheaper validation of raw group keys (UTF-8 checks dominate), and
+  ranking without a `Vec` per group.
+- ☐ `oom_score_adj` (SYS-02-034).
+- ☐ OTLP interop with an OpenTelemetry Collector binary; serve traffic from the
+  Docker image, the compose file and the systemd unit once.
+- ☐ Longer seeded libFuzzer campaigns (at least 30 minutes per target).

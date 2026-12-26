@@ -20,7 +20,7 @@ const EVENT_COLUMNS = [
 ];
 
 /** Attributes of a system.query_log row (docs/api/http.md). */
-export const QUERY_LOG_ATTRIBUTES = [
+const QUERY_LOG_ATTRIBUTES = [
   ['query_id', 'string'], ['fingerprint', 'string'], ['status', 'string'],
   ['queue_us', 'int'], ['elapsed_us', 'int'], ['serialize_us', 'int'], ['result_rows', 'int'],
   ['table', 'string'], ['parse_us', 'int'], ['plan_us', 'int'], ['exec_us', 'int'], ['cpu_us', 'int'],

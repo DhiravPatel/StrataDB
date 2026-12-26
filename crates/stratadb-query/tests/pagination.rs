@@ -291,10 +291,9 @@ fn invalid_requests_are_rejected() {
     let kind =
         |r: stratadb_common::Result<_>| r.map(|_: stratadb_query::Page| ()).unwrap_err().kind();
     assert_eq!(kind(page(&a, sql, &req(0, None))), ErrorKind::InvalidInput);
-    assert_eq!(
-        kind(page(&a, sql, &req(opts().max_result_rows + 1, None))),
-        ErrorKind::ResourceExhausted
-    );
+    let e = page(&a, sql, &req(opts().max_result_rows + 1, None)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ResourceExhausted);
+    assert!(!e.is_retryable());
     for bad in [
         "SELECT service, count(*) FROM logs GROUP BY service",
         "SELECT count(*) FROM logs",

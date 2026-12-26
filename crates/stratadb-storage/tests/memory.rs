@@ -84,13 +84,13 @@ fn ingest_memory_is_reserved_before_the_wal_and_released_by_flush() {
     // A full region refuses the write before the WAL append.
     r.ingest.set_limit(held / 2);
     let seq_before = e
-        .write_batch(&tenant(), events(10, 1000))
+        .write_batch(&tenant(), events(30, 1000))
         .unwrap()
         .commit_seq;
     let used = r.ingest.used();
-    let err = e.write_batch(&tenant(), events(150, 2000)).unwrap_err();
+    let err = e.write_batch(&tenant(), events(60, 2000)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ResourceExhausted, "{err}");
-    assert!(err.kind().is_retryable());
+    assert!(err.is_retryable());
     assert!(err.to_string().contains("ingest memory is full"), "{err}");
     assert!(err.to_string().contains("process/ingest"), "{err}");
     assert_eq!(r.ingest.used(), used, "a refused write holds nothing");
@@ -104,7 +104,7 @@ fn ingest_memory_is_reserved_before_the_wal_and_released_by_flush() {
     assert_eq!(seq_after, seq_before + 1);
     assert_eq!(
         e.snapshot(&tenant()).scan_all().unwrap().len(),
-        150 + 10 + 1
+        150 + 30 + 1
     );
     // After a flush the same write fits.
     e.flush().unwrap();
@@ -114,6 +114,35 @@ fn ingest_memory_is_reserved_before_the_wal_and_released_by_flush() {
         r.ingest.used(),
         0,
         "dropping the engine releases its reservations"
+    );
+}
+
+/// A batch larger than the region, or than a region above it, never fits,
+/// whatever a flush releases: refused at once and not retryable.
+#[test]
+fn a_batch_larger_than_the_ingest_region_is_not_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = regions(0, 0);
+    let e = open(dir.path(), &r);
+    e.write_batch(&tenant(), events(150, 0)).unwrap();
+    let limit = r.ingest.used() / 2;
+    e.flush().unwrap();
+    for (ingest, process) in [(limit, 0), (0, limit)] {
+        r.ingest.set_limit(ingest);
+        r.root.set_limit(process);
+        let err = e.write_batch(&tenant(), events(150, 1000)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceExhausted, "{err}");
+        assert!(!err.is_retryable(), "{err}");
+        assert!(err.to_string().contains("send smaller batches"), "{err}");
+        assert_eq!(r.ingest.used(), 0, "a refused write holds nothing");
+        e.write_batch(&tenant(), events(40, 2000)).unwrap();
+        e.flush().unwrap();
+    }
+    let s = e.stats();
+    assert_eq!((s.write_stalls, s.write_rejections), (0, 2), "no waiting");
+    assert_eq!(
+        e.snapshot(&tenant()).scan_all().unwrap().len(),
+        150 + 2 * 40
     );
 }
 

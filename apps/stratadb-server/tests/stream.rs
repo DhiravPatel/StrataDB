@@ -176,6 +176,9 @@ async fn errors_keep_status_before_rows_and_mark_partial_after() {
     assert!(!head.contains("x-stratadb-streamed"));
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["error"], "resource_exhausted", "{v}");
+    // The same query would fail again: not retryable, and no hint to retry.
+    assert_eq!((st, &v["retryable"]), (429, &json!(false)), "{v}");
+    assert!(!head.contains("retry-after"), "{head}");
     // Too many rows after two blocks were sent: 200, partial, with the error.
     let (st, head, b) = post(
         &s,
@@ -188,6 +191,7 @@ async fn errors_keep_status_before_rows_and_mark_partial_after() {
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["partial"], true, "{}", &b[b.len().saturating_sub(300)..]);
     assert_eq!(v["error"]["error"], "resource_exhausted");
+    assert_eq!(v["error"]["retryable"], false);
     let n = v["rows"].as_array().unwrap().len();
     assert!(n > 0 && n <= 10_000, "{n}");
 }

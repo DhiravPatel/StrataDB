@@ -95,6 +95,7 @@ impl BlockingPool {
         );
         match std::thread::Builder::new()
             .name(Role::Blk.thread_name(*started))
+            .stack_size(stratadb_common::threads::STACK_BYTES)
             .spawn(move || worker(&rx, &b, &q))
         {
             Ok(_) => *started += 1,

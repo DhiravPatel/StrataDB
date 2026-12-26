@@ -245,6 +245,22 @@ fn doctor_checks_host_tls_backups_and_indexes() {
     ]);
     assert_eq!(status_of(&v, "backups"), "ok", "{v:#}");
     assert_eq!(status_of(&v, "tls"), "ok", "{v:#}");
+    // What a killed backup leaves behind does not count as one, but is named.
+    let (done, killed) = (backups.join("b1"), backups.join("b2.tmp"));
+    std::fs::rename(&done, &killed).unwrap();
+    let doctor = ["doctor", "--data-dir", d, "--config"];
+    let doctor = || strata(&[&doctor[..], &[cfg2.to_str().unwrap()]].concat()).1;
+    let v = doctor();
+    assert_eq!(status_of(&v, "backups"), "warn", "{v:#}");
+    assert!(v.to_string().contains("no backups in"), "{v:#}");
+    assert!(v.to_string().contains("unfinished: b2.tmp"), "{v:#}");
+    std::fs::rename(&killed, &done).unwrap();
+    std::fs::create_dir(&killed).unwrap();
+    let v = doctor();
+    assert_eq!(status_of(&v, "backups"), "warn", "{v:#}");
+    assert!(v.to_string().contains("newest backup `b1`"), "{v:#}");
+    assert!(v.to_string().contains("unfinished: b2.tmp"), "{v:#}");
+    std::fs::remove_dir(&killed).unwrap();
     // ...unless it is older than the allowed age.
     let (_, v) = strata(&[
         "doctor",
@@ -290,6 +306,75 @@ fn doctor_checks_host_tls_backups_and_indexes() {
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(status_of(&v, "fd_limit"), "fail", "{v:#}");
+}
+
+/// `--deep` checks column statistics like `strata indexes verify`: they skip
+/// segments too, so statistics that do not cover a stored value hide rows.
+#[test]
+fn doctor_deep_detects_unsound_column_statistics() {
+    use stratadb_segment::{stats, RowRef, SegmentReader, StoredRow};
+    fn refs(rows: &[StoredRow]) -> Vec<RowRef<'_>> {
+        rows.iter()
+            .map(|r| RowRef {
+                seq: r.seq,
+                idx: r.idx,
+                event: (&r.event).into(),
+            })
+            .collect()
+    }
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let d = data.to_str().unwrap();
+    let input = t.path().join("in.ndjson");
+    std::fs::write(&input, "{\"service\":\"web\",\"body\":\"hello\"}\n").unwrap();
+    let ingest = ["ingest", "--data-dir", d, "--tenant", "t", "--file"];
+    assert_eq!(
+        strata(&[&ingest[..], &[input.to_str().unwrap()]].concat()).0,
+        0
+    );
+    let deep = ["doctor", "--data-dir", d, "--deep"];
+    let (code, v) = strata(&deep);
+    assert_eq!((code, status_of(&v, "indexes").as_str()), (0, "ok"), "{v}");
+
+    // Same rows and filters, with the statistics of another service: every
+    // checksum is right, only the statistics are wrong.
+    let mut man = stratadb_storage::Manifest::load(&data, None)
+        .unwrap()
+        .unwrap();
+    let e = &mut man.segments[0];
+    let path = stratadb_storage::manifest::segment_path(&data, &e.tenant, e.id);
+    let rd = SegmentReader::open(&path).unwrap();
+    let rows = rd.read_rows().unwrap();
+    let mut other = rows.clone();
+    for r in &mut other {
+        r.event.service = Some("another".into());
+    }
+    let wrong = stats::StatsSet::build(&refs(&other));
+    let mut ext = rd.footer().extensions.clone();
+    ext.retain(|x| x.tag != stats::EXT_STATS);
+    ext.push(wrong.to_extension());
+    let w = stratadb_segment::write_segment_with_extensions(
+        &path,
+        e.id,
+        &e.tenant,
+        &mut refs(&rows),
+        e.created_ms,
+        ext,
+    )
+    .unwrap();
+    (e.footer_crc, e.file_bytes) = (w.footer_crc, w.file_bytes);
+    man.commit(&data, None).unwrap();
+
+    let (code, v) = strata(&deep);
+    assert_eq!(status_of(&v, "segments"), "ok", "{v}");
+    assert_eq!(status_of(&v, "indexes"), "fail", "{v}");
+    assert!(v.to_string().contains("stats(service)"), "{v}");
+    assert_eq!(code, 3);
+    // Same verdict from `indexes verify`; the rebuild it suggests fixes it.
+    assert_ne!(strata(&["indexes", "verify", "--data-dir", d]).0, 0);
+    assert_eq!(strata(&["indexes", "rebuild", "--data-dir", d]).0, 0);
+    let (code, v) = strata(&deep);
+    assert_eq!((code, status_of(&v, "indexes").as_str()), (0, "ok"), "{v}");
 }
 
 /// `strata doctor host` (spec VIII.2): text contract, `--json` with stable

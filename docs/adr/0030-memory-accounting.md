@@ -71,7 +71,9 @@ error, and resident memory must be compared with tracked memory.
     groups) plus the column batch it is about to read;
   - the batch is reserved before the read, from
     `ScanSource::estimated_read_bytes`: footer lengths for segments,
-    requested-column payloads for memtable chunks;
+    requested-column payloads for memtable chunks (since the 2026-12-26
+    update of ADR-0033 only what the read copies: columns shared with the
+    memtable are already charged to the ingest region);
   - failure: wait up to `memory_wait_timeout_ms` (default 0), then
     `MEMORY_LIMIT_EXCEEDED`.
 - **Ingest:**

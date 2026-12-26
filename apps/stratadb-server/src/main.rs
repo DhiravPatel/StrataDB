@@ -8,12 +8,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConnection, DigitallySignedStruct};
 use serde_json::json;
 use stratadb_common::{time, Error, Result, TenantId};
 use stratadb_server::audit::AuditLog;
 use stratadb_server::auth::TokenStore;
 use stratadb_server::config::{resolve, FileConfig, Overrides, Resolved};
-use stratadb_server::{parse_permissions, router, AppState};
+use stratadb_server::{net, parse_permissions, router, AppState};
 use stratadb_storage::Engine;
 
 #[derive(Parser)]
@@ -89,15 +92,21 @@ enum Cmd {
     Serve(ServeOpts),
     /// Validate configuration and print the effective (secret-free) settings.
     Config(ServeOpts),
-    /// Exit 0 if the server at --addr answers GET /api/v1/health (plain HTTP)
-    /// or, with --tcp-only, accepts TCP connections (use for TLS listeners).
+    /// Exit 0 if the server at --addr is ready: GET /api/v1/ready answers 200.
+    /// A server whose engine has failed answers 503 and must be restarted.
     Healthcheck {
         #[arg(long, default_value = "127.0.0.1:7070")]
         addr: SocketAddr,
+        /// Use HTTPS. The certificate is not verified, so --addr must be a
+        /// loopback address.
+        #[arg(long, conflicts_with = "tcp_only")]
+        tls: bool,
+        /// Only check that the port accepts connections; a server whose engine
+        /// has failed passes too.
         #[arg(long)]
         tcp_only: bool,
     },
-    /// Manage API tokens (server restart required to pick up changes).
+    /// Manage API tokens (a running server picks up changes by itself).
     Token {
         #[command(subcommand)]
         cmd: TokenCmd,
@@ -136,6 +145,9 @@ enum TokenCmd {
         id: String,
     },
 }
+
+/// Wait at shutdown for cancelled queries to end and be recorded.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
@@ -366,11 +378,29 @@ fn serve(r: Resolved) -> Result<()> {
     }
     let admission = state.admission();
     let boost_state = state.clone();
+    let drain_state = state.clone();
+    // Segment files take half of the descriptor limit by default; client
+    // connections at most a quarter.
+    let mut conn = r.server.conn.clone();
+    if let Some(soft) = stratadb_common::io::nofile_soft_limit() {
+        let cap = usize::try_from(soft / 4).unwrap_or(usize::MAX).max(1);
+        if conn.max_connections > cap {
+            tracing::info!(
+                component = "server",
+                configured = conn.max_connections,
+                capped = cap,
+                "max_connections capped to a quarter of RLIMIT_NOFILE"
+            );
+            conn.max_connections = cap;
+        }
+    }
+    let auditor = state.auditor();
     let app = router(state);
     let net_id = std::sync::atomic::AtomicUsize::new(0);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(plan.net)
+        .thread_stack_size(stratadb_common::threads::STACK_BYTES)
         // StrataDB runs blocking work on its own sx-blk pool; tokio's
         // blocking pool is only a small reserve (counted in the plan).
         .max_blocking_threads(stratadb_server::TOKIO_BLOCKING_THREADS)
@@ -386,7 +416,7 @@ fn serve(r: Resolved) -> Result<()> {
         .map_err(|e| Error::io("starting runtime", e))?;
     let listen = r.listen;
     let (life_rt, health_engine) = (Arc::clone(&life), Arc::downgrade(&engine));
-    rt.block_on(async move {
+    let served = rt.block_on(async move {
         let life = life_rt;
         // RSS vs tracked memory every 10 s (STRATA-SYS-05-009), off the
         // async workers since reading RSS may spawn `ps` outside Linux.
@@ -474,26 +504,44 @@ fn serve(r: Resolved) -> Result<()> {
                 l.draining();
             }
         };
-        match tls {
+        let closed = match tls {
             Some(cfg) => {
                 let l = stratadb_server::tls::TlsListener::new(listener, cfg)
                     .map_err(|e| Error::io("starting TLS listener", e))?;
-                axum::serve(l, app)
-                    .with_graceful_shutdown(on_signal())
-                    .await
-                    .map_err(|e| Error::io("serving", e))
+                net::serve(l, app, &conn, on_signal()).await
             }
-            None => axum::serve(
-                axum::serve::ListenerExt::tap_io(listener, |s: &mut tokio::net::TcpStream| {
-                    stratadb_server::net::tune(s)
-                }),
-                app,
-            )
-            .with_graceful_shutdown(on_signal())
-            .await
-            .map_err(|e| Error::io("serving", e)),
+            None => {
+                let l =
+                    axum::serve::ListenerExt::tap_io(listener, |s: &mut tokio::net::TcpStream| {
+                        net::tune(s)
+                    });
+                net::serve(l, app, &conn, on_signal()).await
+            }
+        };
+        if closed > 0 {
+            tracing::warn!(
+                component = "server",
+                connections = closed,
+                "shutdown deadline reached; closed open connections and cancelled their queries"
+            );
         }
-    })?;
+        // Cancelled queries stop at their next batch and are recorded.
+        if tokio::time::timeout(CANCEL_WAIT, drain_state.queries_finished())
+            .await
+            .is_err()
+        {
+            tracing::warn!(component = "server", "queries still running at shutdown");
+        }
+        Ok::<(), Error>(())
+    });
+    // Ends the periodic tasks, which hold the engine, so it can be closed,
+    // and the connections that could still report security events.
+    rt.shutdown_timeout(Duration::from_secs(1));
+    // Security events still in memory, before the stop record.
+    if let Some(Err(e)) = auditor.map(|a| a.flush()) {
+        tracing::error!(component = "audit", error = %e, "audit records could not be written");
+    }
+    served?;
     tracing::info!(component = "server", "shutting down; flushing");
     if let Err(e) = audit.record("server_stop", None, json!({})) {
         tracing::error!(component = "audit", error = %e, "audit record could not be written");
@@ -509,30 +557,111 @@ fn serve(r: Resolved) -> Result<()> {
     }
     let closed = match Arc::try_unwrap(engine) {
         Ok(e) => e.close(),
-        Err(_) => Ok(()), // remaining references drop → WAL synced in Drop; recovery covers the rest
+        // A query that ignores its cancellation still holds the engine, and
+        // the process exits without dropping it. Recovery covers the rest.
+        Err(e) => e.sync_wal(),
     };
     life.stopped();
     closed
 }
 
-fn healthcheck(addr: SocketAddr, tcp_only: bool) -> Result<()> {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+/// Accepts any certificate. The health check asks a server on its own host
+/// whether it is ready and sends no credentials; the certificate names the
+/// public host, not the loopback address used here.
+#[derive(Debug)]
+struct AnyCertificate(Vec<rustls::SignatureScheme>);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.clone()
+    }
+}
+
+fn healthcheck_tls(addr: SocketAddr) -> std::result::Result<ClientConnection, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let schemes = provider
+        .signature_verification_algorithms
+        .supported_schemes();
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(schemes)))
+        .with_no_client_auth();
+    ClientConnection::new(Arc::new(cfg), addr.ip().into())
+}
+
+/// `GET /api/v1/ready`; returns the start of the response.
+fn get_ready(s: &mut (impl Read + Write)) -> std::io::Result<String> {
+    s.write_all(b"GET /api/v1/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut buf = Vec::new();
+    let end = s.take(16 * 1024).read_to_end(&mut buf);
+    // A connection closed without a TLS close_notify is an error, but the
+    // response before it is complete.
+    if buf.is_empty() {
+        end?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn healthcheck(addr: SocketAddr, tls: bool, tcp_only: bool) -> Result<()> {
+    if tls && !addr.ip().is_loopback() {
+        return Err(Error::invalid_input(format!(
+            "--tls does not verify the certificate, so --addr must be a loopback address, not {addr}"
+        )));
+    }
+    let timeout = Duration::from_secs(3);
+    let mut sock = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| Error::unavailable(format!("cannot connect to {addr}: {e}")))?;
     if tcp_only {
         return Ok(());
     }
-    s.set_read_timeout(Some(Duration::from_secs(3)))
+    sock.set_read_timeout(Some(timeout))
+        .and_then(|()| sock.set_write_timeout(Some(timeout)))
         .map_err(|e| Error::io("socket", e))?;
-    s.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .map_err(|e| Error::io("sending healthcheck", e))?;
-    let mut buf = String::new();
-    let _ = s.read_to_string(&mut buf);
-    if buf.starts_with("HTTP/1.1 200") {
+    let response = if tls {
+        let mut conn =
+            healthcheck_tls(addr).map_err(|e| Error::internal(format!("TLS client setup: {e}")))?;
+        get_ready(&mut rustls::Stream::new(&mut conn, &mut sock))
+    } else {
+        get_ready(&mut sock)
+    }
+    .map_err(|e| Error::unavailable(format!("no response from {addr}: {e}")))?;
+    if response.starts_with("HTTP/1.1 200") {
         Ok(())
     } else {
         Err(Error::unavailable(format!(
-            "unhealthy response: {}",
-            buf.lines().next().unwrap_or("<none>")
+            "not ready: {} {}",
+            response.lines().next().unwrap_or("<no response>"),
+            response.split_once("\r\n\r\n").map_or("", |(_, b)| b)
         )))
     }
 }
@@ -551,7 +680,11 @@ fn run(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
-        Cmd::Healthcheck { addr, tcp_only } => healthcheck(addr, tcp_only),
+        Cmd::Healthcheck {
+            addr,
+            tls,
+            tcp_only,
+        } => healthcheck(addr, tls, tcp_only),
         Cmd::Token {
             cmd:
                 TokenCmd::Create {

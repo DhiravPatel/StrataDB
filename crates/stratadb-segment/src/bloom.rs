@@ -20,10 +20,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hashbrown::hash_table::{Entry, HashTable};
 use stratadb_common::codec::{Decoder, Encoder};
 use stratadb_common::{Error, Result};
 use stratadb_schema::Value;
 
+use crate::index_input::{values_of, IndexInput, KeyValues};
 use crate::{Extension, RowRef};
 
 pub const EXT_BLOOM: u16 = 2;
@@ -77,10 +79,15 @@ fn splitmix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn hashes(item: &str) -> (u64, u64) {
-    let h1 = splitmix64(fnv1a64(item.as_bytes()));
+/// The first hash of an item, which determines the second.
+fn hash1(item: &[u8]) -> u64 {
+    splitmix64(fnv1a64(item))
+}
+
+/// The `k` bit positions of an item with first hash `h1`.
+fn positions(h1: u64, k: u8, nbits: u64) -> impl Iterator<Item = u64> {
     let h2 = splitmix64(h1 ^ 0x9E37_79B9_7F4A_7C15) | 1;
-    (h1, h2)
+    (0..u64::from(k)).map(move |i| h1.wrapping_add(i.wrapping_mul(h2)) % nbits)
 }
 
 impl Bloom {
@@ -93,21 +100,52 @@ impl Bloom {
         }
     }
 
-    fn positions(&self, item: &str) -> impl Iterator<Item = u64> + '_ {
-        let (h1, h2) = hashes(item);
-        (0..u64::from(self.k)).map(move |i| h1.wrapping_add(i.wrapping_mul(h2)) % self.nbits)
+    pub fn insert(&mut self, item: &str) {
+        self.insert_bytes(item.as_bytes());
     }
 
-    pub fn insert(&mut self, item: &str) {
-        let pos: Vec<u64> = self.positions(item).collect();
-        for p in pos {
+    /// Insert the item whose UTF-8 bytes are `item`.
+    pub(crate) fn insert_bytes(&mut self, item: &[u8]) {
+        self.insert_hash(hash1(item));
+    }
+
+    fn insert_hash(&mut self, h1: u64) {
+        for p in positions(h1, self.k, self.nbits) {
             self.bits[(p / 8) as usize] |= 1 << (p % 8);
         }
     }
 
+    /// The filter of the distinct strings among `items`; `None` when there
+    /// are more than `max`.
+    fn of<'a>(items: impl Iterator<Item = &'a str>, max: usize) -> Option<Self> {
+        // Keyed: chosen values cannot make the lookups collide. Entries keep
+        // their hash, so growing the table does not read the strings again.
+        let state = ahash::RandomState::new();
+        let mut seen: HashTable<(u64, &str)> = HashTable::new();
+        // First hashes of the distinct items: the filter's size depends on
+        // how many there are.
+        let mut hashes = Vec::new();
+        for s in items {
+            let h = state.hash_one(s);
+            let e = seen.entry(h, |x| x.0 == h && x.1 == s, |x| x.0);
+            if let Entry::Vacant(e) = e {
+                e.insert((h, s));
+                hashes.push(hash1(s.as_bytes()));
+                if hashes.len() > max {
+                    return None;
+                }
+            }
+        }
+        let mut b = Self::with_capacity(hashes.len());
+        for h in hashes {
+            b.insert_hash(h);
+        }
+        Some(b)
+    }
+
     /// False means definitely absent.
     pub fn may_contain(&self, item: &str) -> bool {
-        self.positions(item)
+        positions(hash1(item.as_bytes()), self.k, self.nbits)
             .all(|p| self.bits[(p / 8) as usize] & (1 << (p % 8)) != 0)
     }
 
@@ -158,55 +196,40 @@ impl BloomSet {
 
     /// Build filters for the fixed id columns and the given attribute keys.
     pub fn build(rows: &[RowRef<'_>], attr_keys: &[String], resource_keys: &[String]) -> Self {
-        let mut items: BTreeMap<BloomField, BTreeSet<&str>> = BTreeMap::new();
-        for f in [BloomField::TraceId, BloomField::SpanId, BloomField::EventId] {
-            items.insert(f, BTreeSet::new());
-        }
+        Self::from_input(&IndexInput::new(rows), attr_keys, resource_keys)
+    }
+
+    /// As [`BloomSet::build`], from rows that are already grouped by key.
+    pub fn from_input(
+        input: &IndexInput<'_>,
+        attr_keys: &[String],
+        resource_keys: &[String],
+    ) -> Self {
+        let events = || input.rows.iter().map(|r| r.event);
+        let strings = |cols: &[KeyValues<'_>], key: &str| {
+            let vals = values_of(cols, key);
+            Bloom::of(vals.iter().filter_map(|v| v.as_str()), MAX_ITEMS)
+        };
+        let mut filters = BTreeMap::new();
+        let mut add = |f: BloomField, b: Option<Bloom>| {
+            if let Some(b) = b {
+                filters.insert(f, b);
+            }
+        };
+        let trace_ids = events().filter_map(|e| e.trace_id);
+        add(BloomField::TraceId, Bloom::of(trace_ids, MAX_ITEMS));
+        let span_ids = events().filter_map(|e| e.span_id);
+        add(BloomField::SpanId, Bloom::of(span_ids, MAX_ITEMS));
+        let event_ids = events().filter_map(|e| e.event_id);
+        add(BloomField::EventId, Bloom::of(event_ids, MAX_ITEMS));
         for k in attr_keys {
-            items.insert(BloomField::Attr(k.clone()), BTreeSet::new());
+            add(BloomField::Attr(k.clone()), strings(&input.attributes, k));
         }
         for k in resource_keys {
-            items.insert(BloomField::Resource(k.clone()), BTreeSet::new());
-        }
-        // Borrow strings from the rows (no copies).
-        let mut staged: Vec<(BloomField, &str)> = Vec::new();
-        for r in rows {
-            let e = r.event;
-            if let Some(v) = &e.trace_id {
-                staged.push((BloomField::TraceId, v));
-            }
-            if let Some(v) = &e.span_id {
-                staged.push((BloomField::SpanId, v));
-            }
-            if let Some(v) = &e.event_id {
-                staged.push((BloomField::EventId, v));
-            }
-            for k in attr_keys {
-                if let Some(Value::String(v)) = e.attributes.get(k) {
-                    staged.push((BloomField::Attr(k.clone()), v));
-                }
-            }
-            for k in resource_keys {
-                if let Some(Value::String(v)) = e.resource_attributes.get(k) {
-                    staged.push((BloomField::Resource(k.clone()), v));
-                }
-            }
-        }
-        for (f, v) in staged {
-            if let Some(set) = items.get_mut(&f) {
-                set.insert(v);
-            }
-        }
-        let mut filters = BTreeMap::new();
-        for (f, vals) in items {
-            if vals.len() > MAX_ITEMS {
-                continue;
-            }
-            let mut b = Bloom::with_capacity(vals.len());
-            for v in vals {
-                b.insert(v);
-            }
-            filters.insert(f, b);
+            add(
+                BloomField::Resource(k.clone()),
+                strings(&input.resources, k),
+            );
         }
         Self { filters }
     }
@@ -219,9 +242,9 @@ impl BloomSet {
             let e = r.event;
             for (f, b) in &self.filters {
                 let v: Option<&str> = match f {
-                    BloomField::TraceId => e.trace_id.as_deref(),
-                    BloomField::SpanId => e.span_id.as_deref(),
-                    BloomField::EventId => e.event_id.as_deref(),
+                    BloomField::TraceId => e.trace_id,
+                    BloomField::SpanId => e.span_id,
+                    BloomField::EventId => e.event_id,
                     BloomField::Attr(k) => e.attributes.get(k).and_then(Value::as_str),
                     BloomField::Resource(k) => e.resource_attributes.get(k).and_then(Value::as_str),
                 };
@@ -288,6 +311,8 @@ impl BloomSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_input::testgen;
+    use proptest::prelude::*;
     use stratadb_common::TenantId;
     use stratadb_schema::Event;
 
@@ -321,7 +346,7 @@ mod tests {
             .map(|e| RowRef {
                 seq: 1,
                 idx: 0,
-                event: e,
+                event: e.into(),
             })
             .collect();
         let set = BloomSet::build(&rows, &["request_id".into(), "absent_key".into()], &[]);
@@ -339,6 +364,99 @@ mod tests {
             .may_contain(&format!("{:032x}", 3)));
         for cut in 0..set.to_extension().data.len() {
             assert!(BloomSet::decode(&set.to_extension().data[..cut]).is_err());
+        }
+    }
+
+    /// The builder this module had before it read an [`IndexInput`].
+    fn reference(rows: &[RowRef<'_>], attr_keys: &[String], resource_keys: &[String]) -> BloomSet {
+        let mut items: BTreeMap<BloomField, BTreeSet<&str>> = BTreeMap::new();
+        for f in [BloomField::TraceId, BloomField::SpanId, BloomField::EventId] {
+            items.insert(f, BTreeSet::new());
+        }
+        for k in attr_keys {
+            items.insert(BloomField::Attr(k.clone()), BTreeSet::new());
+        }
+        for k in resource_keys {
+            items.insert(BloomField::Resource(k.clone()), BTreeSet::new());
+        }
+        // Borrow strings from the rows (no copies).
+        let mut staged: Vec<(BloomField, &str)> = Vec::new();
+        for r in rows {
+            let e = r.event;
+            if let Some(v) = e.trace_id {
+                staged.push((BloomField::TraceId, v));
+            }
+            if let Some(v) = e.span_id {
+                staged.push((BloomField::SpanId, v));
+            }
+            if let Some(v) = e.event_id {
+                staged.push((BloomField::EventId, v));
+            }
+            for k in attr_keys {
+                if let Some(Value::String(v)) = e.attributes.get(k) {
+                    staged.push((BloomField::Attr(k.clone()), v));
+                }
+            }
+            for k in resource_keys {
+                if let Some(Value::String(v)) = e.resource_attributes.get(k) {
+                    staged.push((BloomField::Resource(k.clone()), v));
+                }
+            }
+        }
+        for (f, v) in staged {
+            if let Some(set) = items.get_mut(&f) {
+                set.insert(v);
+            }
+        }
+        let mut filters = BTreeMap::new();
+        for (f, vals) in items {
+            if vals.len() > MAX_ITEMS {
+                continue;
+            }
+            let mut b = Bloom::with_capacity(vals.len());
+            for v in vals {
+                b.insert(v);
+            }
+            filters.insert(f, b);
+        }
+        BloomSet { filters }
+    }
+
+    /// Published FNV-1a vectors.
+    #[test]
+    fn hash_v1_is_unchanged() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn a_field_over_the_limit_gets_no_filter() {
+        // Repeats do not count towards the limit.
+        let items = ["a", "b", "a", "", "b", ""];
+        assert!(Bloom::of(items.into_iter(), 2).is_none());
+        let b = Bloom::of(items.into_iter(), 3);
+        let mut want = Bloom::with_capacity(3);
+        for s in ["", "a", "b"] {
+            want.insert(s);
+        }
+        assert_eq!(b, Some(want));
+        assert_eq!(Bloom::of([].into_iter(), 0), Some(Bloom::with_capacity(0)));
+    }
+
+    proptest! {
+        #![proptest_config(testgen::config())]
+
+        #[test]
+        fn build_matches_the_reference(events in testgen::events()) {
+            let rows = testgen::rows(&events);
+            let mut keys: Vec<String> = testgen::KEYS.iter().map(|k| (*k).to_owned()).collect();
+            keys.extend(["absent".to_owned(), "user_id".to_owned()]);
+            for (a, r) in [(&keys[..], &keys[..3]), (&keys[4..5], &[][..]), (&[][..], &keys[..])] {
+                let new = BloomSet::build(&rows, a, r);
+                prop_assert_eq!(&new.to_extension().data, &reference(&rows, a, r).to_extension().data);
+                prop_assert!(new.false_negatives(&rows).is_empty());
+            }
         }
     }
 }

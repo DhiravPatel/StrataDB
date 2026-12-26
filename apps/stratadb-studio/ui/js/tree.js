@@ -1,334 +1,341 @@
-// The Object Explorer: a tree of servers and their objects, in the layout of
-// desktop database administration tools.
+// The Object Explorer: draws js/explorer/model.js as a tree.
 //
-//   Servers (n)
-//     <server>                       status dot
-//       Databases (1) › default
-//         Tables (2) › logs | system.query_log
-//           Columns (14) › event_time …
-//           Attribute keys (n) › attributes['k'] …      (GET /schema)
-//           Resource attribute keys (n)
-//       Login Roles (1) › <tenant>                       (GET /whoami)
-//       Retention                                        (GET /retention)
-//       Backups (n) › <backup>                           (admin backup list)
-//       Query Log
-//       Administration
+//   const tree = createTree();       a view (js/shell/dock.js), and:
+//   tree.select(id, { focus })       tree.focus()
+//   tree.expandServer(name)          connects it and shows its objects
+//   tree.reveal(id, above)           opens the nodes in `above`, selects id
+//   tree.restore()                   selects what was selected last time
+//   tree.setFilter(text)             shows only matching objects; '' ends it
+//   tree.toggleFilterPanel()
 //
-// One node is selected at a time (Properties, SQL and Statistics follow it).
-// Keyboard: the ARIA tree pattern (arrows, Home/End, Enter, context menu
-// key or Shift+F10). Server objects load when the server is expanded.
+// One node is selected at a time; the panels follow it through the selection
+// store. Keyboard: arrows, Home/End, Enter or Space to expand or open,
+// Shift+Left to collapse a node with everything below it, menu key or
+// Shift+F10. A server connects when it is expanded. Open nodes and the
+// selected one are remembered in this browser. Tables, columns and keys can
+// be dragged into an editor, which pastes their name.
 
-import { h, replace, storageGet, storageSet } from './dom.js';
-import { server } from './api.js';
+import { h } from './dom.js';
 import { icon } from './icons.js';
-import { openMenuAt } from './menu.js';
+import { storageGet, storageSet, markOrder } from './util.js';
+import { openMenu } from './ui/menu.js';
+import { spinner } from './ui/state.js';
+import { on, emit } from './shell/events.js';
+import { prefs } from './shell/prefs.js';
+import { selection } from './shell/selection.js';
+import { servers } from './shell/servers.js';
+import { rootNode, childrenOf, walk } from './explorer/model.js';
+import { contextItems, openLeaf } from './explorer/actions.js';
+import { createFilterPanel } from './explorer/filter.js';
 
 const OPEN_KEY = 'strata-studio:tree-open';
-const MAX_KEYS_SHOWN = 500;
+const SELECTED_KEY = 'strata-studio:tree-selected';
+const MAX_OPEN = 500;
+const INDENT = 16;
+const DRAGGABLE = ['table', 'column', 'attribute'];
 
-/** Built-in column docs (the schema endpoint gives names and types). */
-export const COLUMN_DOCS = {
-  event_time: 'Event time (ns, UTC)',
-  ingest_time: 'When the server accepted the event',
-  service: 'Emitting service (or missing)',
-  severity: 'UNSPECIFIED TRACE DEBUG INFO WARN ERROR FATAL',
-  severity_number: '0, 1, 5, 9, 13, 17, 21',
-  severity_text: 'Original severity text',
-  body: 'Message body: any value or missing',
-  trace_id: 'Trace id (hex)',
-  span_id: 'Span id (hex)',
-  event_id: 'Event id',
-  tenant_id: "Constant: the caller's tenant",
-  schema_version: 'Event schema version',
-  attributes: "attributes['key'] selects one value",
-  resource_attributes: "resource_attributes['key'] selects one value",
-};
+/** What a server's health check says when something is wrong, or null. */
+function problemOf(name) {
+  const s = servers.status(name);
+  if (!s || (s.reachable && s.ready && s.state !== 'DEGRADED')) return null;
+  return s.reachable ? { cls: 'warn', text: `Not ready${s.state ? ` (${s.state})` : ''}` } : { cls: 'bad', text: 'Unreachable' };
+}
 
-export function createTree(host, { onSelect, onActivate, menuFor }) {
-  const openSet = new Set(storageGet(OPEN_KEY, ['servers']));
-  let connections = [];
-  const statuses = new Map();
-  const data = new Map(); // server → {whoami, schema, backups, retention, loading, error}
+/** Which nodes a filter keeps, and which of them have to be open for it. */
+function applyFilter(text) {
+  const hits = new Set();
+  const kept = new Set(['servers']);
+  const opened = new Set();
+  for (const { node, above } of walk(rootNode())) {
+    const hit = node.kind !== 'placeholder' && node.kind !== 'servers' && node.label.toLowerCase().includes(text);
+    if (hit) { hits.add(node.id); for (const id of above) { kept.add(id); opened.add(id); } }
+    if (hit || above.some(id => hits.has(id))) kept.add(node.id);
+  }
+  return { kept, opened, none: !hits.size };
+}
+
+export function createTree() {
+  const last = storageGet(OPEN_KEY, null);
+  const open = new Set(Array.isArray(last) ? last : ['servers']);
+  const host = h('div', { class: 'tree', id: 'tree', role: 'tree', 'aria-label': 'Object Explorer' });
+  const scroller = h('div', { class: 'explorer-scroll' }, host);
+  const panel = createFilterPanel({ apply: text => setFilter(text), closed: () => focusSelected() });
+  const el = h('div', { class: 'explorer', dataset: { scope: 'explorer' } }, panel.el, scroller);
   let selectedId = null;
-  let nodesById = new Map();
-  let order = [];
+  let wanted = null;          // selected last time, and not loaded yet
+  let rows = [];              // [{ node, el, level }], from top to bottom
+  let byId = new Map();
+  let byEl = new WeakMap();
+  let filter = null;          // { text, toggled: ids opened or closed by hand, kept, opened, none }
+  let hovered = null;
 
-  const save = () => storageSet(OPEN_KEY, [...openSet].slice(0, 500));
+  const saveOpen = () => storageSet(OPEN_KEY, [...open].slice(0, MAX_OPEN));
+  const nodeOf = id => (byId.get(id) || {}).node || null;
+  const isOpen = id => (filter ? filter.opened.has(id) !== filter.toggled.has(id) : open.has(id));
 
-  // -------------------------------------------------------------------------
-  // Model
+  // ---------------------------------------------------------------------------
+  // Drawing
 
-  function serverData(name) {
-    if (!data.has(name)) data.set(name, { loading: false, loaded: false });
-    return data.get(name);
+  function mark(node) {
+    const p = node.kind === 'server' ? problemOf(node.server) : null;
+    return p && h('span', { class: ['tree-status', p.cls], role: 'img', 'aria-label': p.text, 'data-tip': p.text }, icon('warning', { size: 15 }));
   }
 
-  async function load(name, force = false) {
-    const d = serverData(name);
-    if (d.loading || (d.loaded && !force)) return;
-    d.loading = true;
-    render();
-    const srv = server(name);
-    const settle = p => p.then(v => ({ ok: true, v }), e => ({ ok: false, e }));
-    const [who, schema, backups, retention] = await Promise.all([
-      settle(srv.whoami()), settle(srv.schema()), settle(srv.admin('backup')), settle(srv.retention()),
-    ]);
-    Object.assign(d, { loading: false, loaded: true, who, schema, backups, retention });
-    render();
-    if (selectedId && nodesById.has(selectedId)) onSelect(nodesById.get(selectedId));
+  function toggleMark(node, isOpened) {
+    const busy = node.kind === 'server' && servers.isLoading(node.server);
+    return h('span', { class: 'tree-toggle', 'aria-hidden': 'true' }, busy ? spinner() : icon(isOpened ? 'caret-down' : 'caret-right', { size: 14 }));
   }
 
-  function statusDot(name) {
-    const s = statuses.get(name);
-    let kind = '', label = 'status unknown';
-    if (s) {
-      if (!s.reachable) { kind = 'bad'; label = 'unreachable'; }
-      else if (s.ready && s.state !== 'DEGRADED') { kind = 'ok'; label = `ready${s.state ? ` (${s.state})` : ''}`; }
-      else { kind = 'warn'; label = s.state ? `not ready (${s.state})` : 'not ready'; }
-    }
-    return h('span', { class: ['dot', kind], role: 'img', 'aria-label': label, title: label });
-  }
-
-  function tableNodes(srvName, base, t) {
-    const id = `${base}/t:${t.name}`;
-    const cols = t.columns || [];
-    const keys = t.attribute_keys || [];
-    const attrs = keys.filter(k => k.scope === 'attributes');
-    const res = keys.filter(k => k.scope !== 'attributes');
-    const keyNode = (scope, k) => ({
-      id: `${id}/key:${scope}:${k.key}`, kind: 'attribute', icon: 'attribute', server: srvName, table: t.name,
-      label: `${scope}['${k.key}']`, extra: `${k.rows.toLocaleString()} rows`, data: { ...k, scope },
-    });
-    const children = [
-      { id: `${id}/cols`, kind: 'columns', icon: 'folder', server: srvName, table: t.name, label: `Columns (${cols.length})`,
-        children: () => cols.map(c => ({ id: `${id}/col:${c.name}`, kind: 'column', icon: 'column', server: srvName, table: t.name, label: c.name, extra: c.type, data: { ...c, doc: COLUMN_DOCS[c.name] } })) },
-    ];
-    if (t.enabled !== false) {
-      children.push({ id: `${id}/attrs`, kind: 'attributes', icon: 'folder', server: srvName, table: t.name,
-        label: `Attribute keys (${attrs.length}${t.attribute_keys_truncated ? '+' : ''})`, data: { scope: 'attributes', keys: attrs },
-        children: () => attrs.slice(0, MAX_KEYS_SHOWN).map(k => keyNode('attributes', k)) });
-      children.push({ id: `${id}/rattrs`, kind: 'attributes', icon: 'folder', server: srvName, table: t.name,
-        label: `Resource attribute keys (${res.length})`, data: { scope: 'resource_attributes', keys: res },
-        children: () => res.slice(0, MAX_KEYS_SHOWN).map(k => keyNode('resource_attributes', k)) });
-    }
-    return {
-      id, kind: 'table', icon: t.name.startsWith('system.') ? 'systable' : 'table', server: srvName, table: t.name,
-      label: t.name, extra: t.enabled === false ? 'disabled' : null, data: t, children: () => children,
-    };
-  }
-
-  function serverChildren(c) {
-    const d = serverData(c.name);
-    const base = `srv:${c.name}`;
-    if (d.loading && !d.loaded) return [{ id: `${base}/loading`, kind: 'placeholder', label: 'Loading…' }];
-    const tables = d.schema && d.schema.ok ? d.schema.v.tables || [] : [];
-    const out = [
-      { id: `${base}/dbs`, kind: 'databases', icon: 'folder', server: c.name, label: 'Databases (1)', children: () => [
-        { id: `${base}/db`, kind: 'database', icon: 'database', server: c.name, label: 'default', children: () => [
-          d.schema && !d.schema.ok
-            ? { id: `${base}/db/tables`, kind: 'tables', icon: 'folder', server: c.name, label: 'Tables', error: d.schema.e, children: () => [{ id: `${base}/db/tables/err`, kind: 'placeholder', label: `Unavailable: ${d.schema.e.message}` }] }
-            : { id: `${base}/db/tables`, kind: 'tables', icon: 'folder', server: c.name, label: `Tables (${tables.length})`, data: tables, children: () => tables.map(t => tableNodes(c.name, `${base}/db`, t)) },
-        ] },
-      ] },
-    ];
-    if (d.who && d.who.ok) {
-      const w = d.who.v;
-      out.push({ id: `${base}/roles`, kind: 'roles', icon: 'folder', server: c.name, label: 'Login Roles (1)', children: () => [
-        { id: `${base}/role`, kind: 'role', icon: 'role', server: c.name, label: w.tenant, extra: `token ${w.token_id}`, data: w },
-      ] });
-    }
-    out.push({ id: `${base}/retention`, kind: 'retention', icon: 'clock', server: c.name, label: 'Retention', data: d.retention });
-    if (d.backups && d.backups.ok) {
-      const list = d.backups.v.backups || [];
-      out.push({ id: `${base}/backups`, kind: 'backups', icon: 'folder', server: c.name, label: `Backups (${list.length})`, data: d.backups.v,
-        children: () => list.map(b => ({ id: `${base}/backup:${b.name}`, kind: 'backup', icon: 'archive', server: c.name, label: b.name, data: b })) });
-    } else {
-      out.push({ id: `${base}/backups`, kind: 'backups', icon: 'archive', server: c.name, label: 'Backups', data: d.backups });
-    }
-    out.push({ id: `${base}/qlog`, kind: 'querylog', icon: 'log', server: c.name, label: 'Query Log' });
-    out.push({ id: `${base}/admin`, kind: 'admin', icon: 'gear', server: c.name, label: 'Administration' });
-    return out;
-  }
-
-  function roots() {
-    return [{
-      id: 'servers', kind: 'servers', icon: 'servers', label: `Servers (${connections.length})`,
-      children: () => connections.length
-        ? connections.map(c => ({ id: `srv:${c.name}`, kind: 'server', icon: 'server', server: c.name, label: c.name, data: c, dot: true, children: () => serverChildren(c) }))
-        : [{ id: 'servers/none', kind: 'placeholder', label: 'No servers. Use Object › Register › Server…' }],
-    }];
-  }
-
-  // -------------------------------------------------------------------------
-  // View
-
-  function row(n, level) {
-    const expandable = Boolean(n.children);
-    const expanded = expandable && openSet.has(n.id);
-    const selected = n.id === selectedId;
-    const el = h('div', {
-      class: ['tree-row', selected ? 'selected' : '', n.kind === 'placeholder' ? 'placeholder' : ''],
-      role: 'treeitem',
-      'aria-level': level,
-      'aria-expanded': expandable ? String(expanded) : null,
-      'aria-selected': String(selected),
-      tabindex: selected || (!selectedId && n.id === 'servers') ? 0 : -1,
-      title: n.data && n.data.doc ? n.data.doc : (n.data && n.data.url) || null,
+  function drawRow(node, level) {
+    const opened = Boolean(node.children) && isOpen(node.id);
+    const row = h('div', {
+      class: ['tree-row', node.kind === 'placeholder' ? 'placeholder' : ''], role: 'treeitem', 'aria-level': level, tabindex: -1,
+      'aria-expanded': node.children ? String(opened) : null, 'aria-selected': 'false', draggable: DRAGGABLE.includes(node.kind) ? 'true' : null,
     },
-    h('span', { class: 'indent', dataset: { level: String(Math.min(level, 12)) } }),
-    h('span', { class: 'twisty', 'aria-hidden': 'true' }, expandable ? icon('caret', { cls: expanded ? 'open' : '' }) : null),
-    n.icon ? icon(n.icon) : null,
-    h('span', { class: 'label' }, n.label),
-    n.extra ? h('span', { class: 'extra' }, n.extra) : null,
-    n.dot ? statusDot(n.server) : null);
-    el.addEventListener('click', e => {
-      if (e.target.closest('.twisty') && expandable) toggle(n);
-      select(n.id);
-    });
-    el.addEventListener('dblclick', () => {
-      if (expandable) toggle(n); else onActivate(n);
-    });
-    el.addEventListener('contextmenu', e => {
-      e.preventDefault();
-      select(n.id);
-      showMenu(n, { x: e.clientX, y: e.clientY });
-    });
-    return el;
+    node.children ? toggleMark(node, opened) : null,
+    h('span', { class: 'tree-label' }, node.icon ? icon(node.icon, { size: 18 }) : null, h('span', { class: 'tree-name' }, markOrder(node.label)),
+      node.count === undefined ? null : h('span', {}, ` (${node.count})`), node.extra ? h('span', { class: 'tree-extra' }, ` ${node.extra}`) : null, mark(node)));
+    row.style.setProperty('--indent', `${(level - 1) * INDENT}px`);
+    return row;
   }
 
-  function toggle(n, open) {
-    const now = openSet.has(n.id);
-    const want = open === undefined ? !now : open;
-    if (want === now) return;
-    if (want) {
-      openSet.add(n.id);
-      if (n.kind === 'server') load(n.server);
-    } else {
-      openSet.delete(n.id);
-    }
-    save();
-    render();
+  function collect(node, level) {
+    const row = { node, level, el: drawRow(node, level) };
+    rows.push(row);
+    byId.set(node.id, row);
+    byEl.set(row.el, row);
+    if (!node.children || !isOpen(node.id)) return;
+    for (const c of childrenOf(node)) if (!filter || filter.kept.has(c.id)) collect(c, level + 1);
   }
 
-  function showMenu(n, at) {
-    const items = menuFor(n);
-    if (!items || !items.length) return;
-    const rowEl = host.querySelector('.tree-row.selected');
-    openMenuAt(items, at || { anchor: rowEl, onClose: () => rowEl && rowEl.focus() });
-  }
-
-  function walkInto(nodes, level, out) {
-    for (const n of nodes) {
-      nodesById.set(n.id, n);
-      order.push(n.id);
-      out.push(row(n, level));
-      if (n.children && openSet.has(n.id)) {
-        const kids = n.children();
-        for (const k of kids) k.parentId = n.id;
-        const group = h('div', { role: 'group' });
-        const sub = [];
-        walkInto(kids, level + 1, sub);
-        group.append(...sub);
-        out.push(group);
-      }
-    }
-  }
-
-  function render() {
+  function draw() {
     const hadFocus = host.contains(document.activeElement);
-    nodesById = new Map();
-    order = [];
-    const out = [];
-    walkInto(roots(), 1, out);
-    if (selectedId && !nodesById.has(selectedId)) selectedId = null;
-    replace(host, out);
-    host.setAttribute('role', 'tree');
-    host.setAttribute('aria-label', 'Object Explorer');
+    if (filter) Object.assign(filter, applyFilter(filter.text));
+    rows = [];
+    byId = new Map();
+    byEl = new WeakMap();
+    collect(rootNode(), 1);
+    if (filter && filter.none) rows.push({ level: 2, node: { id: 'none', kind: 'placeholder' }, el: drawRow({ kind: 'placeholder', label: 'No objects match the filter.' }, 2) });
+    host.replaceChildren(...rows.map(r => r.el));
+    const lost = selectedId && !byId.has(selectedId);
+    if (lost) selectedId = nearestTo(selectedId);
+    paintSelected(true);
     if (hadFocus) focusSelected();
+    if (lost) selection.set(nodeOf(selectedId));
+    if (wanted && byId.has(wanted)) select(wanted, { focus: false });
   }
 
-  function focusSelected() {
-    const el = host.querySelector('.tree-row.selected') || host.querySelector('.tree-row');
-    if (el) el.focus();
+  /** The node to select when the selected one is gone: what held it. */
+  function nearestTo(id) {
+    while (id && !byId.has(id)) id = id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : null;
+    return id || 'servers';
   }
+
+  function paintSelected(yes) {
+    const row = byId.get(selectedId);
+    if (row) row.el.setAttribute('aria-selected', String(yes));
+    (row || rows[0]).el.tabIndex = yes ? 0 : -1;
+  }
+
+  const focusSelected = () => (byId.get(selectedId) || rows[0]).el.focus({ preventScroll: true });
+
+  // ---------------------------------------------------------------------------
+  // Acting
 
   function select(id, { focus = true } = {}) {
-    if (!nodesById.has(id)) return;
+    const row = byId.get(id);
+    if (!row || row.node.kind === 'placeholder') return;
+    wanted = null;
     const changed = id !== selectedId;
+    paintSelected(false);
     selectedId = id;
-    render();
+    paintSelected(true);
     if (focus) focusSelected();
-    if (changed) onSelect(nodesById.get(id));
+    row.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (!changed) return;
+    storageSet(SELECTED_KEY, id);
+    selection.set(row.node);
   }
 
-  host.addEventListener('keydown', e => {
-    if (!selectedId && order.length) { selectedId = order[0]; }
-    const n = nodesById.get(selectedId);
-    if (!n) return;
-    const i = order.indexOf(n.id);
-    const visible = order.filter(id => {
-      // Visible: every ancestor open.
-      let p = nodesById.get(id).parentId;
-      while (p) { if (!openSet.has(p)) return false; p = nodesById.get(p).parentId; }
-      return true;
-    });
-    const vi = visible.indexOf(n.id);
-    switch (e.key) {
-      case 'ArrowDown': e.preventDefault(); if (visible[vi + 1]) select(visible[vi + 1]); break;
-      case 'ArrowUp': e.preventDefault(); if (visible[vi - 1]) select(visible[vi - 1]); break;
-      case 'Home': e.preventDefault(); select(visible[0]); break;
-      case 'End': e.preventDefault(); select(visible[visible.length - 1]); break;
-      case 'ArrowRight':
-        e.preventDefault();
-        if (n.children && !openSet.has(n.id)) toggle(n, true);
-        else if (n.children && order[i + 1]) select(order[i + 1]);
-        break;
-      case 'ArrowLeft':
-        e.preventDefault();
-        if (n.children && openSet.has(n.id)) toggle(n, false);
-        else if (n.parentId) select(n.parentId);
-        break;
-      case 'Enter':
-        e.preventDefault();
-        if (n.children) toggle(n); else onActivate(n);
-        break;
-      case 'ContextMenu':
-        e.preventDefault(); showMenu(n); break;
-      case 'F10':
-        if (e.shiftKey) { e.preventDefault(); showMenu(n); }
-        break;
-      default:
+  function setOpen(node, yes) {
+    if (yes === isOpen(node.id)) return;
+    flip(node.id);
+    draw();
+    if (yes && node.kind === 'server') servers.connect(node.server);
+  }
+
+  /** What is opened or closed under a filter is forgotten with the filter. */
+  function flip(id) {
+    const set = filter ? filter.toggled : open;
+    if (!set.delete(id)) set.add(id);
+    if (!filter) saveOpen();
+  }
+
+  /** Expands or collapses; an only child is expanded and selected with it. */
+  function toggle(node) {
+    const yes = !isOpen(node.id);
+    setOpen(node, yes);
+    if (!yes || !prefs.get('explorer.autoExpand')) return;
+    const kids = childrenOf(node);
+    if (kids.length !== 1 || !kids[0].children || !byId.has(kids[0].id)) return;
+    select(kids[0].id);
+    if (!isOpen(kids[0].id)) toggle(kids[0]);
+  }
+
+  const activate = node => (node.children ? toggle(node) : openLeaf(node));
+
+  /** Closes a node and everything below it; a closed one closes its parent. */
+  function collapse(node) {
+    const top = node.children && isOpen(node.id) ? node : nodeOf(node.parentId);
+    if (!top) return;
+    for (const { node: n } of walk(top)) if (n.children && isOpen(n.id)) flip(n.id);
+    draw();
+    select(top.id);
+  }
+
+  function showMenu(at) {
+    const row = byId.get(selectedId);
+    if (!row) return;
+    const r = row.el.getBoundingClientRect();
+    openMenu(contextItems(row.node), { ...(at || { x: Math.max(r.left, scroller.getBoundingClientRect().left) + 40, y: r.bottom - 3 }), returnFocus: row.el });
+  }
+
+  /** Where a key moves the selection to, or null. */
+  function target(key, i) {
+    const { node, level } = rows[i];
+    switch (key) {
+      case 'ArrowDown': return rows[i + 1];
+      case 'ArrowUp': return rows[i - 1];
+      case 'Home': return rows[0];
+      case 'End': return rows[rows.length - 1];
+      case 'ArrowRight': return rows[i + 1] && rows[i + 1].level > level ? rows[i + 1] : null;
+      case 'ArrowLeft': return byId.get(node.parentId);
+      default: return null;
     }
+  }
+
+  function onKey(e) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const i = Math.max(0, rows.findIndex(r => r.node.id === selectedId));
+    const { node } = rows[i];
+    const opened = Boolean(node.children) && isOpen(node.id);
+    if (e.key === 'Enter' || e.key === ' ') activate(node);
+    else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) showMenu();
+    else if (e.key === 'ArrowLeft' && e.shiftKey) collapse(node);
+    else if (e.key === 'ArrowRight' && node.children && !opened) toggle(node);
+    else if (e.key === 'ArrowLeft' && opened) setOpen(node, false);
+    else if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) { const t = target(e.key, i); if (t) select(t.node.id); }
+    else return;
+    e.preventDefault();
+  }
+
+  function hover(row) {
+    if (row === hovered) return;
+    hovered = row;
+    const node = row && row.node.kind !== 'placeholder' ? row.node : null;
+    // A name that does not fit can also be read without scrolling sideways.
+    if (row) nameInTitle(row.el, row.el.querySelector('.tree-label'));
+    emit('hover', node);
+  }
+
+  function nameInTitle(el, label) {
+    const cut = label.getBoundingClientRect().right > scroller.getBoundingClientRect().right;
+    if (cut) el.title = label.textContent; else el.removeAttribute('title');
+  }
+
+  const rowAt = e => byEl.get(e.target instanceof Element ? e.target.closest('.tree-row') : null) || null;
+  const onToggle = e => Boolean(e.target.closest('.tree-toggle'));
+
+  host.addEventListener('keydown', onKey);
+  host.addEventListener('click', e => { const r = rowAt(e); if (!r) return; select(r.node.id); if (onToggle(e)) toggle(r.node); });
+  host.addEventListener('dblclick', e => { const r = rowAt(e); if (r && !onToggle(e) && r.node.kind !== 'placeholder') activate(r.node); });
+  host.addEventListener('contextmenu', e => {
+    const r = rowAt(e);
+    if (!r) return;
+    e.preventDefault();
+    select(r.node.id);
+    if (r.node.kind !== 'placeholder') showMenu(e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null);
+  });
+  host.addEventListener('pointerover', e => hover(rowAt(e)));
+  host.addEventListener('pointerleave', () => hover(null));
+  host.addEventListener('dragstart', e => {
+    const r = rowAt(e);
+    if (!r) return;
+    e.dataTransfer.setData('text/plain', r.node.label);
+    e.dataTransfer.effectAllowed = 'copy';
   });
 
-  render();
+  // ---------------------------------------------------------------------------
+  // Following the stores
 
-  return {
-    setConnections(list) {
-      connections = list;
-      for (const name of [...statuses.keys()]) if (!list.some(c => c.name === name)) { statuses.delete(name); data.delete(name); }
-      render();
-      for (const c of list) if (openSet.has(`srv:${c.name}`)) load(c.name);
-    },
-    setStatus(name, s) {
-      statuses.set(name, s);
-      render();
-    },
-    expandServer(name) {
-      openSet.add('servers');
-      openSet.add(`srv:${name}`);
-      save();
-      load(name);
-      render();
-    },
-    refresh(name) {
-      if (name) load(name, true);
-      else for (const c of connections) if (data.has(c.name)) load(c.name, true);
-    },
-    select(id) { select(id); },
-    selected: () => (selectedId ? nodesById.get(selectedId) : null),
-    serverData: name => serverData(name),
-    showMenu: () => { const n = selectedId && nodesById.get(selectedId); if (n) showMenu(n); },
+  const reselect = () => { const n = nodeOf(selectedId); if (n) selection.set(n); };
+  const problems = new Map();
+  const offs = [
+    on('connections', list => {
+      draw();
+      for (const c of list) if (open.has(`srv:${c.name}`)) servers.connect(c.name);
+      reselect();
+    }),
+    on('server', ({ name }) => {
+      draw();
+      // Panels need the new data of the selected object, not the loading state.
+      const n = nodeOf(selectedId);
+      if (n && n.server === name && !servers.isLoading(name)) reselect();
+    }),
+    on('status', ({ name }) => {
+      const p = (problemOf(name) || {}).text;
+      if (p !== problems.get(name)) { problems.set(name, p); draw(); }
+    }),
+    on('disconnect', ({ name }) => { open.delete(`srv:${name}`); saveOpen(); }),
+    prefs.subscribe('explorer.', draw),
+  ];
+
+  function setFilter(text) {
+    const q = text.trim().toLowerCase();
+    filter = q ? { text: q, toggled: new Set() } : null;
+    el.classList.toggle('filtered', Boolean(filter));
+    if (filter) host.setAttribute('aria-description', `Filtered by "${text.trim()}"`); else host.removeAttribute('aria-description');
+    draw();
+  }
+
+  function endFilter() {
+    panel.reset();
+    setFilter('');
+  }
+
+  const api = {
+    el, select, setFilter,
     focus: focusSelected,
+    toggleFilterPanel: () => panel.toggle(),
+    expandServer(name) {
+      const id = `srv:${name}`;
+      if (filter && !byId.has(id)) endFilter();
+      if (!isOpen('servers')) flip('servers');
+      if (!isOpen(id)) flip(id);
+      draw();
+      return servers.connect(name);
+    },
+    reveal(id, above) {
+      if (filter) endFilter();
+      for (const a of above) open.add(a);
+      saveOpen();
+      draw();
+      select(id, { focus: false });
+      const row = byId.get(id);
+      if (row) row.el.scrollIntoView({ block: 'center', inline: 'nearest' });
+      return Boolean(row);
+    },
+    restore() {
+      const id = storageGet(SELECTED_KEY, null);
+      const c = typeof id === 'string' && servers.list().find(x => `${id}/`.startsWith(`srv:${x.name}/`));
+      if (!c || !open.has('servers')) return false;
+      select(`srv:${c.name}`, { focus: false });
+      wanted = byId.has(id) ? null : id;
+      if (!wanted) select(id, { focus: false });
+      return true;
+    },
+    dispose() { for (const off of offs) off(); },
   };
+  draw();
+  return api;
 }

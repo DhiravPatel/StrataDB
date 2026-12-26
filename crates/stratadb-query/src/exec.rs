@@ -8,15 +8,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use stratadb_common::codec::Encoder;
 use stratadb_common::memory::{Accountant, MemoryTracker, DEFAULT_BATCH_BYTES};
 use stratadb_common::{Error, ErrorKind, Result, TenantId};
 use stratadb_schema::column::{ColumnData, ColumnId, RawValues, Scope, StrColumn};
+use stratadb_schema::text::TextColumn;
 use stratadb_schema::{Severity, Value};
-use stratadb_storage::scan::{ColumnRequest, Pruned, ScanSource};
+use stratadb_storage::scan::{ColumnRequest, Pruned, ReadHint, ScanSource};
 use stratadb_storage::Snapshot;
 
 use crate::args::ArgRef;
@@ -24,6 +25,8 @@ use crate::ast::{AggFunc, CmpOp, ColumnRef, ExplainMode, Expr, Table};
 use crate::eval::{self, Datum, Truth};
 use crate::page::{self, Cursor};
 use crate::plan::{OutputSource, Plan, SortSource};
+
+mod late;
 
 /// Per-query resource budget and switches. Defaults are conservative.
 #[derive(Debug, Clone)]
@@ -112,6 +115,13 @@ pub struct QueryOptions {
     /// charged to the query and skipped when it does not fit. Never changes
     /// results.
     pub enable_group_presize: bool,
+    /// Read the columns that decide which rows a query keeps (the filter's,
+    /// then the first sort key of `ORDER BY ... LIMIT k`) before the others,
+    /// and the others only for the rows kept. Never changes results.
+    pub enable_late_materialization: bool,
+    /// Read string-valued bodies and attribute keys as spans of the decoded
+    /// chunk instead of one owned value per row. Never changes results.
+    pub enable_text_columns: bool,
     pub parse_limits: crate::parser::ParseLimits,
     /// Worker threads for scanning segments (sorted and aggregate queries;
     /// spec §13.5). 1 = sequential. Results are merged in segment order, so
@@ -156,6 +166,8 @@ impl Default for QueryOptions {
             enable_filter_priors: true,
             enable_arg_refs: true,
             enable_group_presize: true,
+            enable_late_materialization: true,
+            enable_text_columns: true,
             parse_limits: Default::default(),
             // Effective CPUs: cgroup quota and cpuset applied
             // (STRATA-SYS-02-028).
@@ -312,6 +324,10 @@ pub struct QueryStats {
     /// Groups the aggregation tables were sized for before the scan, summed
     /// over the query's tables (ADR-0055); 0 when none was presized.
     pub groups_presized: u64,
+    /// Rows read in full by late materialization: of the rows its sources
+    /// hold, those left after the filter and the top-k test. 0 when every
+    /// source was read in one go.
+    pub rows_materialized: u64,
 }
 
 impl QueryStats {
@@ -576,7 +592,7 @@ pub fn execute_prepared<C: Catalog + ?Sized>(
             let identity = snapshot.identity();
             if let Some(hit) = cache.get(&key, &identity, ttl) {
                 if hit.rows.len() > opts.max_result_rows {
-                    return Err(Error::resource_exhausted(format!(
+                    return Err(Error::limit_exceeded(format!(
                         "result has more than {} rows; add a LIMIT or paginate",
                         opts.max_result_rows
                     )));
@@ -615,7 +631,7 @@ pub fn execute_prepared<C: Catalog + ?Sized>(
         .saturating_sub(res.output.stats.cpu_lent);
     let total = res.rows.len() + res.output.stats.rows_streamed as usize;
     if res.output.explain.is_none() && total > opts.max_result_rows {
-        return Err(Error::resource_exhausted(format!(
+        return Err(Error::limit_exceeded(format!(
             "result has more than {} rows; add a LIMIT or paginate",
             opts.max_result_rows
         )));
@@ -698,7 +714,7 @@ pub fn execute_page_prepared<C: Catalog + ?Sized>(
         return Err(Error::invalid_input("page_size must be at least 1"));
     }
     if req.page_size > opts.max_result_rows {
-        return Err(Error::resource_exhausted(format!(
+        return Err(Error::limit_exceeded(format!(
             "page_size {} exceeds the result row limit {}",
             req.page_size, opts.max_result_rows
         )));
@@ -900,12 +916,60 @@ struct RunResult {
 pub(crate) struct Batch<'a> {
     pub(crate) len: usize,
     pub(crate) tenant: &'a TenantId,
-    pub(crate) cols: HashMap<ColumnId, ColumnData>,
+    pub(crate) cols: ById<ColumnData>,
     /// Shredded attribute columns read instead of whole maps (RFC-0002).
     pub(crate) shredded: ByScope<Vec<Datum>>,
     /// Shredded attribute columns kept encoded (keys used only as group
     /// keys, `Plan::raw_group_attr_keys`).
     pub(crate) raw: ByScope<RawValues>,
+    /// Columns held as text instead of in `cols` and `shredded`.
+    pub(crate) text: TextCols,
+}
+
+/// Columns by id. An array, since evaluating a row looks columns up.
+#[derive(Debug)]
+pub(crate) struct ById<V>([Option<V>; ColumnId::ALL.len() + 1]);
+
+impl<V> Default for ById<V> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| None))
+    }
+}
+
+impl<V> ById<V> {
+    #[inline]
+    pub(crate) fn get(&self, id: ColumnId) -> Option<&V> {
+        self.0.get(id as usize)?.as_ref()
+    }
+
+    fn take(&mut self, id: ColumnId) -> Option<V> {
+        self.0.get_mut(id as usize)?.take()
+    }
+}
+
+impl<V> Extend<(ColumnId, V)> for ById<V> {
+    fn extend<I: IntoIterator<Item = (ColumnId, V)>>(&mut self, columns: I) {
+        for (id, v) in columns {
+            if let Some(slot) = self.0.get_mut(id as usize) {
+                *slot = Some(v);
+            }
+        }
+    }
+}
+
+impl<V> FromIterator<(ColumnId, V)> for ById<V> {
+    fn from_iter<I: IntoIterator<Item = (ColumnId, V)>>(columns: I) -> Self {
+        let mut out = Self::default();
+        out.extend(columns);
+        out
+    }
+}
+
+/// Columns and attribute keys whose values are all strings.
+#[derive(Debug, Default)]
+pub(crate) struct TextCols {
+    pub(crate) cols: ById<TextColumn>,
+    pub(crate) keys: ByScope<TextColumn>,
 }
 
 /// Per-key attribute columns of a batch, looked up by `(scope, &str)`
@@ -928,13 +992,11 @@ impl<V> Default for ByScope<V> {
 }
 
 impl<V> ByScope<V> {
-    /// Moves the entries (no value copies).
-    pub(crate) fn from_map(m: HashMap<(Scope, String), V>) -> Self {
-        let mut out = Self::default();
+    /// Moves the entries in (no value copies).
+    fn extend(&mut self, m: HashMap<(Scope, String), V>) {
         for ((scope, key), v) in m {
-            out.insert(scope, key, v);
+            self.insert(scope, key, v);
         }
-        out
     }
 
     pub(crate) fn insert(&mut self, scope: Scope, key: String, v: V) {
@@ -956,20 +1018,112 @@ impl<V> ByScope<V> {
     }
 }
 
+/// The severity names as group keys, by code: exactly what evaluating the
+/// column per row would encode. Encoded once, not per source: a memtable
+/// source can be a few hundred rows.
+static SEVERITY_KEYS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
+    (0..=255u8)
+        .map(|c| {
+            let name = Severity::from_u8(c).unwrap_or_default().as_str();
+            let mut e = Encoder::new();
+            stratadb_schema::codec::encode_string_value(&mut e, name);
+            e.into_inner()
+        })
+        .collect()
+});
+
 /// Where one group key's values come from in a batch — resolved once per
 /// batch, so per-row encoding does no map lookups or key clones.
 enum KeySrc<'b> {
     Strs(&'b StrColumn),
+    Text(&'b TextColumn),
     /// A dictionary-encoded string column: each distinct value's key
     /// encoding computed once (index = code; 0 = missing).
     Dict(Vec<Vec<u8>>, &'b [u32]),
     /// A one-byte code column (severity): key encoding per code value.
-    Byte(Box<[Vec<u8>]>, &'b [u8]),
+    Byte(&'b [Vec<u8>], &'b [u8]),
+    /// `time_bucket(width, column)`: the rows' distinct buckets.
+    Bucket(TimeBuckets),
     Values(&'b [Datum]),
     /// Already encoded: copied verbatim (no decode, no allocation).
     Raw(&'b RawValues),
     Map(&'b [BTreeMap<String, Value>], &'b str),
     Eval(&'b Expr),
+}
+
+/// The time buckets of a batch's rows as codes (index = code).
+struct TimeBuckets {
+    encoded: Vec<Vec<u8>>,
+    codes: Vec<u32>,
+}
+
+/// Most distinct buckets of a batch that are coded; with more, the bucket is
+/// evaluated per row.
+const MAX_BUCKET_CODES: usize = 4096;
+
+/// Beyond [`MIN_BUCKET_CODES`] buckets, coding goes on only while this many
+/// rows share a bucket on average: a code costs more than it saves when few
+/// rows use it.
+const ROWS_PER_BUCKET: usize = 4;
+const MIN_BUCKET_CODES: usize = 64;
+
+impl TimeBuckets {
+    /// Bytes [`TimeBuckets::of`] allocates per row of the batch.
+    const ROW_BYTES: usize = std::mem::size_of::<u32>();
+
+    /// The bucket of each of `times`' rows, or of those in `kept` (the
+    /// others have code 0). Rows are nearly in time order, so most are in
+    /// the bucket of the row before.
+    fn of(times: &[i64], width: i64, kept: Option<&[u32]>) -> Option<Self> {
+        let mut out = Self {
+            encoded: Vec::new(),
+            codes: vec![0; times.len()],
+        };
+        let mut known: HashMap<i64, u32> = HashMap::new();
+        let mut last: Option<(i64, u32)> = None;
+        // `seen`: rows coded before this one.
+        let mut code = |seen: usize, t: i64| {
+            if let Some((start, code)) = last {
+                if t >= start && (t.wrapping_sub(start) as u64) < width as u64 {
+                    return Some(code);
+                }
+            }
+            // Overflow (a time next to `i64::MIN`): evaluated per row.
+            let start = t.div_euclid(width).checked_mul(width)?;
+            let code = match known.get(&start) {
+                Some(c) => *c,
+                None => {
+                    let n = out.encoded.len();
+                    if n == MAX_BUCKET_CODES || n >= MIN_BUCKET_CODES && n * ROWS_PER_BUCKET > seen
+                    {
+                        return None;
+                    }
+                    let mut e = Encoder::new();
+                    stratadb_schema::codec::encode_value(&mut e, &Value::Timestamp(start));
+                    let c = n as u32;
+                    out.encoded.push(e.into_inner());
+                    known.insert(start, c);
+                    c
+                }
+            };
+            last = Some((start, code));
+            Some(code)
+        };
+        match kept {
+            Some(kept) => {
+                for (seen, i) in kept.iter().enumerate() {
+                    let i = *i as usize;
+                    out.codes[i] = code(seen, times[i])?;
+                }
+            }
+            None => {
+                for (seen, (c, t)) in out.codes.iter_mut().zip(times).enumerate() {
+                    *c = code(seen, *t)?;
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 /// Estimated heap of one aggregate state beyond its inline size (a min/max
@@ -986,6 +1140,7 @@ impl KeySrc<'_> {
         match self {
             KeySrc::Dict(encoded, _) => Some(encoded.len()),
             KeySrc::Byte(encoded, _) => Some(encoded.len()),
+            KeySrc::Bucket(b) => Some(b.encoded.len()),
             _ => None,
         }
     }
@@ -995,6 +1150,7 @@ impl KeySrc<'_> {
         match self {
             KeySrc::Dict(_, codes) => codes[i] as usize,
             KeySrc::Byte(_, codes) => usize::from(codes[i]),
+            KeySrc::Bucket(b) => b.codes[i] as usize,
             _ => usize::MAX,
         }
     }
@@ -1009,7 +1165,12 @@ impl KeySrc<'_> {
         match self {
             KeySrc::Dict(encoded, codes) => enc.put_raw(&encoded[codes[i] as usize]),
             KeySrc::Byte(encoded, codes) => enc.put_raw(&encoded[codes[i] as usize]),
+            KeySrc::Bucket(b) => enc.put_raw(&b.encoded[b.codes[i] as usize]),
             KeySrc::Strs(v) => match v.get(i) {
+                Some(s) => encode_string_value(enc, s),
+                None => enc.put_u8(eval::MISSING_KEY_TAG),
+            },
+            KeySrc::Text(v) => match v.get(i) {
                 Some(s) => encode_string_value(enc, s),
                 None => enc.put_u8(eval::MISSING_KEY_TAG),
             },
@@ -1032,10 +1193,37 @@ impl KeySrc<'_> {
     }
 }
 
+/// The column and width of `time_bucket` over a time column.
+fn bucketed(e: &Expr) -> Option<(ColumnId, i64)> {
+    let Expr::TimeBucket { width_ns, expr } = e else {
+        return None;
+    };
+    let id = match **expr {
+        Expr::Column(ColumnRef::EventTime) => ColumnId::EventTime,
+        Expr::Column(ColumnRef::IngestTime) => ColumnId::IngestTime,
+        _ => return None,
+    };
+    (*width_ns > 0).then_some((id, *width_ns))
+}
+
+impl<'t> Batch<'t> {
+    /// A batch of `len` rows with no columns yet.
+    fn empty(len: usize, tenant: &'t TenantId) -> Self {
+        Self {
+            len,
+            tenant,
+            cols: ById::default(),
+            shredded: ByScope::default(),
+            raw: ByScope::default(),
+            text: TextCols::default(),
+        }
+    }
+}
+
 impl Batch<'_> {
     pub(crate) fn col(&self, id: ColumnId) -> Result<&ColumnData> {
         self.cols
-            .get(&id)
+            .get(id)
             .ok_or_else(|| Error::internal(format!("column {id:?} not loaded")))
     }
 
@@ -1044,13 +1232,22 @@ impl Batch<'_> {
     /// references are encoded from the batch by reference (no value clone).
     #[cfg(test)]
     pub(crate) fn group_key_into(&self, e: &Expr, i: usize, enc: &mut Encoder) -> Result<()> {
-        self.key_source(e)?.encode(self, i, enc)
+        self.key_source(e, None)?.encode(self, i, enc)
     }
 
-    /// Resolve where the values of group key `e` come from in this batch.
-    fn key_source<'b>(&'b self, e: &'b Expr) -> Result<KeySrc<'b>> {
+    /// Resolve where the values of group key `e` come from in this batch,
+    /// for the rows in `kept` (`None`: all).
+    fn key_source<'b>(&'b self, e: &'b Expr, kept: Option<&[u32]>) -> Result<KeySrc<'b>> {
         let Expr::Column(c) = e else {
-            return Ok(KeySrc::Eval(e));
+            return Ok(match bucketed(e) {
+                Some((id, width)) => match self.col(id)? {
+                    ColumnData::Ints(v) => {
+                        TimeBuckets::of(v, width, kept).map_or(KeySrc::Eval(e), KeySrc::Bucket)
+                    }
+                    _ => return Err(Error::internal("expected int column")),
+                },
+                None => KeySrc::Eval(e),
+            });
         };
         Ok(match c {
             ColumnRef::Service
@@ -1065,6 +1262,9 @@ impl Batch<'_> {
                     ColumnRef::SpanId => ColumnId::SpanId,
                     _ => ColumnId::EventId,
                 };
+                if let Some(t) = self.text.cols.get(id) {
+                    return Ok(KeySrc::Text(t));
+                }
                 match self.col(id)? {
                     ColumnData::Strs(v) => match v.dict() {
                         Some((dict, codes)) => {
@@ -1089,7 +1289,9 @@ impl Batch<'_> {
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
                 };
-                if let Some(col) = self.shredded.get(scope, k) {
+                if let Some(t) = self.text.keys.get(scope, k) {
+                    KeySrc::Text(t)
+                } else if let Some(col) = self.shredded.get(scope, k) {
                     KeySrc::Values(col)
                 } else if let Some(r) = self.raw.get(scope, k) {
                     KeySrc::Raw(r)
@@ -1100,25 +1302,15 @@ impl Batch<'_> {
                     }
                 }
             }
-            ColumnRef::Body => match self.col(ColumnId::Body)? {
-                ColumnData::Values(v) => KeySrc::Values(v),
-                _ => return Err(Error::internal("expected value column")),
+            ColumnRef::Body => match self.text.cols.get(ColumnId::Body) {
+                Some(t) => KeySrc::Text(t),
+                None => match self.col(ColumnId::Body)? {
+                    ColumnData::Values(v) => KeySrc::Values(v),
+                    _ => return Err(Error::internal("expected value column")),
+                },
             },
-            // The severity name, encoded once per code (exactly what
-            // evaluating the column per row would encode).
             ColumnRef::Severity => match self.col(ColumnId::Severity)? {
-                ColumnData::U8s(v) => {
-                    use stratadb_schema::codec::encode_value;
-                    let encoded: Box<[Vec<u8>]> = (0..=255u8)
-                        .map(|c| {
-                            let name = Severity::from_u8(c).unwrap_or_default().as_str();
-                            let mut e = Encoder::new();
-                            encode_value(&mut e, &Value::String(name.to_owned()));
-                            e.into_inner()
-                        })
-                        .collect();
-                    KeySrc::Byte(encoded, v)
-                }
+                ColumnData::U8s(v) => KeySrc::Byte(&SEVERITY_KEYS, v),
                 _ => return Err(Error::internal("expected severity column")),
             },
             // Cheap scalars (no heap) and whole maps: evaluate normally.
@@ -1148,6 +1340,9 @@ impl Batch<'_> {
             }
         };
         let strs = |id| -> Result<ArgRef<'s>> {
+            if let Some(t) = self.text.cols.get(id) {
+                return Ok(t.get(i).map_or(ArgRef::Missing, ArgRef::Str));
+            }
             match self.col(id)? {
                 ColumnData::Strs(v) => Ok(v.get(i).map_or(ArgRef::Missing, ArgRef::Str)),
                 _ => Err(Error::internal("expected string column")),
@@ -1179,9 +1374,12 @@ impl Batch<'_> {
                 ArgRef::Str(Severity::from_u8(sev()?).unwrap_or_default().as_str())
             }
             ColumnRef::SeverityNumber => owned(Value::Int(i64::from(sev()?))),
-            ColumnRef::Body => match self.col(ColumnId::Body)? {
-                ColumnData::Values(v) => v[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
-                _ => return Err(Error::internal("expected value column")),
+            ColumnRef::Body => match self.text.cols.get(ColumnId::Body) {
+                Some(t) => t.get(i).map_or(ArgRef::Missing, ArgRef::Str),
+                None => match self.col(ColumnId::Body)? {
+                    ColumnData::Values(v) => v[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
+                    _ => return Err(Error::internal("expected value column")),
+                },
             },
             ColumnRef::TenantId => ArgRef::Str(self.tenant.as_str()),
             ColumnRef::Attributes => owned(Value::Map(maps(ColumnId::Attributes)?.clone())),
@@ -1194,6 +1392,9 @@ impl Batch<'_> {
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
                 };
+                if let Some(t) = self.text.keys.get(scope, k) {
+                    return Ok(t.get(i).map_or(ArgRef::Missing, ArgRef::Str));
+                }
                 match (self.shredded.get(scope, k), self.raw.get(scope, k)) {
                     (Some(col), _) => col[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
                     (None, Some(r)) => ArgRef::from_datum(r.value(i)?),
@@ -1245,21 +1446,25 @@ pub(crate) fn eval_truth(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Truth> {
                 CmpOp::Ge => o.is_ge(),
             })
         }
-        Expr::And(l, r) => {
-            let a = eval_truth(l, b, i)?;
-            if a == Some(false) {
-                Some(false)
-            } else {
-                eval::and(a, eval_truth(r, b, i)?)
+        Expr::And(v) => {
+            let mut t = Some(true);
+            for x in v {
+                t = eval::and(t, eval_truth(x, b, i)?);
+                if t == Some(false) {
+                    break;
+                }
             }
+            t
         }
-        Expr::Or(l, r) => {
-            let a = eval_truth(l, b, i)?;
-            if a == Some(true) {
-                Some(true)
-            } else {
-                eval::or(a, eval_truth(r, b, i)?)
+        Expr::Or(v) => {
+            let mut t = Some(false);
+            for x in v {
+                t = eval::or(t, eval_truth(x, b, i)?);
+                if t == Some(true) {
+                    break;
+                }
             }
+            t
         }
         Expr::Not(x) => eval::not(eval_truth(x, b, i)?),
         Expr::IsNull { expr, negated } => {
@@ -1385,6 +1590,7 @@ impl AggState {
     /// Fold one argument value in, borrowed or owned: the single definition
     /// of every aggregate's semantics (ADR-0051/0052). Returns the heap
     /// growth in bytes (to account).
+    #[inline]
     fn update_ref(&mut self, a: ArgRef<'_>) -> Result<usize> {
         if !a.present() {
             return Ok(0);
@@ -1623,6 +1829,8 @@ struct Ctx<'a> {
     key_buf: Vec<u8>,
     /// Compiled vectorized filter (`None`: no filter or vectorization off).
     vfilter: Option<crate::vector::Filter>,
+    /// Read sources in stages (`None`: every column at once, with `vfilter`).
+    late: Option<late::Stages>,
     /// Rows to keep after sorting (top-k): the page size + 1 when paginating,
     /// else the query's LIMIT.
     keep: Option<usize>,
@@ -1643,6 +1851,11 @@ struct Ctx<'a> {
     pos_base: Option<u64>,
     /// The estimated groups, for sizing group tables (ADR-0055).
     group_hint: Option<GroupHint>,
+    /// Scratch: the rows of a chunk and their groups.
+    at: Vec<(u32, u32)>,
+    /// Per output, the attribute maps of the batch being processed when
+    /// they can be moved into the result ([`Ctx::take_maps`]).
+    maps: Vec<Option<Vec<BTreeMap<String, Value>>>>,
 }
 
 /// A global aggregate answerable from source metadata: every aggregate is
@@ -1765,6 +1978,9 @@ impl<'a> Ctx<'a> {
             keep,
             key_buf: Vec::new(),
             vfilter,
+            late: None,
+            at: Vec::new(),
+            maps: Vec::new(),
             acct: Accountant::new(
                 Some(Arc::clone(&budget.tracker)),
                 DEFAULT_BATCH_BYTES,
@@ -1850,26 +2066,36 @@ impl Ctx<'_> {
         let mem = (b.mem.fetch_add(dm, AtomicOrdering::Relaxed) + dm).max(0) as usize;
         self.reported_mem = self.mem as i64;
         if rows > self.opts.max_rows_scanned {
-            return Err(Error::resource_exhausted(format!(
+            return Err(Error::limit_exceeded(format!(
                 "query scanned more than {} rows; narrow the time range or add filters",
                 self.opts.max_rows_scanned
             )));
         }
         self.stats.peak_memory_bytes = self.stats.peak_memory_bytes.max(mem);
-        // This worker's operator state plus the batch it holds, reserved on
-        // the query tracker (and so on every ancestor pool).
+        self.reserve_batch()
+    }
+
+    /// Reserve this worker's operator state plus the batch it holds on the
+    /// query tracker (and so on every ancestor pool).
+    fn reserve_batch(&mut self) -> Result<()> {
         self.acct
             .set_usage(self.mem as u64 + self.batch_mem)
             .map_err(|e| self.memory_error(e))
     }
 
-    /// A reservation failure, with the query's own limit spelled out.
+    /// A reservation failure, with the query's own limit spelled out;
+    /// retryable when the memory is held by others.
     fn memory_error(&self, e: Error) -> Error {
-        Error::resource_exhausted(format!(
+        let msg = format!(
             "{} (query limit {} bytes)",
             e.to_string().trim_start_matches("resource_exhausted: "),
             self.opts.max_memory_bytes
-        ))
+        );
+        if e.is_retryable() {
+            Error::resource_exhausted(msg)
+        } else {
+            Error::limit_exceeded(msg)
+        }
     }
 
     /// Add `src`'s contribution from its metadata alone, when the plan
@@ -1945,31 +2171,143 @@ impl Ctx<'_> {
         if self.answer_from_metadata(src)? {
             return Ok(false);
         }
+        self.batch_mem = 0;
+        let r = match self.late.take() {
+            Some(mut late) => {
+                let r = self.scan_late(src, tenant, projection, &mut late);
+                self.late = Some(late);
+                r
+            }
+            None => self.scan_whole(src, needed, tenant, projection),
+        };
+        self.batch_mem = 0;
+        self.maps.clear();
+        r.map(|()| true)
+    }
+
+    /// Read every needed column of `src`, then process its rows.
+    fn scan_whole(
+        &mut self,
+        src: &dyn ScanSource,
+        needed: &[ColumnId],
+        tenant: &TenantId,
+        projection: bool,
+    ) -> Result<()> {
+        let rows = usize::try_from(src.rows())
+            .map_err(|_| Error::internal("source row count exceeds usize"))?;
+        let mut batch = Batch::empty(rows, tenant);
         let req = column_request(self.plan, needed, projection);
-        self.batch_mem = src.estimated_read_bytes(&req);
-        self.acct
-            .set_usage(self.mem as u64 + self.batch_mem)
-            .map_err(|e| self.memory_error(e))?;
-        let b = src.read(tenant, &req)?;
+        self.read_into(src, &req, None, &mut batch)?;
+        if self.plan.filter.is_none() && self.keep.is_none() {
+            self.take_maps(&mut batch, rows);
+        }
+        self.process(&batch, None)
+    }
+
+    /// Take the whole attribute maps that a row query returns and nothing
+    /// else reads out of `b`: every row is built at most once, so its maps
+    /// can be moved instead of copied. The filter has been evaluated; `kept`
+    /// rows are left.
+    ///
+    /// Not when most of the maps read belong to other rows (the memtable
+    /// returns all of them): moving a few would leave the result scattered
+    /// among freed memory, which costs more than copying them out.
+    fn take_maps(&mut self, b: &mut Batch<'_>, kept: usize) {
+        self.maps.clear();
+        let plan = self.plan;
+        if plan.aggregate {
+            return;
+        }
+        let output = |i: usize| match plan.outputs.get(i) {
+            Some(OutputSource::Row(e)) => Some(e),
+            _ => None,
+        };
+        let sorted = plan.order.iter().filter_map(|(s, _)| match s {
+            SortSource::Output(i) => output(*i),
+            SortSource::Hidden(e) => Some(e),
+        });
+        let outputs = (0..plan.outputs.len()).filter_map(output);
+        let mut reads: HashMap<ColumnId, usize> = HashMap::new();
+        for e in outputs.chain(sorted) {
+            e.walk(&mut |x| {
+                if let Expr::Column(c) = x {
+                    if let Some(id) = crate::plan::column_id(c) {
+                        *reads.entry(id).or_default() += 1;
+                    }
+                }
+            });
+        }
+        self.maps = plan
+            .outputs
+            .iter()
+            .map(|o| {
+                let id = match o {
+                    OutputSource::Row(Expr::Column(ColumnRef::Attributes)) => ColumnId::Attributes,
+                    OutputSource::Row(Expr::Column(ColumnRef::ResourceAttributes)) => {
+                        ColumnId::ResourceAttributes
+                    }
+                    _ => return None,
+                };
+                if reads.get(&id) != Some(&1) {
+                    return None;
+                }
+                match b.cols.take(id)? {
+                    ColumnData::Maps(m)
+                        if m.iter().filter(|m| !m.is_empty()).count() <= 2 * kept =>
+                    {
+                        // Shared with the column cache: copied.
+                        Arc::try_unwrap(m)
+                            .map_err(|m| b.cols.extend([(id, ColumnData::Maps(m))]))
+                            .ok()
+                    }
+                    other => {
+                        b.cols.extend([(id, other)]);
+                        None
+                    }
+                }
+            })
+            .collect();
+    }
+
+    /// Read `req` into `batch`, for the rows in `sel` (`None`: all),
+    /// reserving its estimated memory first (STRATA-SYS-05-005).
+    fn read_into(
+        &mut self,
+        src: &dyn ScanSource,
+        req: &ColumnRequest<'_>,
+        sel: Option<&[u32]>,
+        batch: &mut Batch<'_>,
+    ) -> Result<()> {
+        self.batch_mem += src.estimated_read_bytes(req);
+        self.reserve_batch()?;
+        let hint = ReadHint {
+            rows: sel,
+            text: self.opts.enable_text_columns,
+        };
+        let b = src.read_with(batch.tenant, req, &hint)?;
+        if b.rows != batch.len {
+            return Err(Error::internal("source returned another number of rows"));
+        }
         self.stats.bytes_read += b.bytes_read;
         self.stats.shredded_reads += b.dedicated_key_reads;
         self.stats.column_cache_hits += b.cached_columns;
-        let batch = Batch {
-            len: b.rows,
-            tenant,
-            cols: b.columns,
-            shredded: ByScope::from_map(b.keys),
-            raw: ByScope::from_map(b.raw),
-        };
-        let r = self.process(&batch);
-        drop(batch);
-        self.batch_mem = 0;
-        r.map(|()| true)
+        batch.cols.extend(b.columns);
+        batch.shredded.extend(b.keys);
+        batch.raw.extend(b.raw);
+        batch.text.cols.extend(b.texts);
+        batch.text.keys.extend(b.key_texts);
+        Ok(())
     }
 
     /// Rows are sorted before output (explicit ORDER BY or pagination).
     fn sorted(&self) -> bool {
         !self.plan.order.is_empty() || self.page.is_some()
+    }
+
+    /// Times this worker's filters changed their evaluation order.
+    fn filter_reorders(&self) -> u64 {
+        self.vfilter.as_ref().map_or(0, |f| f.reorders())
+            + self.late.as_ref().map_or(0, |l| l.reorders())
     }
 
     fn limit_reached(&self) -> bool {
@@ -1999,7 +2337,7 @@ impl Ctx<'_> {
                 return Ok(());
             }
             if streamed + take > self.opts.max_result_rows {
-                return Err(Error::resource_exhausted(format!(
+                return Err(Error::limit_exceeded(format!(
                     "result has more than {} rows; add a LIMIT or paginate",
                     self.opts.max_result_rows
                 )));
@@ -2271,17 +2609,20 @@ impl Ctx<'_> {
                 // (STRATA-SYS-09-002); then the actual heap change is
                 // charged, plus the states' own heap (estimated).
                 let grow = self.groups.growth_bytes(kb.len());
+                let states = self.plan.aggregates.iter().map(|(f, _)| AggState::new(*f));
+                self.mem += STATE_HEAP_BYTES * self.plan.aggregates.len();
                 if grow > 0 {
                     self.acct
                         .set_usage(self.mem as u64 + grow as u64 + self.batch_mem)
                         .map_err(|e| self.memory_error(e))?;
+                    let before = self.groups.heap_bytes();
+                    let g = self.groups.insert(h, &kb, states);
+                    self.mem += self.groups.heap_bytes().saturating_sub(before);
+                    g
+                } else {
+                    // Fits what is allocated: the heap does not change.
+                    self.groups.insert(h, &kb, states)
                 }
-                let before = self.groups.heap_bytes();
-                let states = self.plan.aggregates.iter().map(|(f, _)| AggState::new(*f));
-                let g = self.groups.insert(h, &kb, states);
-                self.mem += self.groups.heap_bytes().saturating_sub(before)
-                    + STATE_HEAP_BYTES * self.plan.aggregates.len();
-                g
             }
         };
         kb.clear();
@@ -2289,12 +2630,21 @@ impl Ctx<'_> {
         Ok(idx)
     }
 
-    fn process(&mut self, b: &Batch<'_>) -> Result<()> {
+    /// Process the rows of `b`: those in `kept` (already filtered, counted as
+    /// scanned and cut to an unsorted `LIMIT`), or all of them.
+    fn process(&mut self, b: &Batch<'_>, kept: Option<&[u32]>) -> Result<()> {
         let plan = self.plan;
+        if plan.aggregate {
+            let coded = plan.group_by.iter().filter_map(bucketed).count();
+            if coded > 0 {
+                self.batch_mem += (coded * TimeBuckets::ROW_BYTES * b.len) as u64;
+                self.reserve_batch()?;
+            }
+        }
         let key_srcs: Vec<KeySrc<'_>> = if plan.aggregate {
             plan.group_by
                 .iter()
-                .map(|g| b.key_source(g))
+                .map(|g| b.key_source(g, kept))
                 .collect::<Result<_>>()?
         } else {
             Vec::new()
@@ -2358,6 +2708,7 @@ impl Ctx<'_> {
             domains.as_deref(),
             &mut dense_group,
             &mut dense_count,
+            kept,
         );
         self.mem = self.mem.saturating_sub(arg_bytes);
         // Counts per code into their groups.
@@ -2372,6 +2723,7 @@ impl Ctx<'_> {
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn process_rows(
         &mut self,
@@ -2381,9 +2733,30 @@ impl Ctx<'_> {
         domains: Option<&[usize]>,
         dense_group: &mut [u32],
         dense_count: &mut [u64],
+        kept: Option<&[u32]>,
     ) -> Result<()> {
-        let plan = self.plan;
         let count_only = self.count_only();
+        if let Some(kept) = kept {
+            for rows in kept.chunks(crate::vector::CHUNK) {
+                self.check_budget()?;
+                self.refresh_bound();
+                self.emit_ready()?;
+                if count_only {
+                    self.count_rows(rows.len());
+                    continue;
+                }
+                self.process_chunk(
+                    b,
+                    key_srcs,
+                    arg_srcs,
+                    domains,
+                    dense_group,
+                    dense_count,
+                    Selected::Rows(rows.iter()),
+                )?;
+            }
+            return Ok(());
+        }
         let mut sel: Vec<u32> = Vec::with_capacity(crate::vector::CHUNK);
         let mut start = 0usize;
         while start < b.len {
@@ -2402,154 +2775,262 @@ impl Ctx<'_> {
             let selected = if dense { end - start } else { sel.len() };
             if count_only {
                 self.stats.rows_scanned += (end - start) as u64;
-                self.stats.rows_matched += selected as u64;
-                if selected > 0 {
-                    let h = self.groups.hash(&[]);
-                    let idx = match self.groups.find(h, &[]) {
-                        Some(g) => g,
-                        None => {
-                            self.mem += 64 + 48 * plan.aggregates.len();
-                            let states = plan.aggregates.iter().map(|(f, _)| AggState::new(*f));
-                            self.groups.insert(h, &[], states)
-                        }
-                    };
-                    for st in self.groups.states_mut(idx) {
-                        if let AggState::Count(n) = st {
-                            *n += selected as u64;
-                        }
-                    }
-                }
+                self.count_rows(selected);
                 start = end;
                 continue;
             }
-            let mut scanned_to = end;
             let rows = if dense {
                 Selected::Dense(start..end)
             } else {
                 Selected::Rows(sel.iter())
             };
-            for i in rows {
-                if self.limit_reached() {
-                    // Count rows up to the stopping point, as a row-at-a-time
-                    // scan would.
-                    scanned_to = i;
-                    self.stats.early_stop = true;
-                    break;
-                }
-                let id = match (&self.page, self.pos_base) {
-                    (Some(_), _) => b.id(i)?,
-                    (None, Some(base)) => (base, i as u32),
-                    (None, None) => (0, 0),
-                };
-                self.stats.rows_matched += 1;
-                if self.plan.aggregate {
-                    let mut dense_at = None;
-                    if let Some(doms) = domains {
-                        let mut c = 0usize;
-                        let mut inside = true;
-                        for (k, d) in key_srcs.iter().zip(doms) {
-                            let code = k.code(i);
-                            if code >= *d {
-                                inside = false; // let the regular path report it
-                                break;
-                            }
-                            c = c * d + code;
-                        }
-                        if inside {
-                            dense_at = Some(c);
-                        }
-                    }
-                    let idx = match dense_at {
-                        Some(c) if dense_group[c] != u32::MAX => dense_group[c] as usize,
-                        Some(c) => {
-                            let g = self.group_index(b, i, key_srcs)?;
-                            dense_group[c] =
-                                u32::try_from(g).map_err(|_| Error::internal("too many groups"))?;
-                            g
-                        }
-                        None => self.group_index(b, i, key_srcs)?,
-                    };
-                    if let (Some(c), false) = (dense_at, dense_count.is_empty()) {
-                        dense_count[c] += 1;
-                        continue;
-                    }
-                    for (j, (f, arg)) in self.plan.aggregates.iter().enumerate() {
-                        if let Some(Some(src)) = arg_srcs.get_mut(j) {
-                            let st = &mut self.groups.states_mut(idx)[j];
-                            let grown = match f {
-                                AggFunc::Count => {
-                                    if src.present(b, i)? {
-                                        st.update_count(1);
-                                    }
-                                    0
-                                }
-                                AggFunc::ApproxCountDistinct => match src.hash(b, i)? {
-                                    Some(h) => st.insert_hash(h),
-                                    None => 0,
-                                },
-                                // Borrowed; cloned only into a new min/max.
-                                _ => st.update_ref(src.get(b, i)?)?,
-                            };
-                            self.mem += grown;
-                            continue;
-                        }
-                        let d = match arg {
-                            Some(a) => eval_expr(a, b, i)?,
-                            None => None,
-                        };
-                        self.mem += self.groups.states_mut(idx)[j].update(arg.is_none(), d)?;
-                    }
-                } else {
-                    if let Some(bound) = &self.bound {
-                        // Keys first: a row sorting strictly after the
-                        // bound has `k` rows ahead of it in any order of
-                        // ties, so its outputs are never built. The keys
-                        // are read in place (ADR-0054): most rows lose to
-                        // the bound and are never copied.
-                        if self.after_bound(b, i, id, bound)? {
-                            self.stats.topk_rows_skipped += 1;
-                            continue;
-                        }
-                    }
-                    let out: Vec<Datum> = self
-                        .plan
-                        .outputs
-                        .iter()
-                        .map(|o| match o {
-                            OutputSource::Row(e) => eval_expr(e, b, i),
-                            _ => Err(Error::internal("non-row output in row query")),
-                        })
-                        .collect::<Result<_>>()?;
-                    let keys: Vec<Datum> = self
-                        .plan
-                        .order
-                        .iter()
-                        .map(|(s, _)| match s {
-                            SortSource::Hidden(e) => eval_expr(e, b, i),
-                            SortSource::Output(j) => Ok(out[*j].clone()),
-                        })
-                        .collect::<Result<_>>()?;
-                    if let Some((ak, aid)) = self.page.as_ref().and_then(|p| p.after.as_ref()) {
-                        if cmp_position(&self.plan.order, (&keys, id), (ak, *aid)).is_le() {
-                            continue; // at or before the cursor: returned already
-                        }
-                    }
-                    let r = Row { out, keys, id };
-                    self.mem += row_size(&r);
-                    self.rows.push(r);
-                    if self.bound.is_none() && self.keep == Some(self.rows.len()) {
-                        self.first_bound();
-                    }
-                    self.maybe_compact();
-                }
-            }
+            let stopped = self.process_chunk(
+                b,
+                key_srcs,
+                arg_srcs,
+                domains,
+                dense_group,
+                dense_count,
+                rows,
+            )?;
+            // Count rows up to the stopping point, as a row-at-a-time scan
+            // would.
+            let scanned_to = stopped.unwrap_or(end);
             self.stats.rows_scanned += (scanned_to - start) as u64;
-            if self.stats.early_stop {
+            if stopped.is_some() {
+                self.stats.early_stop = true;
                 return Ok(());
             }
             start = end;
         }
         Ok(())
+    }
+
+    /// Fold `n` matching rows into a global `count(*)`-only aggregate.
+    fn count_rows(&mut self, n: usize) {
+        self.stats.rows_matched += n as u64;
+        if n == 0 {
+            return;
+        }
+        let aggs = &self.plan.aggregates;
+        let h = self.groups.hash(&[]);
+        let idx = match self.groups.find(h, &[]) {
+            Some(g) => g,
+            None => {
+                self.mem += 64 + 48 * aggs.len();
+                let states = aggs.iter().map(|(f, _)| AggState::new(*f));
+                self.groups.insert(h, &[], states)
+            }
+        };
+        for st in self.groups.states_mut(idx) {
+            st.update_count(n as u64);
+        }
+    }
+
+    /// Fold `rows` into their groups, one aggregate after the other.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_chunk(
+        &mut self,
+        b: &Batch<'_>,
+        key_srcs: &[KeySrc<'_>],
+        arg_srcs: &mut [Option<crate::args::ArgSrc<'_>>],
+        domains: Option<&[usize]>,
+        dense_group: &mut [u32],
+        dense_count: &mut [u64],
+        rows: Selected<'_>,
+    ) -> Result<()> {
+        let mut at = std::mem::take(&mut self.at);
+        at.clear();
+        for i in rows {
+            self.stats.rows_matched += 1;
+            let mut dense_at = None;
+            if let Some(doms) = domains {
+                let mut c = 0usize;
+                let mut inside = true;
+                for (k, d) in key_srcs.iter().zip(doms) {
+                    let code = k.code(i);
+                    if code >= *d {
+                        inside = false; // let the regular path report it
+                        break;
+                    }
+                    c = c * d + code;
+                }
+                if inside {
+                    dense_at = Some(c);
+                }
+            }
+            let g = match (dense_at, at.last()) {
+                (Some(c), _) if dense_group[c] != u32::MAX => dense_group[c],
+                // Without keys every row is in the one group.
+                (None, Some((_, g))) if key_srcs.is_empty() => *g,
+                _ => {
+                    let g = u32::try_from(self.group_index(b, i, key_srcs)?)
+                        .map_err(|_| Error::internal("too many groups"))?;
+                    if let Some(c) = dense_at {
+                        dense_group[c] = g;
+                    }
+                    g
+                }
+            };
+            match dense_at {
+                Some(c) if !dense_count.is_empty() => dense_count[c] += 1,
+                _ => at.push((i as u32, g)),
+            }
+        }
+        // The first error in row order is the query's: once an aggregate
+        // failed, the others are folded only up to that row.
+        let mut rows = &at[..];
+        let mut failed = None;
+        for (j, (f, arg)) in self.plan.aggregates.iter().enumerate() {
+            use crate::args::ArgSrc;
+            let src = arg_srcs.get_mut(j).and_then(Option::as_mut);
+            let fold = Fold {
+                groups: &mut self.groups,
+                j,
+                rows,
+            };
+            let (grown, err) = match (f, src, arg) {
+                (AggFunc::Count, _, None) => fold.each(|st, _| {
+                    st.update_count(1);
+                    Ok(0)
+                }),
+                (AggFunc::Count, Some(src), _) => fold.each(|st, i| {
+                    if src.present(b, i)? {
+                        st.update_count(1);
+                    }
+                    Ok(0)
+                }),
+                (AggFunc::ApproxCountDistinct, Some(src), _) => {
+                    fold.each(|st, i| Ok(src.hash(b, i)?.map_or(0, |h| st.insert_hash(h))))
+                }
+                // Borrowed; cloned only into a new min/max.
+                (_, Some(ArgSrc::Values(v)), _) => fold.each(|st, i| {
+                    v[i].as_ref()
+                        .map_or(Ok(0), |v| st.update_ref(ArgRef::Val(v)))
+                }),
+                (_, Some(src), _) => fold.each(|st, i| st.update_ref(src.get(b, i)?)),
+                (_, None, Some(a)) => fold.each(|st, i| st.update(false, eval_expr(a, b, i)?)),
+                (_, None, None) => fold.each(|st, _| st.update(true, None)),
+            };
+            self.mem += grown;
+            if let Some((n, e)) = err {
+                rows = &rows[..n];
+                failed = Some(e);
+            }
+        }
+        self.at = at;
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Fold `rows` into the query's groups or result rows. Returns the row
+    /// an unsorted `LIMIT` stopped at, if it did.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn process_chunk(
+        &mut self,
+        b: &Batch<'_>,
+        key_srcs: &[KeySrc<'_>],
+        arg_srcs: &mut [Option<crate::args::ArgSrc<'_>>],
+        domains: Option<&[usize]>,
+        dense_group: &mut [u32],
+        dense_count: &mut [u64],
+        rows: Selected<'_>,
+    ) -> Result<Option<usize>> {
+        if self.plan.aggregate {
+            self.fold_chunk(
+                b,
+                key_srcs,
+                arg_srcs,
+                domains,
+                dense_group,
+                dense_count,
+                rows,
+            )?;
+            return Ok(None);
+        }
+        for i in rows {
+            if self.limit_reached() {
+                return Ok(Some(i));
+            }
+            let id = match (&self.page, self.pos_base) {
+                (Some(_), _) => b.id(i)?,
+                (None, Some(base)) => (base, i as u32),
+                (None, None) => (0, 0),
+            };
+            self.stats.rows_matched += 1;
+            if let Some(bound) = &self.bound {
+                // Keys first: a row sorting strictly after the
+                // bound has `k` rows ahead of it in any order of
+                // ties, so its outputs are never built. The keys
+                // are read in place (ADR-0054): most rows lose to
+                // the bound and are never copied.
+                if self.after_bound(b, i, id, bound)? {
+                    self.stats.topk_rows_skipped += 1;
+                    continue;
+                }
+            }
+            let maps = &mut self.maps;
+            let out: Vec<Datum> = self
+                .plan
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(j, o)| match (maps.get_mut(j), o) {
+                    (Some(Some(m)), _) => Ok(Some(Value::Map(std::mem::take(&mut m[i])))),
+                    (_, OutputSource::Row(e)) => eval_expr(e, b, i),
+                    _ => Err(Error::internal("non-row output in row query")),
+                })
+                .collect::<Result<_>>()?;
+            let keys: Vec<Datum> = self
+                .plan
+                .order
+                .iter()
+                .map(|(s, _)| match s {
+                    SortSource::Hidden(e) => eval_expr(e, b, i),
+                    SortSource::Output(j) => Ok(out[*j].clone()),
+                })
+                .collect::<Result<_>>()?;
+            if let Some((ak, aid)) = self.page.as_ref().and_then(|p| p.after.as_ref()) {
+                if cmp_position(&self.plan.order, (&keys, id), (ak, *aid)).is_le() {
+                    continue; // at or before the cursor: returned already
+                }
+            }
+            let r = Row { out, keys, id };
+            self.mem += row_size(&r);
+            self.rows.push(r);
+            if self.bound.is_none() && self.keep == Some(self.rows.len()) {
+                self.first_bound();
+            }
+            self.maybe_compact();
+        }
+        Ok(None)
+    }
+}
+
+/// One aggregate (`j`) of the groups of `rows` (row, group).
+struct Fold<'f> {
+    groups: &'f mut crate::groups::GroupTable<AggState>,
+    j: usize,
+    rows: &'f [(u32, u32)],
+}
+
+impl Fold<'_> {
+    /// Run `f` on every row's state. Returns the heap growth `f` reported
+    /// and, if it failed, the position in `rows` it failed at.
+    #[inline]
+    fn each(
+        self,
+        mut f: impl FnMut(&mut AggState, usize) -> Result<usize>,
+    ) -> (usize, Option<(usize, Error)>) {
+        let mut grown = 0;
+        for (n, (i, g)) in self.rows.iter().enumerate() {
+            let st = &mut self.groups.states_mut(*g as usize)[self.j];
+            match f(st, *i as usize) {
+                Ok(x) => grown += x,
+                Err(e) => return (grown, Some((n, e))),
+            }
+        }
+        (grown, None)
     }
 }
 
@@ -2714,6 +3195,7 @@ struct ScanShared {
     page: Option<PageCtx>,
     keep: Option<usize>,
     vfilter: Option<crate::vector::Filter>,
+    late: Option<late::Stages>,
     budget: Arc<SharedBudget>,
     hasher: ahash::RandomState,
     group_hint: Option<GroupHint>,
@@ -2829,6 +3311,7 @@ impl ScanShared {
             self.vfilter.clone(),
             Arc::clone(&self.budget),
         );
+        p.late = self.late.clone();
         p.pos_base = self.positions.as_ref().and_then(|v| v.get(i).copied());
         p.groups =
             crate::groups::GroupTable::with_hasher(self.plan.aggregates.len(), self.hasher.clone());
@@ -2847,7 +3330,7 @@ impl ScanShared {
             p.stats.segments_scanned += 1;
         }
         p.check_budget()?;
-        p.stats.filter_reorders = p.vfilter.as_ref().map_or(0, |f| f.reorders());
+        p.stats.filter_reorders = p.filter_reorders();
         if p.sorted() && p.opts.enable_normalized_sort && !p.rows.is_empty() {
             // Sort this segment's rows here, on the scan worker; the query
             // thread only merges the sorted runs (STRATA-SYS-14-001).
@@ -3041,6 +3524,8 @@ fn scan_ordered(
     // Waves grow 1, 2, 4, ... up to `workers`: the first sources usually
     // settle the k-th row, and harder cases still reach full parallelism.
     let mut wave_cap = 1usize;
+    // Rows of the memtable windows read since `kth` was computed.
+    let mut unsorted = 0u64;
     while i < order.len() {
         ctx.check_budget()?;
         if kth.as_ref().is_some_and(|t| hopeless(&order[i].1, t)) {
@@ -3057,6 +3542,7 @@ fn scan_ordered(
                 }
                 ctx.pos_base = None;
                 used_workers = used_workers.max(1);
+                unsorted += c.rows();
                 i += 1;
             }
             Src::Seg(_) => {
@@ -3088,7 +3574,16 @@ fn scan_ordered(
                 wave_cap = wave_cap.saturating_mul(2);
             }
         }
-        kth = kth_key(ctx, k).or(kth);
+        // Finding the k-th key sorts the kept rows. Memtable windows can be
+        // much smaller than `k`: then several are read in between.
+        let read_on = match order.get(i) {
+            Some((_, _, Src::Mem(j))) => unsorted + chunks[*j].rows() <= k.min(4096) as u64,
+            _ => false,
+        };
+        if !read_on {
+            kth = kth_key(ctx, k).or(kth);
+            unsorted = 0;
+        }
     }
     ctx.stats.scan_workers = used_workers;
     Ok(())
@@ -3164,6 +3659,7 @@ fn scan_parallel(
         page: ctx.page.clone(),
         keep: ctx.keep,
         vfilter: ctx.vfilter.clone(),
+        late: ctx.late.clone(),
         budget: Arc::clone(&ctx.budget),
         hasher: ctx.groups.hasher(),
         group_hint: ctx.group_hint,
@@ -3276,6 +3772,7 @@ fn scan_parallel(
         s.args_in_place += p.stats.args_in_place;
         s.groups_presized += p.stats.groups_presized;
         s.rows_from_cache += p.stats.rows_from_cache;
+        s.rows_materialized += p.stats.rows_materialized;
         s.rows_scanned += p.stats.rows_scanned;
         s.rows_matched += p.stats.rows_matched;
         s.bytes_read += p.stats.bytes_read;
@@ -3345,6 +3842,7 @@ fn run(
         Some(p) => Some(p.k),
         None => plan.limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX)),
     };
+    let late = late::Stages::of(plan, opts, page.is_some(), keep);
     let mut ctx = Ctx::new(
         plan,
         opts,
@@ -3353,10 +3851,11 @@ fn run(
         keep,
         plan.filter
             .as_ref()
-            .filter(|_| opts.enable_vectorized)
+            .filter(|_| opts.enable_vectorized && late.is_none())
             .map(crate::vector::Filter::new),
         Arc::new(SharedBudget::new(opts)),
     );
+    ctx.late = late;
     ctx.stats.table = plan.table.name();
     ctx.meta = MetaPlan::of(plan, opts, ctx.page.is_some());
     let tenant = snapshot.tenant();
@@ -3429,12 +3928,16 @@ fn run(
             if let Some(f) = ctx.vfilter.as_mut() {
                 f.set_priors(&est.conjuncts);
             }
+            if let Some(l) = ctx.late.as_mut() {
+                l.set_priors(&est.conjuncts);
+            }
         }
         ctx.stats.estimate_time = t.elapsed();
     }
     if plan.explain == ExplainMode::Plan {
         ctx.stats.elapsed = started.elapsed();
-        let text = explain_text(plan, snapshot, &ctx.stats, to_scan.len(), false);
+        let late = ctx.late.as_ref();
+        let text = explain_text(plan, snapshot, &ctx.stats, late, to_scan.len(), false);
         return Ok(RunResult {
             output: QueryOutput {
                 columns: vec!["plan".into()],
@@ -3517,7 +4020,7 @@ fn run(
         }
     }
     ctx.check_budget()?;
-    ctx.stats.filter_reorders += ctx.vfilter.as_ref().map_or(0, |f| f.reorders());
+    ctx.stats.filter_reorders += ctx.filter_reorders();
 
     if plan.aggregate {
         if ctx.groups.is_empty() && plan.group_by.is_empty() {
@@ -3573,12 +4076,12 @@ fn run(
                 })
                 .collect()
         };
-        let output = |g: usize, keys: Option<&[Datum]>| -> Vec<Datum> {
+        let output = |g: usize, keys: &[Datum]| -> Vec<Datum> {
             let states = groups.group(g).1;
             plan.outputs
                 .iter()
                 .map(|o| match o {
-                    OutputSource::Group(i) => keys.and_then(|k| k[*i].clone()),
+                    OutputSource::Group(i) => keys[*i].clone(),
                     OutputSource::Agg(i) => states[*i].finish(),
                     OutputSource::Row(_) => None,
                 })
@@ -3593,21 +4096,32 @@ fn run(
         });
         let selected: Vec<usize> = match ctx.keep {
             Some(k) if ctx.sorted() && by_aggs_only && k < groups.len() => {
-                let ranked: Vec<(usize, Vec<Datum>)> = (0..groups.len())
-                    .map(|g| (g, sort_keys(&output(g, None))))
-                    .collect();
-                let order = &plan.order;
-                top_k(ranked, k, |a, b| {
-                    cmp_position(order, (&a.1, (0, 0)), (&b.1, (0, 0)))
+                // The groups' sort keys side by side: no row is built to
+                // rank one.
+                let width = plan.order.len();
+                let mut keys: Vec<Datum> = Vec::with_capacity(groups.len() * width);
+                for g in 0..groups.len() {
+                    let states = groups.group(g).1;
+                    keys.extend(plan.order.iter().map(|(s, _)| match s {
+                        SortSource::Output(j) => match &plan.outputs[*j] {
+                            OutputSource::Agg(i) => states[*i].finish(),
+                            _ => None,
+                        },
+                        SortSource::Hidden(_) => None,
+                    }));
+                }
+                let of = |g: u32| (&keys[g as usize * width..][..width], (0, 0));
+                top_k((0..groups.len() as u32).collect(), k, |a, b| {
+                    cmp_position(&plan.order, of(*a), of(*b))
                 })
-                .map(|(g, _)| g)
+                .map(|g| g as usize)
                 .collect()
             }
             _ => (0..groups.len()).collect(),
         };
         for g in selected {
             let keys = crate::groups::decode_keys(groups.group(g).0, plan.group_by.len())?;
-            let out = output(g, Some(&keys));
+            let out = output(g, &keys);
             let keys = sort_keys(&out);
             ctx.rows.push(Row {
                 out,
@@ -3627,7 +4141,8 @@ fn run(
     ctx.stats.memory_reserved_peak = ctx.budget.tracker.peak();
     ctx.stats.elapsed = started.elapsed();
     if plan.explain == ExplainMode::Analyze {
-        let text = explain_text(plan, snapshot, &ctx.stats, ctx.stats.segments_scanned, true);
+        let (s, late) = (&ctx.stats, ctx.late.as_ref());
+        let text = explain_text(plan, snapshot, s, late, s.segments_scanned, true);
         return Ok(RunResult {
             output: QueryOutput {
                 columns: vec!["plan".into()],
@@ -3659,6 +4174,7 @@ fn explain_text(
     plan: &Plan,
     snap: &Snapshot,
     s: &QueryStats,
+    late: Option<&late::Stages>,
     to_scan: usize,
     analyzed: bool,
 ) -> String {
@@ -3718,6 +4234,9 @@ fn explain_text(
     let cols: Vec<&str> = plan.columns.iter().map(|c| c.name()).collect();
     let _ = writeln!(t, "Scan: logs (tenant scoped by authentication)");
     let _ = writeln!(t, "  columns read: [{}]", cols.join(", "));
+    if let Some(l) = late {
+        let _ = writeln!(t, "  read in stages: {}", l.describe());
+    }
     let p = &plan.pruning;
     let _ = writeln!(
         t,
@@ -3857,6 +4376,13 @@ fn explain_text(
             "Actual: rows scanned {}, matched {}, segment bytes read {}, peak memory ~{} B, early stop {}, elapsed {:?}",
             s.rows_scanned, s.rows_matched, s.bytes_read, s.peak_memory_bytes, s.early_stop, s.elapsed
         );
+        if late.is_some() {
+            let _ = writeln!(
+                t,
+                "Late materialization: {} of {} row(s) read in full",
+                s.rows_materialized, s.rows_scanned
+            );
+        }
         let _ = writeln!(
             t,
             "Parallelism: estimated scan CPU {:.3} ms, {} scan worker(s), {} pool task(s) requested",
@@ -4495,21 +5021,20 @@ mod eval_ref_tests {
                     CmpOp::Ge => o.is_ge(),
                 })
             }
-            Expr::And(l, r) => {
-                let a = ref_truth(l, b, i)?;
-                if a == Some(false) {
-                    Some(false)
-                } else {
-                    eval::and(a, ref_truth(r, b, i)?)
+            // Without short cuts: the result must not depend on them.
+            Expr::And(v) => {
+                let mut t = Some(true);
+                for x in v {
+                    t = eval::and(t, ref_truth(x, b, i)?);
                 }
+                t
             }
-            Expr::Or(l, r) => {
-                let a = ref_truth(l, b, i)?;
-                if a == Some(true) {
-                    Some(true)
-                } else {
-                    eval::or(a, ref_truth(r, b, i)?)
+            Expr::Or(v) => {
+                let mut t = Some(false);
+                for x in v {
+                    t = eval::or(t, ref_truth(x, b, i)?);
                 }
+                t
             }
             Expr::Not(x) => eval::not(ref_truth(x, b, i)?),
             Expr::IsNull { expr, negated } => {
@@ -4654,9 +5179,10 @@ mod eval_ref_tests {
         Batch {
             len: n,
             tenant: t,
-            cols,
+            cols: cols.into_iter().collect(),
             shredded,
             raw: ByScope::default(),
+            text: Default::default(),
         }
     }
 
@@ -4700,10 +5226,8 @@ mod eval_ref_tests {
                     o,
                     Box::new(r)
                 )),
-                (inner.clone(), inner.clone())
-                    .prop_map(|(l, r)| Expr::And(Box::new(l), Box::new(r))),
-                (inner.clone(), inner.clone())
-                    .prop_map(|(l, r)| Expr::Or(Box::new(l), Box::new(r))),
+                (inner.clone(), inner.clone()).prop_map(|(l, r)| Expr::and(l, r)),
+                (inner.clone(), inner.clone()).prop_map(|(l, r)| Expr::or(l, r)),
                 inner.clone().prop_map(|x| Expr::Not(Box::new(x))),
                 (inner.clone(), any::<bool>()).prop_map(|(x, n)| Expr::IsNull {
                     expr: Box::new(x),
@@ -4786,9 +5310,10 @@ mod eval_ref_tests {
         let b = Batch {
             len: N,
             tenant: &t,
-            cols,
+            cols: cols.into_iter().collect(),
             shredded,
             raw: ByScope::default(),
+            text: Default::default(),
         };
         let attr = |k: &str| Box::new(Expr::Column(ColumnRef::Attr(k.into())));
         let lit = |v: Value| Box::new(Expr::Literal(v));
@@ -4898,5 +5423,72 @@ mod eval_ref_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics are failures
+mod bucket_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Coded buckets encode what evaluating `time_bucket` per row does.
+        #[test]
+        fn coded_time_buckets_equal_evaluation(
+            times in prop::collection::vec(prop_oneof![-50i64..50, any::<i32>().prop_map(i64::from)], 1..=MIN_BUCKET_CODES),
+            width in prop_oneof![1i64..9, 1i64..5_000_000_000],
+            mask in prop::option::of(prop::collection::vec(any::<bool>(), MIN_BUCKET_CODES)),
+        ) {
+            let t = TenantId::new("t").unwrap();
+            let mut b = Batch::empty(times.len(), &t);
+            b.cols.extend([(ColumnId::EventTime, ColumnData::Ints(Arc::new(times)))]);
+            let e = Expr::TimeBucket {
+                width_ns: width,
+                expr: Box::new(Expr::Column(ColumnRef::EventTime)),
+            };
+            let kept: Option<Vec<u32>> =
+                mask.map(|m| (0..b.len as u32).filter(|i| m[*i as usize]).collect());
+            let src = b.key_source(&e, kept.as_deref()).unwrap();
+            prop_assert!(matches!(src, KeySrc::Bucket(_)));
+            let all: Vec<u32> = (0..b.len as u32).collect();
+            for i in kept.as_ref().unwrap_or(&all) {
+                let i = *i as usize;
+                let mut enc = Encoder::new();
+                src.encode(&b, i, &mut enc).unwrap();
+                let want = eval::group_key_bytes(&eval_expr(&e, &b, i).unwrap());
+                prop_assert_eq!(enc.into_inner(), want);
+                prop_assert!(src.code(i) < src.domain().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn too_many_buckets_are_not_coded() {
+        let times: Vec<i64> = (0..=MAX_BUCKET_CODES as i64)
+            .flat_map(|t| [t; ROWS_PER_BUCKET])
+            .collect();
+        assert!(TimeBuckets::of(&times, 1, None).is_none());
+        let coded = TimeBuckets::of(&times[ROWS_PER_BUCKET..], 1, None).unwrap();
+        assert_eq!(coded.encoded.len(), MAX_BUCKET_CODES);
+        // Hardly a bucket shared: given up after the first few.
+        let distinct: Vec<i64> = (0..=MIN_BUCKET_CODES as i64).collect();
+        assert!(TimeBuckets::of(&distinct, 1, None).is_none());
+        assert!(TimeBuckets::of(&distinct[1..], 1, None).is_some());
+        assert!(TimeBuckets::of(&times, 1, Some(&[3, 9])).is_some());
+        // A bucket that starts before the first representable time.
+        assert!(TimeBuckets::of(&[0, i64::MIN], 1000, None).is_none());
+        assert!(TimeBuckets::of(&[i64::MAX, i64::MIN], 1, None).is_some());
+        // Times almost the whole range apart: the difference wraps to 2.
+        let ends = TimeBuckets::of(&[i64::MAX, -i64::MAX], 7, None).unwrap();
+        assert_ne!(ends.codes[0], ends.codes[1]);
+        assert_eq!(
+            TimeBuckets::of(&times, 1 << 40, None)
+                .unwrap()
+                .encoded
+                .len(),
+            1
+        );
     }
 }

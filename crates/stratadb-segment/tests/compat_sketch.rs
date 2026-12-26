@@ -62,7 +62,7 @@ fn build() -> DistSet {
         .map(|(i, e)| RowRef {
             seq: 1,
             idx: i as u32,
-            event: e,
+            event: e.into(),
         })
         .collect();
     DistSet::build(&rows)

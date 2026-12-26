@@ -86,6 +86,27 @@ func TestNonRetryableAndBoundedAndCancel(t *testing.T) {
 	}
 }
 
+// The retryable flag decides, not the status: a 429 for a result over the row
+// limit would fail again.
+func TestNonRetryable429IsSentOnce(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(429)
+		_, _ = w.Write([]byte(`{"error":"resource_exhausted","message":"result has more than 10000 rows","retryable":false}`))
+	}))
+	defer srv.Close()
+	c, err := New(fast(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Query(context.Background(), "x")
+	var se *ServerError
+	if !errors.As(err, &se) || se.Status != 429 || se.Retryable || calls != 1 {
+		t.Fatalf("want one non-retried 429, got %v after %d calls", err, calls)
+	}
+}
+
 // Against a real server: run via apps/stratadb-server/tests/go_sdk.rs.
 func TestConformanceAgainstServer(t *testing.T) {
 	url, token := os.Getenv("STRATADB_URL"), os.Getenv("STRATADB_TOKEN")

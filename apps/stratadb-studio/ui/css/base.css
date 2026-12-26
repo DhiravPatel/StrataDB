@@ -1,0 +1,214 @@
+/* Theme, fonts and page defaults.
+
+   Every colour is a role variable: light-dark(light value, dark value).
+   Without html[data-theme] the theme follows the system; js/shell/theme.js
+   sets data-theme to light, dark or high-contrast when the user picks one.
+   Never use a literal colour in another file: add a role here.
+
+   Roboto has only the regular face, on purpose: weight 500 looks like 400
+   (buttons and tabs), and the browser makes bold text from it, as wide as
+   regular text. */
+
+@font-face { font-family: Roboto; font-weight: 400; font-display: block; src: url("/assets/fonts/Roboto-Regular.ttf") format("truetype"); }
+@font-face { font-family: "Source Code Pro"; font-weight: 400; font-display: block; src: url("/assets/fonts/SourceCodePro-Regular.ttf") format("truetype"); }
+
+:root {
+  color-scheme: light dark;
+
+  /* Surfaces */
+  --bg: light-dark(#ffffff, #1e1e1e);               /* tree, editor, menus, dialogs' title bar */
+  --bg-empty: light-dark(#ebeef3, #1e1e1e);         /* a panel with nothing in it */
+  --bg-canvas: light-dark(#ebeef3, #333333);        /* behind cards and form rows */
+  --bg-toolbar: light-dark(#ebeef3, #333333);       /* query tool bars, status bar */
+  --bg-header: light-dark(#ffffff, #424242);        /* dialog footer, card and table headers */
+  --bg-card: light-dark(#ffffff, #424242);          /* cards, property groups, tables */
+  --bg-subtle: light-dark(#f3f5f9, #2a2a2a);        /* striped rows, read-only fields */
+  --border: light-dark(#dde0e6, #4a4a4a);
+  --border-strong: light-dark(#bac1cd, #5f5f5f);
+
+  /* Text */
+  --text: light-dark(#222222, #d4d4d4);
+  --text-muted: light-dark(#646b82, #b0b0b0);
+  --link: light-dark(#1a0dab, #6cb4ee);
+  --brand: light-dark(#326690, #4a9ad9);            /* large accent icons and logo marks */
+  --art: light-dark(#326690, #1b71b5);              /* the pictures of the Welcome page */
+
+  /* Primary: app bar, main buttons, active tab */
+  --primary: light-dark(#326690, #234d6e);
+  --primary-hover: light-dark(#264d6c, #1a3a53);
+  --primary-text: #ffffff;
+  --accent: light-dark(#326690, #d4d4d4);           /* active tab text and underline */
+  --focus: light-dark(#326690, #6cb4ee);
+
+  /* Selection and hover of rows, tree nodes and menu items */
+  --selected: light-dark(#d6effc, #323e43);
+  --selected-text: light-dark(#222222, #ffffff);
+  --selected-edge: light-dark(#326690, #234d6e);
+  --hover: light-dark(#ebeef3, #333333);
+  --hover-text: light-dark(#222222, #ffffff);
+
+  /* Controls */
+  --indicator: #cccccc;                             /* arrow of a select box */
+  --btn: light-dark(#ffffff, #6b6b6b);
+  --btn-text: light-dark(#222222, #ffffff);
+  --btn-border: light-dark(#bac1cd, #282828);
+  --btn-hover: light-dark(#ebeef3, #333333);
+  --btn-hover-text: light-dark(#222222, #ffffff);
+  --input: light-dark(#ffffff, #1e1e1e);
+  --input-border: light-dark(#dde0e6, #6b6b6b);
+  --input-readonly: light-dark(#f3f5f9, #2a2a2a);
+  --switch-off: light-dark(#ffffff, #ffffff);
+  --switch-track: light-dark(#8a8a8a, #101010);
+  --scroll-thumb: light-dark(#bac1cd, #616161);
+  --scroll-track: light-dark(#bac1cd33, #61616133);
+
+  /* States */
+  --ok: light-dark(#1f7024, #6cc070);              /* text on --ok-soft */
+  --ok-border: #26852b;
+  --ok-soft: light-dark(#d9ecda, #2b472c);
+  --bad: light-dark(#cc0000, #ee8a7d);
+  --bad-strong: light-dark(#cc0000, #b5473a);       /* background of a destructive button */
+  --bad-border: light-dark(#cc0000, #da6758);
+  --bad-soft: light-dark(#faecec, #1e1e1e);
+  --warn: light-dark(#8a5300, #eea236);
+  --warn-border: #eea236;
+  --warn-soft: light-dark(#fce5c5, #74572e);
+  --info-soft: light-dark(#d6effc, #323e43);
+  --warn-row: light-dark(#eea236, #74572e);         /* a table row that needs attention */
+  --warn-row-text: light-dark(#222222, #ffffff);
+
+  /* Floating things */
+  --tip: light-dark(#222222, #d4d4d4);
+  --tip-text: light-dark(#ffffff, #222222);
+  --backdrop: rgba(0, 0, 0, .5);
+  --overlay: rgba(9, 13, 17, .6);                   /* over a panel that is loading */
+  --overlay-text: #ffffff;
+  --shadow-menu: 0 3px 7px 0 rgba(0, 0, 0, .133), 0 .6px 2px 0 rgba(0, 0, 0, .1);
+  --shadow-dialog: 0 0 4px 0 light-dark(#aaaaaa, #000000);
+  --shadow-modal: 0 11px 15px -7px rgba(0, 0, 0, .2), 0 24px 38px 3px rgba(0, 0, 0, .14);
+
+  /* Results grid */
+  --grid: light-dark(#ffffff, #282828);
+  --grid-alt: light-dark(#f3f5f9, #333333);
+  --grid-head: light-dark(#bac1cd, #1e1e1e);
+  --grid-head-text: light-dark(#222222, #d4d4d4);
+  --grid-line: light-dark(#dde0e6, #4a4a4a);
+
+  /* Editor */
+  --ed-bg: light-dark(#ffffff, #1e1e1e);
+  --ed-text: light-dark(#222222, #ffffff);
+  --ed-selection: light-dark(#b7dcf0, #536270);
+  --ed-gutter: light-dark(#f3f5f9, #333333);
+  --ed-gutter-text: light-dark(#6b7486, #a0a0a0);
+  --ed-line: light-dark(#edf9ff, #323e43);
+  --ed-mark: #a5cbe2;                               /* underline of the query at the cursor */
+  --tok-keyword: light-dark(#990088, #db7c74);
+  --tok-string: light-dark(#aa1111, #e4e487);
+  --tok-number: light-dark(#8a5a35, #7fcc5c);
+  --tok-comment: light-dark(#aa5500, #7fcc5c);
+  --tok-name: light-dark(#0055aa, #7dc9f1);         /* functions */
+  --tok-operator: light-dark(#222222, #d6aaaa);
+
+  /* Chart series, in order of use */
+  --c1: light-dark(#1f77b4, #4a9ad9);
+  --c2: light-dark(#ff7f0e, #ff9d45);
+  --c3: light-dark(#2ca02c, #55c255);
+  --c4: light-dark(#d62728, #ec6a63);
+  --c5: light-dark(#9467bd, #b48ad6);
+  --c6: light-dark(#17becf, #4fd0de);
+  --c7: light-dark(#8c564b, #c08a7d);
+  --c8: light-dark(#e377c2, #ee9fd6);
+
+  /* Object icons: each kind keeps one hue */
+  --ic-grey: light-dark(#6d7689, #c3c9d6);
+  --ic-blue: light-dark(#2f6fb0, #7db7ee);
+  --ic-gold: light-dark(#a87f14, #e3bd55);
+  --ic-green: light-dark(#2f8a3a, #7fcc83);
+  --ic-red: light-dark(#cc2222, #ee8a7d);
+  --ic-violet: light-dark(#6a4bb0, #b9a0ee);
+  --ic-teal: light-dark(#127f8c, #5fd0dc);
+
+  /* Type */
+  --sans: Roboto, "Helvetica Neue", -apple-system, system-ui, "Segoe UI", Arial, sans-serif;
+  --mono: "Source Code Pro", "SFMono-Regular", Menlo, Consolas, monospace;
+  --fs: 14px;            /* everything unless noted */
+  --fs-tree: 13px;
+  --fs-grid: 12px;
+  --fs-small: 12px;
+  --fs-tip: 11.2px;
+  --track: .15px;        /* letter spacing of text */
+  --track-btn: .4px;     /* and of buttons, tabs in dialogs, menus of the app bar */
+
+  /* Metrics */
+  --appbar-h: 30px;      /* and a line of 1px below it */
+  --rail-w: 39px;
+  --tabbar-h: 31px;
+  --row-h: 24px;         /* tree row */
+  --grid-row-h: 25px;
+  --grid-head-h: 40px;
+  --control-h: 31px;     /* inputs, selects, text buttons */
+  --icon-btn-h: 28px;    /* toolbar buttons; 24px when small */
+  --radius: 4px;
+}
+
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+
+:root[data-theme="high-contrast"] {
+  color-scheme: dark;
+  --bg: #010b15; --bg-empty: #010b15; --bg-canvas: #010b15; --bg-toolbar: #010b15;
+  --bg-header: #010b15; --bg-card: #010b15; --bg-subtle: #1f2932;
+  --border: #a6b7c8; --border-strong: #ffffff;
+  --text: #ffffff; --text-muted: #c1cdd9; --link: #84d6ff; --brand: #84d6ff; --art: #84d6ff;
+  --primary: #84d6ff; --primary-hover: #ffffff; --primary-text: #010b15;
+  --accent: #ffffff; --focus: #f4d35e;
+  --selected: #84d6ff; --selected-text: #010b15; --selected-edge: #ffffff;
+  --hover: #ffffff; --hover-text: #010b15;
+  --btn: #010b15; --btn-text: #ffffff; --btn-border: #ffffff; --btn-hover: #ffffff; --btn-hover-text: #010b15;
+  --input: #010b15; --input-border: #a6b7c8; --input-readonly: #1f2932;
+  --switch-track: #6b6b6b; --scroll-thumb: #c9d0d7; --scroll-track: #c9d0d733;
+  --ok: #45d48a; --ok-border: #45d48a; --ok-soft: #010b15;
+  --bad: #ee7a55; --bad-strong: #ee7a55; --bad-border: #ee7a55; --bad-soft: #010b15;
+  --warn: #f4d35e; --warn-border: #f4d35e; --warn-soft: #010b15; --info-soft: #010b15; --warn-row: #f4d35e; --warn-row-text: #010b15;
+  --tip: #ffffff; --tip-text: #010b15; --shadow-dialog: 0 0 0 1px #ffffff;
+  --grid: #010b15; --grid-alt: #1f2932; --grid-head: #1f2932; --grid-head-text: #ffffff; --grid-line: #a6b7c8;
+  --ed-bg: #010b15; --ed-text: #ffffff; --ed-selection: #4b6175; --ed-gutter: #2d3a48; --ed-gutter-text: #c1cdd9; --ed-line: #063057;
+  --tok-keyword: #f8845f; --tok-string: #eaea43; --tok-number: #45d48a; --tok-comment: #ffad65; --tok-name: #7dc9f1; --tok-operator: #d6aaaa;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0; overflow: hidden; background: var(--bg); color: var(--text);
+  font: 400 var(--fs)/1.43 var(--sans); letter-spacing: var(--track);
+  scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+}
+[hidden] { display: none !important; }
+button, input, select, textarea { font: inherit; letter-spacing: inherit; color: inherit; }
+a { color: var(--link); }
+h1, h2, h3, h4 { margin: 0; font-size: var(--fs); font-weight: 700; line-height: 1.43; }
+p { margin: 0 0 8px; }
+code, pre, kbd, .mono { font-family: var(--mono); letter-spacing: 0; }
+pre { margin: 0; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: -1px; }
+
+/* Small text helpers used by every area */
+.muted { color: var(--text-muted); }
+.small { font-size: var(--fs-small); }
+.nowrap { white-space: nowrap; }
+.grow { flex: 1; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip-link { position: absolute; left: -9999px; top: 0; z-index: 100; background: var(--tip); color: var(--tip-text); padding: 6px 10px; }
+.skip-link:focus { left: 8px; top: 34px; }
+
+/* SQL tokens: the editor, the SQL panel, history and messages share them */
+.tok-kw { color: var(--tok-keyword); font-weight: 600; }
+.tok-fn { color: var(--tok-name); }
+.tok-str { color: var(--tok-string); }
+.tok-num { color: var(--tok-number); }
+.tok-com { color: var(--tok-comment); }
+.tok-op { color: var(--tok-operator); }
+
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { transition-duration: 0s !important; } }

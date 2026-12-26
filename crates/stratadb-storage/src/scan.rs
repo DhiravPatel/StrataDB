@@ -9,14 +9,18 @@
 //! Index structures (Bloom and trigram filters), footers, chunk directories
 //! and shredded-column layout stay behind this interface.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use stratadb_common::{Error, Result, TenantId};
-use stratadb_schema::column::{ColumnData, ColumnId, RawValues, Scope, StrBuilder, StrColumn};
-use stratadb_schema::Value;
+use stratadb_schema::column::{ColumnData, ColumnId, RawValues, Scope, StrBuilder};
+use stratadb_schema::columnar::dictionary;
+use stratadb_schema::text::{RowPicker, TextColumn};
+use stratadb_schema::{Event, Value};
 use stratadb_segment::bloom::BloomField;
 use stratadb_segment::ngram::NgramField;
+use stratadb_segment::select::{Column, Encoded, Select};
 /// Value distribution vocabulary for cardinality estimates (ADR-0049).
 pub use stratadb_segment::sketch::{str_hash, value_hash, DistSet, FieldDist, Hist, HistKind, Hll};
 /// Column statistics vocabulary, re-exported for the planner (which must not
@@ -24,7 +28,7 @@ pub use stratadb_segment::sketch::{str_hash, value_hash, DistSet, FieldDist, His
 pub use stratadb_segment::stats::{Cmp as StatCmp, FieldStats, StatField, StatsSet};
 
 use crate::engine::SegmentHandle;
-use crate::memtable::Chunk;
+use crate::memtable::{Chunk, Part, PartColumns, PartRows, Row};
 
 /// A string-valued field a pruning predicate can name. Storage decides which
 /// fields it actually indexes, and how.
@@ -202,6 +206,19 @@ pub struct ColumnRequest<'a> {
     pub projection: bool,
 }
 
+/// How a scan will use the columns it asks for ([`ScanSource::read_with`]).
+/// Both parts only allow a source to do less work.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadHint<'a> {
+    /// The rows whose values will be used, strictly ascending (`None`: every
+    /// row). The batch still has one entry per row; the others may read as
+    /// missing.
+    pub rows: Option<&'a [u32]>,
+    /// Columns and attribute keys whose values used are all strings may be
+    /// returned as text ([`ColumnBatch::texts`], [`ColumnBatch::key_texts`]).
+    pub text: bool,
+}
+
 /// Decoded columns of one source, one entry per row.
 #[derive(Debug, Default)]
 pub struct ColumnBatch {
@@ -211,6 +228,11 @@ pub struct ColumnBatch {
     pub keys: HashMap<(Scope, String), Vec<Option<Value>>>,
     /// Per-key attribute columns kept encoded (`ColumnRequest::raw_*_keys`).
     pub raw: HashMap<(Scope, String), RawValues>,
+    /// String columns as text instead of in `columns` ([`ReadHint::text`]).
+    pub texts: HashMap<ColumnId, TextColumn>,
+    /// Per-key attribute columns as text instead of in `keys`
+    /// ([`ReadHint::text`]).
+    pub key_texts: HashMap<(Scope, String), TextColumn>,
     /// Stored bytes read to produce the batch.
     pub bytes_read: u64,
     /// Attribute scopes whose keys were all served from dedicated columns.
@@ -237,6 +259,18 @@ pub trait ScanSource: Send + Sync + std::fmt::Debug {
     /// partial batch) if the source belongs to another tenant or cannot be
     /// read.
     fn read(&self, tenant: &TenantId, req: &ColumnRequest<'_>) -> Result<ColumnBatch>;
+    /// [`ScanSource::read`], told which rows will be used and which forms
+    /// are welcome. Corruption anywhere in a chunk that is read still fails
+    /// the read. The default ignores the hint and returns whole columns.
+    fn read_with(
+        &self,
+        tenant: &TenantId,
+        req: &ColumnRequest<'_>,
+        hint: &ReadHint<'_>,
+    ) -> Result<ColumnBatch> {
+        let _ = hint;
+        self.read(tenant, req)
+    }
     /// Estimated memory of the batch `read` would return, so callers can
     /// reserve it before reading (STRATA-SYS-05-005). Computed from
     /// metadata only; no data is read.
@@ -295,9 +329,7 @@ fn slot_bytes(id: ColumnId) -> u64 {
         | ColumnId::SpanId
         | ColumnId::EventId => size_of::<Option<String>>(),
         ColumnId::Body => size_of::<Option<Value>>(),
-        ColumnId::Attributes | ColumnId::ResourceAttributes => {
-            size_of::<std::collections::BTreeMap<String, Value>>()
-        }
+        ColumnId::Attributes | ColumnId::ResourceAttributes => size_of::<BTreeMap<String, Value>>(),
     }) as u64
 }
 
@@ -427,6 +459,15 @@ impl ScanSource for SegmentHandle {
     }
 
     fn read(&self, tenant: &TenantId, req: &ColumnRequest<'_>) -> Result<ColumnBatch> {
+        self.read_with(tenant, req, &ReadHint::default())
+    }
+
+    fn read_with(
+        &self,
+        tenant: &TenantId,
+        req: &ColumnRequest<'_>,
+        hint: &ReadHint<'_>,
+    ) -> Result<ColumnBatch> {
         if !self.owned_by(tenant) {
             return Err(foreign());
         }
@@ -435,6 +476,11 @@ impl ScanSource for SegmentHandle {
             rows: usize::try_from(footer.row_count)
                 .map_err(|_| Error::internal("segment row count exceeds usize"))?,
             ..ColumnBatch::default()
+        };
+        // Selecting every row is reading whole columns.
+        let sel = Select {
+            rows: hint.rows.filter(|r| r.len() < out.rows),
+            text: hint.text,
         };
         // A scope referenced only through specific keys is read per key
         // (shredded chunks, or a projection of the residual map chunk that
@@ -460,11 +506,23 @@ impl ScanSource for SegmentHandle {
                 out.cached_columns += 1;
                 continue;
             }
-            let col = self.reader.read_column(*id)?;
-            if let Some(cc) = self.column_cache() {
-                cc.put(self.entry.id, *id, &col);
+            match self.column_cache() {
+                // With a cache every miss decodes the whole column: a
+                // partial or differently shaped one could not be reused.
+                Some(cc) => {
+                    let col = self.reader.read_column(*id)?;
+                    cc.put(self.entry.id, *id, &col);
+                    out.columns.insert(*id, col);
+                }
+                None => match self.reader.read_column_select(*id, &sel)? {
+                    Column::Data(col) => {
+                        out.columns.insert(*id, col);
+                    }
+                    Column::Text(t) => {
+                        out.texts.insert(*id, t);
+                    }
+                },
             }
-            out.columns.insert(*id, col);
             out.bytes_read += footer.column(*id).map_or(0, |c| c.len);
             // Full maps also read their shredded chunks.
             let scope = match id {
@@ -501,12 +559,15 @@ impl ScanSource for SegmentHandle {
                 match footer.shredded(scope, k) {
                     // Keys needed only as group keys stay encoded.
                     Some(c) if raw_keys.contains(k) => {
-                        if let Some(r) = self.reader.read_shredded_raw(scope, k)? {
-                            out.bytes_read += c.len;
-                            out.raw.insert((scope, k.clone()), r);
-                            continue;
+                        out.bytes_read += c.len;
+                        match self.reader.read_shredded_encoded(c, &sel)? {
+                            Encoded::Values(r) => {
+                                out.raw.insert((scope, k.clone()), r);
+                            }
+                            Encoded::Text(t) => {
+                                out.key_texts.insert((scope, k.clone()), t);
+                            }
                         }
-                        decode.push(k.clone());
                     }
                     _ => decode.push(k.clone()),
                 }
@@ -514,10 +575,17 @@ impl ScanSource for SegmentHandle {
             if decode.is_empty() {
                 continue;
             }
-            let (vals, bytes) = self.reader.read_map_keys(scope, &decode)?;
+            let (vals, bytes) = self.reader.read_map_keys_select(scope, &decode, &sel)?;
             out.bytes_read += bytes;
             for (k, col) in decode.into_iter().zip(vals) {
-                out.keys.insert((scope, k), col);
+                match col {
+                    Column::Data(col) => {
+                        out.keys.insert((scope, k), col.into_values()?);
+                    }
+                    Column::Text(t) => {
+                        out.key_texts.insert((scope, k), t);
+                    }
+                }
             }
         }
         Ok(out)
@@ -584,14 +652,273 @@ impl ScanSource for SegmentHandle {
 }
 
 /// A window of one memtable column chunk, scanned like a tiny unsorted
-/// segment (spec STRATA-ARCH-02-013): pruned by the chunk's zone map (time,
-/// severity), read straight from its columns.
+/// segment (spec STRATA-ARCH-02-013): pruned by zone maps (time, severity).
+/// A window that is exactly one part with column vectors shares them; any
+/// other window copies what is requested out of the parts it covers.
 #[derive(Debug, Clone, Copy)]
 pub struct MemChunk<'a> {
     tenant: &'a TenantId,
     chunk: &'a Chunk,
     from: usize,
     to: usize,
+    /// Number of the part that holds row `from`: a query goes over the
+    /// window's parts several times.
+    first: usize,
+}
+
+/// Where the rows of a [`MemChunk`] are.
+enum MemRows<'a> {
+    /// Rows of one part kept as columns.
+    Columns(&'a PartColumns, Range<usize>),
+    /// Rows of parts without columns.
+    Small(SmallRows<'a>),
+}
+
+/// The rows of a window, part by part. A query passes over them once per
+/// column, so nothing is collected per row up front.
+struct SmallRows<'a> {
+    parts: Vec<Small<'a>>,
+    len: usize,
+}
+
+enum Small<'a> {
+    Slots(&'a [OnceLock<Row>]),
+    /// Rows of the batch `seq`, the first at position `idx` in it.
+    Events(u64, u32, &'a [Event]),
+}
+
+fn missing() -> Error {
+    Error::internal("memtable window misses rows")
+}
+
+impl<'a> SmallRows<'a> {
+    /// `f(seq, idx, event)` of every row; an error, never fewer, if some are
+    /// not there.
+    fn collect<T: Default>(&self, f: impl Fn(u64, u32, &'a Event) -> T) -> Result<Vec<T>> {
+        let mut out = Vec::with_capacity(self.len);
+        let mut absent = false;
+        for p in &self.parts {
+            match *p {
+                // Defaults for absent rows: a known length saves a capacity
+                // check per row.
+                Small::Slots(s) => out.extend(s.iter().map(|slot| match slot.get() {
+                    Some(r) => f(r.seq, r.idx, &r.event),
+                    None => {
+                        absent = true;
+                        T::default()
+                    }
+                })),
+                Small::Events(seq, idx, events) => {
+                    let rows = events.iter().enumerate();
+                    out.extend(rows.map(|(i, e)| f(seq, idx.saturating_add(i as u32), e)));
+                }
+            }
+        }
+        if absent {
+            return Err(missing());
+        }
+        Ok(out)
+    }
+
+    /// `f` of the rows in `sel` (ascending), the others missing.
+    fn pick<T: Default>(&self, sel: &[u32], f: impl Fn(&'a Event) -> T) -> Result<Vec<T>> {
+        let mut out = Vec::new();
+        out.resize_with(self.len, T::default);
+        let mut sel = sel.iter().map(|i| *i as usize).peekable();
+        let mut start = 0;
+        for p in &self.parts {
+            let len = match p {
+                Small::Slots(s) => s.len(),
+                Small::Events(_, _, e) => e.len(),
+            };
+            while let Some(i) = sel.next_if(|i| *i < start + len) {
+                out[i] = f(match p {
+                    Small::Slots(s) => &s[i - start].get().ok_or_else(missing)?.event,
+                    Small::Events(_, _, e) => &e[i - start],
+                });
+            }
+            start += len;
+        }
+        Ok(out)
+    }
+
+    fn sum(&self, f: impl Fn(&Event) -> usize) -> usize {
+        let part = |p: &Small<'_>| match p {
+            Small::Slots(s) => {
+                let rows = s.iter().filter_map(OnceLock::get);
+                rows.map(|r| f(&r.event)).sum::<usize>()
+            }
+            Small::Events(_, _, e) => e.iter().map(&f).sum(),
+        };
+        self.parts.iter().map(part).sum()
+    }
+}
+
+/// `f` of the rows in `sel`, the others of `0..n` missing.
+fn picked<T: Default>(n: usize, sel: &[u32], f: impl Fn(usize) -> T) -> Vec<T> {
+    let mut out = Vec::new();
+    out.resize_with(n, T::default);
+    for i in sel.iter().map(|i| *i as usize) {
+        out[i] = f(i);
+    }
+    out
+}
+
+/// Column `$f` of the rows `$rows` as a vector of `$x` (an expression over
+/// `$v`, a row's value by reference); of the rows in `$sel` only, if given.
+macro_rules! collect {
+    ($rows:expr, $sel:expr, $f:ident, $v:ident => $x:expr) => {
+        match ($rows, $sel) {
+            (MemRows::Columns(c, r), None) => {
+                c.$f[r.clone()].iter().map(|$v| $x).collect::<Vec<_>>()
+            }
+            (MemRows::Small(s), None) => s.collect(|_, _, e| {
+                let $v = &e.$f;
+                $x
+            })?,
+            (MemRows::Columns(c, r), Some(sel)) => {
+                let col = &c.$f[r.clone()];
+                picked(col.len(), sel, |i| {
+                    let $v = &col[i];
+                    $x
+                })
+            }
+            (MemRows::Small(s), Some(sel)) => s.pick(sel, |e| {
+                let $v = &e.$f;
+                $x
+            })?,
+        }
+    };
+}
+
+/// The sum of `$x` over the rows, as [`collect`].
+macro_rules! total {
+    ($rows:expr, $f:ident, $v:ident => $x:expr) => {
+        match $rows {
+            MemRows::Columns(c, r) => c.$f[r.clone()].iter().map(|$v| $x).sum::<usize>(),
+            MemRows::Small(s) => s.sum(|e| {
+                let $v = &e.$f;
+                $x
+            }),
+        }
+    };
+}
+
+impl MemRows<'_> {
+    /// Column `id` of these rows, copied. Only the rows in `sel`, if given,
+    /// where a value is worth skipping.
+    fn column(&self, id: ColumnId, sel: Option<&[u32]>) -> Result<ColumnData> {
+        Ok(match id {
+            ColumnId::Service => strs(collect!(self, None, service, s => s.as_deref()), true)?,
+            ColumnId::SeverityText => {
+                strs(collect!(self, None, severity_text, s => s.as_deref()), true)?
+            }
+            ColumnId::TraceId => strs(collect!(self, sel, trace_id, s => s.as_deref()), false)?,
+            ColumnId::SpanId => strs(collect!(self, sel, span_id, s => s.as_deref()), false)?,
+            ColumnId::EventId => strs(collect!(self, sel, event_id, s => s.as_deref()), false)?,
+            ColumnId::EventTime => ints(collect!(self, None, event_time, t => *t)),
+            ColumnId::IngestTime => ints(collect!(self, None, ingest_time, t => *t)),
+            ColumnId::SchemaVersion => {
+                ints(collect!(self, None, schema_version, v => i64::from(*v)))
+            }
+            ColumnId::Severity => ColumnData::U8s(Arc::new(match self {
+                MemRows::Columns(c, r) => c.severity[r.clone()].to_vec(),
+                MemRows::Small(s) => s.collect(|_, _, e| e.severity.as_u8())?,
+            })),
+            ColumnId::Body => {
+                ColumnData::Values(Arc::new(collect!(self, sel, body, v => v.clone())))
+            }
+            ColumnId::Attributes => {
+                ColumnData::Maps(Arc::new(collect!(self, sel, attributes, m => m.clone())))
+            }
+            ColumnId::ResourceAttributes => ColumnData::Maps(Arc::new(
+                collect!(self, sel, resource_attributes, m => m.clone()),
+            )),
+            ColumnId::Seq => ints(match self {
+                MemRows::Columns(c, r) => vec![c.seq as i64; r.len()],
+                MemRows::Small(s) => s.collect(|seq, _, _| seq as i64)?,
+            }),
+            ColumnId::Idx => ints(match self {
+                MemRows::Columns(c, r) => r.clone().map(|i| i64::from(c.idx) + i as i64).collect(),
+                MemRows::Small(s) => s.collect(|_, idx, _| i64::from(idx))?,
+            }),
+        })
+    }
+
+    /// Heap bytes [`Self::column`] copies for column `id`, besides the
+    /// slots.
+    fn payload(&self, id: ColumnId) -> usize {
+        let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        let map = |m: &BTreeMap<String, Value>| {
+            m.iter()
+                .map(|(k, v)| k.len() + 32 + v.approx_size())
+                .sum::<usize>()
+        };
+        match id {
+            ColumnId::Service => total!(self, service, s => text(s)),
+            ColumnId::SeverityText => total!(self, severity_text, s => text(s)),
+            ColumnId::TraceId => total!(self, trace_id, s => text(s)),
+            ColumnId::SpanId => total!(self, span_id, s => text(s)),
+            ColumnId::EventId => total!(self, event_id, s => text(s)),
+            ColumnId::Body => total!(self, body, v => v.as_ref().map_or(0, Value::approx_size)),
+            ColumnId::Attributes => total!(self, attributes, m => map(m)),
+            ColumnId::ResourceAttributes => total!(self, resource_attributes, m => map(m)),
+            _ => 0,
+        }
+    }
+
+    /// The values of one attribute key (in the rows in `sel`, if given).
+    fn key(&self, scope: Scope, key: &str, sel: Option<&[u32]>) -> Result<Vec<Option<Value>>> {
+        Ok(match scope {
+            Scope::Attributes => collect!(self, sel, attributes, m => m.get(key).cloned()),
+            Scope::Resource => {
+                collect!(self, sel, resource_attributes, m => m.get(key).cloned())
+            }
+        })
+    }
+
+    fn key_payload(&self, scope: Scope, key: &str) -> usize {
+        let size = |m: &BTreeMap<String, Value>| m.get(key).map_or(0, Value::approx_size);
+        match scope {
+            Scope::Attributes => total!(self, attributes, m => size(m)),
+            Scope::Resource => total!(self, resource_attributes, m => size(m)),
+        }
+    }
+}
+
+fn ints(v: Vec<i64>) -> ColumnData {
+    ColumnData::Ints(Arc::new(v))
+}
+
+/// A string column. `repeats`: its values are worth dictionary-encoding when
+/// they are few.
+fn strs(vals: Vec<Option<&str>>, repeats: bool) -> Result<ColumnData> {
+    if repeats {
+        if let Some(c) = dictionary(vals.iter().copied()) {
+            return Ok(ColumnData::Strs(c));
+        }
+    }
+    let bytes = vals.iter().flatten().map(|s| s.len()).sum();
+    let mut b = StrBuilder::with_capacity(vals.len(), bytes);
+    for v in vals {
+        b.push(v)?;
+    }
+    Ok(ColumnData::Strs(b.finish()))
+}
+
+/// Column `id` of `c` when a query can use it as it is.
+fn shared_column(c: &PartColumns, id: ColumnId) -> Option<ColumnData> {
+    Some(match id {
+        ColumnId::EventTime => ColumnData::Ints(Arc::clone(&c.event_time)),
+        ColumnId::IngestTime => ColumnData::Ints(Arc::clone(&c.ingest_time)),
+        ColumnId::Severity => ColumnData::U8s(Arc::clone(&c.severity)),
+        ColumnId::Service => ColumnData::Strs(c.service_dict.clone()?),
+        ColumnId::SeverityText => ColumnData::Strs(c.severity_text_dict.clone()?),
+        ColumnId::Body => ColumnData::Values(Arc::clone(&c.body)),
+        ColumnId::Attributes => ColumnData::Maps(Arc::clone(&c.attributes)),
+        ColumnId::ResourceAttributes => ColumnData::Maps(Arc::clone(&c.resource_attributes)),
+        _ => return None,
+    })
 }
 
 impl<'a> MemChunk<'a> {
@@ -601,85 +928,82 @@ impl<'a> MemChunk<'a> {
             chunk,
             from,
             to,
+            first: chunk.part_number(from),
         }
     }
 
-    fn ids(&self) -> std::ops::Range<usize> {
-        self.from..self.to
+    fn len(&self) -> usize {
+        self.to - self.from
     }
 
-    fn strs(&self, f: impl Fn(&Chunk, usize) -> Result<&Option<String>>) -> Result<StrColumn> {
-        let mut b = StrBuilder::with_capacity(self.to - self.from, 0);
-        for i in self.ids() {
-            b.push(f(self.chunk, i)?.as_deref())?;
+    fn parts(&self) -> impl Iterator<Item = (&'a Part, Range<usize>)> {
+        self.chunk.parts_from(self.first, self.from..self.to)
+    }
+
+    /// The part this window is exactly, if it is one.
+    fn whole_part(&self) -> Option<&'a Part> {
+        let (p, r) = self.parts().next()?;
+        (r.len() == p.len && p.len == self.len()).then_some(p)
+    }
+
+    /// The columns to share: those of a window that is one whole part.
+    fn shared(&self) -> Option<&'a PartColumns> {
+        match &self.whole_part()?.rows {
+            PartRows::Columns(c) => Some(c),
+            _ => None,
         }
-        Ok(b.finish())
     }
 
-    /// Column `id` of this window.
-    fn column(&self, id: ColumnId) -> Result<ColumnData> {
-        let c = self.chunk;
-        let ints =
-            |f: &dyn Fn(usize) -> i64| ColumnData::Ints(Arc::new(self.ids().map(f).collect()));
-        Ok(match id {
-            ColumnId::EventTime => ints(&|i| c.event_time(i)),
-            ColumnId::IngestTime => ints(&|i| c.ingest_time(i)),
-            ColumnId::SchemaVersion => ints(&|i| i64::from(c.schema_version(i))),
-            ColumnId::Seq => ints(&|i| c.seq(i) as i64),
-            ColumnId::Idx => ints(&|i| i64::from(c.idx(i))),
-            ColumnId::Severity => {
-                ColumnData::U8s(Arc::new(self.ids().map(|i| c.severity(i)).collect()))
+    /// The window's rows; an error, never fewer, if some are not there.
+    fn mem_rows(&self) -> Result<MemRows<'a>> {
+        let mut parts = Vec::new();
+        let mut len = 0;
+        for (p, r) in self.parts() {
+            len += r.len();
+            parts.push(match &p.rows {
+                PartRows::Columns(c) if r.len() == self.len() => return Ok(MemRows::Columns(c, r)),
+                PartRows::Columns(_) => return Err(missing()),
+                PartRows::Slots(s) => Small::Slots(&s[r]),
+                PartRows::Events { seq, idx, events } => {
+                    Small::Events(*seq, idx.saturating_add(r.start as u32), &events[r])
+                }
+            });
+        }
+        if len != self.len() {
+            return Err(missing());
+        }
+        Ok(MemRows::Small(SmallRows { parts, len }))
+    }
+
+    /// The scopes `req` references only through specific keys, with those
+    /// keys.
+    fn key_scopes<'r>(
+        req: &ColumnRequest<'r>,
+    ) -> impl Iterator<Item = (Scope, &'r BTreeSet<String>)> {
+        [
+            (Scope::Attributes, req.attr_keys, req.whole_attributes),
+            (Scope::Resource, req.resource_keys, req.whole_resource),
+        ]
+        .into_iter()
+        .filter(|(_, keys, whole)| !whole && !keys.is_empty())
+        .map(|(scope, keys, _)| (scope, keys))
+    }
+
+    /// The columns of `req` that a window without shared columns returns
+    /// whole: all but the maps served as separate keys.
+    fn whole_columns<'r>(req: &ColumnRequest<'r>) -> impl Iterator<Item = ColumnId> + 'r {
+        let (mut attr, mut res) = (false, false);
+        for (scope, _) in Self::key_scopes(req) {
+            match scope {
+                Scope::Attributes => attr = true,
+                Scope::Resource => res = true,
             }
-            ColumnId::Service => ColumnData::Strs(self.strs(Chunk::service)?),
-            ColumnId::SeverityText => ColumnData::Strs(self.strs(Chunk::severity_text)?),
-            ColumnId::TraceId => ColumnData::Strs(self.strs(Chunk::trace_id)?),
-            ColumnId::SpanId => ColumnData::Strs(self.strs(Chunk::span_id)?),
-            ColumnId::EventId => ColumnData::Strs(self.strs(Chunk::event_id)?),
-            ColumnId::Body => ColumnData::Values(Arc::new(
-                self.ids()
-                    .map(|i| c.body(i).cloned())
-                    .collect::<Result<_>>()?,
-            )),
-            ColumnId::Attributes => ColumnData::Maps(Arc::new(
-                self.ids()
-                    .map(|i| c.attributes(i).cloned())
-                    .collect::<Result<_>>()?,
-            )),
-            ColumnId::ResourceAttributes => ColumnData::Maps(Arc::new(
-                self.ids()
-                    .map(|i| c.resource_attributes(i).cloned())
-                    .collect::<Result<_>>()?,
-            )),
+        }
+        req.columns.iter().copied().filter(move |id| match id {
+            ColumnId::Attributes => !attr,
+            ColumnId::ResourceAttributes => !res,
+            _ => true,
         })
-    }
-
-    /// Heap bytes of column `id` in this window (for the read estimate).
-    fn payload(&self, id: ColumnId) -> usize {
-        let c = self.chunk;
-        let opt =
-            |r: Result<&Option<String>>| r.ok().and_then(|s| s.as_ref()).map_or(0, String::len);
-        let map = |r: Result<&std::collections::BTreeMap<String, Value>>| {
-            r.map_or(0, |m| {
-                m.iter().map(|(k, v)| k.len() + 32 + v.approx_size()).sum()
-            })
-        };
-        self.ids()
-            .map(|i| match id {
-                ColumnId::Service => opt(c.service(i)),
-                ColumnId::SeverityText => opt(c.severity_text(i)),
-                ColumnId::TraceId => opt(c.trace_id(i)),
-                ColumnId::SpanId => opt(c.span_id(i)),
-                ColumnId::EventId => opt(c.event_id(i)),
-                ColumnId::Body => c
-                    .body(i)
-                    .ok()
-                    .and_then(Option::as_ref)
-                    .map_or(0, Value::approx_size),
-                ColumnId::Attributes => map(c.attributes(i)),
-                ColumnId::ResourceAttributes => map(c.resource_attributes(i)),
-                _ => 0,
-            })
-            .sum()
     }
 }
 
@@ -693,8 +1017,27 @@ impl ScanSource for MemChunk<'_> {
     }
 
     fn event_time_range(&self) -> (i64, i64) {
-        let t = self.ids().map(|i| self.chunk.event_time(i));
-        (t.clone().min().unwrap_or(0), t.max().unwrap_or(0))
+        let mut range = (i64::MAX, i64::MIN);
+        for (p, r) in self.parts() {
+            let mut see = |t: (i64, i64)| range = (range.0.min(t.0), range.1.max(t.1));
+            match &p.rows {
+                _ if r.len() == p.len => see(p.zone().0),
+                PartRows::Slots(s) => {
+                    let times = s[r].iter().filter_map(OnceLock::get);
+                    times.for_each(|r| see((r.event.event_time, r.event.event_time)));
+                }
+                PartRows::Events { events, .. } => {
+                    let times = events[r].iter().map(|e| e.event_time);
+                    times.for_each(|t| see((t, t)));
+                }
+                PartRows::Columns(c) => c.event_time[r].iter().for_each(|t| see((*t, *t))),
+            }
+        }
+        if range.0 <= range.1 {
+            range
+        } else {
+            (0, 0)
+        }
     }
 
     fn best_key(&self, field: &SortField, descending: bool) -> Option<Option<Value>> {
@@ -708,57 +1051,116 @@ impl ScanSource for MemChunk<'_> {
     }
 
     fn seq_range(&self) -> (u64, u64) {
-        let s = self.ids().map(|i| self.chunk.seq(i));
-        (s.clone().min().unwrap_or(0), s.max().unwrap_or(0))
+        self.parts()
+            .map(|(p, r)| p.seqs(r))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .unwrap_or((0, 0))
     }
 
-    /// Zone-map pruning: the chunk's time range and severity set cover all
-    /// its rows (also those not yet visible), so a miss is sound. Required
-    /// attribute keys are not tracked in memtable chunks.
+    /// Zone-map pruning, by the chunk (its time range and severity set cover
+    /// all its rows, also those not yet visible, so a miss is sound), then
+    /// by the part when the window is one. Required attribute keys are not
+    /// tracked in memtable chunks.
     fn prune(&self, p: &Pruning) -> Option<Pruned> {
-        let ((lo, hi), _, sevs) = self.chunk.zone();
-        if lo > hi {
-            return None;
-        }
-        if p.time_lo.is_some_and(|t| hi < t) || p.time_hi.is_some_and(|t| lo > t) {
-            return Some(Pruned::Time);
-        }
-        if let Some(want) = &p.severities {
-            if !want.iter().any(|s| *s < 32 && sevs & (1u32 << s) != 0) {
-                return Some(Pruned::Severity);
+        let miss = |(lo, hi): (i64, i64), sevs: u32| {
+            if lo > hi {
+                return None;
             }
-        }
-        None
-    }
-
-    /// Whole columns only: attribute maps are in memory already, so per-key
-    /// requests are served from the maps by the executor.
-    fn read(&self, tenant: &TenantId, req: &ColumnRequest<'_>) -> Result<ColumnBatch> {
-        if !self.owned_by(tenant) {
-            return Err(foreign());
-        }
-        Ok(ColumnBatch {
-            rows: self.to - self.from,
-            columns: req
-                .columns
-                .iter()
-                .map(|id| Ok((*id, self.column(*id)?)))
-                .collect::<Result<_>>()?,
-            ..ColumnBatch::default()
+            if p.time_lo.is_some_and(|t| hi < t) || p.time_hi.is_some_and(|t| lo > t) {
+                return Some(Pruned::Time);
+            }
+            if let Some(want) = &p.severities {
+                if !want.iter().any(|s| *s < 32 && sevs & (1u32 << s) != 0) {
+                    return Some(Pruned::Severity);
+                }
+            }
+            None
+        };
+        let (time, _, sevs) = self.chunk.zone();
+        miss(time, sevs).or_else(|| {
+            let (time, _, sevs) = self.whole_part()?.zone();
+            miss(time, sevs)
         })
     }
 
-    /// Cloned column data: the slots plus the payload of the requested
-    /// columns only.
+    /// A window that is one whole part shares its columns, whole attribute
+    /// maps included (the executor looks the keys up in them). Any other
+    /// window copies the requested columns, and of a scope referenced only
+    /// through specific keys just those keys' values, as a segment does: the
+    /// maps are in memory, so this does not depend on
+    /// [`ColumnRequest::projection`].
+    fn read(&self, tenant: &TenantId, req: &ColumnRequest<'_>) -> Result<ColumnBatch> {
+        self.read_with(tenant, req, &ReadHint::default())
+    }
+
+    /// Copies ids, bodies, maps and attribute values of the selected rows
+    /// only. Strings are never returned as text: they are not in one buffer.
+    fn read_with(
+        &self,
+        tenant: &TenantId,
+        req: &ColumnRequest<'_>,
+        hint: &ReadHint<'_>,
+    ) -> Result<ColumnBatch> {
+        if !self.owned_by(tenant) {
+            return Err(foreign());
+        }
+        let sel = hint.rows;
+        // Fails unless the selection is ascending and in range.
+        RowPicker::new(sel, self.len())?;
+        let mut out = ColumnBatch {
+            rows: self.len(),
+            ..ColumnBatch::default()
+        };
+        if let Some(c) = self.shared() {
+            let rows = MemRows::Columns(c, 0..self.len());
+            for &id in req.columns {
+                let col = match shared_column(c, id) {
+                    Some(col) => col,
+                    None => rows.column(id, sel)?,
+                };
+                out.columns.insert(id, col);
+            }
+            return Ok(out);
+        }
+        let rows = self.mem_rows()?;
+        for id in Self::whole_columns(req) {
+            out.columns.insert(id, rows.column(id, sel)?);
+        }
+        for (scope, keys) in Self::key_scopes(req) {
+            for k in keys {
+                out.keys
+                    .insert((scope, k.clone()), rows.key(scope, k, sel)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The bytes `read` copies: the slots plus the payload of the requested
+    /// columns and keys. Columns shared with the memtable cost nothing here;
+    /// they are charged to the ingest memory until the memtable is flushed.
     fn estimated_read_bytes(&self, req: &ColumnRequest<'_>) -> u64 {
-        let rows = (self.to - self.from) as u64;
-        req.columns
-            .iter()
-            .map(|id| {
-                rows.saturating_mul(slot_bytes(*id))
-                    .saturating_add(self.payload(*id) as u64)
-            })
-            .fold(0u64, u64::saturating_add)
+        let slots = |id| self.rows().saturating_mul(slot_bytes(id));
+        let column = |rows: &MemRows<'_>, id| slots(id).saturating_add(rows.payload(id) as u64);
+        if let Some(c) = self.shared() {
+            let rows = MemRows::Columns(c, 0..self.len());
+            return req
+                .columns
+                .iter()
+                .filter(|id| shared_column(c, **id).is_none())
+                .map(|id| column(&rows, *id))
+                .fold(0, u64::saturating_add);
+        }
+        // `read` fails without its rows.
+        let Ok(rows) = self.mem_rows() else { return 0 };
+        let keys = Self::key_scopes(req)
+            .flat_map(|(scope, keys)| keys.iter().map(move |k| (scope, k)))
+            .map(|(scope, k)| {
+                slots(ColumnId::Body).saturating_add(rows.key_payload(scope, k) as u64)
+            });
+        Self::whole_columns(req)
+            .map(|id| column(&rows, id))
+            .chain(keys)
+            .fold(0, u64::saturating_add)
     }
 }
 

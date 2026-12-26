@@ -14,6 +14,11 @@ See ADR-0009 for the mode table. Additional facts operators must know:
   all of its previously written bytes durable. WAL v2 records the fsync
   watermark in every frame so recovery can prove an out-of-order tail was never
   synced (docs/storage-format/wal-v2.md).
+- **Process crash, then power loss:** what a killed process left un-synced is
+  still in the page cache when the next process starts, so recovery reads it
+  and power loss can still take it. Before relying on it, opening a database
+  fsyncs the data directory (`MANIFEST`, `KEYRING` and directory entries),
+  `segments/`, `wal/`, and the last WAL segment.
 - **Not covered:** loss or corruption of the disk/machine. Single-node
   StrataDB cannot protect against it; keep backups in a separate failure domain.
 - **Platform assumptions:** 512-byte sector writes are atomic; atomic `rename(2)` within a directory; directory
@@ -25,6 +30,8 @@ See ADR-0009 for the mode table. Additional facts operators must know:
 - **Visibility:** a write is query-visible when acknowledged. A query sees a
   snapshot: committed segments + memtable rows at the snapshot instant, with
   no row missing or duplicated across a concurrent flush.
-- **Disk full:** surfaces as `resource_exhausted` (retryable) on the write
-  that hit it, and poisons the WAL (restart required). Disk high-watermark
-  admission control is not implemented yet (docs/project/KNOWN_LIMITATIONS.md).
+- **Disk full:** writes are refused with a retryable `resource_exhausted` while
+  free space is below the reserve: the larger of `disk_reserve_bytes` (512 MiB)
+  and `disk_reserve_ratio` (2 %) of the volume. Reads and flushes go on. If the
+  volume fills anyway (another process, say), the write that hits it fails and
+  poisons the WAL (restart required).

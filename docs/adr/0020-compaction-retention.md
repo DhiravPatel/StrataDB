@@ -15,7 +15,8 @@ unexpired keys.
 - **Compaction policy:** per tenant, segments < 16 MiB are candidates; when ≥ 4
   exist, merge the oldest (by min_seq) up to 32 inputs / 64 MiB. One group per
   tenant per pass; the background thread runs a pass after each flush check,
-  so flushes keep priority and a pass is bounded.
+  and a pass ends after the merge in progress when a flush is due, so
+  flushes keep priority (ADR-0059).
 - **Retention:** per-tenant policy `{max_age_ms, hold}` in the manifest (plus an
   optional server-wide default). Every `retention_interval` (60 s): segments
   entirely older than the cutoff are dropped; straddling segments are

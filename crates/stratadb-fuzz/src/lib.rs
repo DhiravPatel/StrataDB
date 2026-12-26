@@ -61,8 +61,9 @@ pub fn fuzz_segment(data: &[u8]) {
     let p = dir.path().join("s.sseg");
     std::fs::write(&p, data).unwrap();
     if let Ok(r) = stratadb_segment::SegmentReader::open(&p) {
-        let _ = r.verify();
-        let _ = r.read_rows();
+        // Verification does not materialize rows, but vouches for them.
+        let verified = r.verify().is_ok();
+        assert!(r.read_rows().is_ok() || !verified);
         if let Some(x) = r.footer().extension(stratadb_segment::bloom::EXT_BLOOM) {
             if let Ok(b) = stratadb_segment::bloom::BloomSet::decode(&x.data) {
                 for f in b.fields() {
@@ -88,7 +89,9 @@ pub fn fuzz_segment_internals(data: &[u8]) {
     let _ = h::decode_footer(data, 3);
     if data.len() >= 4 {
         let (col, enc, rows) = (u16::from(data[0] % 16), data[1] % 8, usize::from(data[2]));
-        let _ = h::decode_column(col, enc, &data[3..], rows);
+        let decoded = h::decode_column(col, enc, &data[3..], rows);
+        let checked = h::check_column(col, enc, &data[3..], rows);
+        assert_eq!(decoded.is_ok(), checked.is_ok());
         let raw = usize::from(data[3]) * 64;
         if let Ok(out) = h::decompress(&data[4..], raw) {
             let _ = h::decode_column(col, enc, &out, rows);
@@ -192,32 +195,41 @@ pub fn fuzz_query(data: &[u8]) {
 }
 
 pub fn fuzz_json_event(data: &[u8]) {
-    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) {
-        let _ = stratadb_schema::json::event_from_json(
-            &v,
-            &tenant(),
-            1_795_170_600_000_000_000,
-            &Limits::default(),
-        );
-        let _ = stratadb_schema::otlp::map_export_request(
-            &v,
-            &tenant(),
-            1_795_170_600_000_000_000,
-            &Limits::default(),
-        );
+    let (t, now, lim) = (tenant(), 1_795_170_600_000_000_000, Limits::default());
+    if let Ok(text) = std::str::from_utf8(data) {
+        // Mapping the text directly must not differ from mapping parsed JSON.
+        // One exception: `Value` replaces an object whose first key is
+        // serde_json's `raw_value` marker by the JSON in its string (axum turns
+        // that feature on). The direct mapping keeps the object as sent.
+        let direct = stratadb_schema::json::event_from_str(text, &t, now, &lim);
+        match serde_json::from_str::<serde_json::Value>(text) {
+            _ if text.contains("$serde_json::private::") => {}
+            Ok(v) => {
+                let parsed = stratadb_schema::json::event_from_json(&v, &t, now, &lim);
+                assert_eq!(format!("{direct:?}"), format!("{parsed:?}"));
+            }
+            Err(e) => assert_eq!(
+                direct.map_err(|e| e.to_string()),
+                Err(
+                    stratadb_common::Error::invalid_input(format!("invalid JSON: {e}")).to_string()
+                )
+            ),
+        }
+        if let Ok(events) = stratadb_schema::json::events_from_document(text, &t, now, &lim) {
+            events.for_each(drop);
+        }
     }
+    let _ = stratadb_schema::otlp::events_from_json(data, &t, now, &lim);
 }
 
 /// OTLP/HTTP protobuf decoding + mapping.
 pub fn fuzz_otlp_proto(data: &[u8]) {
-    if let Ok(v) = stratadb_schema::otlp_proto::decode_export_request(data) {
-        let _ = stratadb_schema::otlp::map_export_request(
-            &v,
-            &tenant(),
-            1_795_170_600_000_000_000,
-            &Limits::default(),
-        );
-    }
+    let _ = stratadb_schema::otlp_proto::events_from_protobuf(
+        data,
+        &tenant(),
+        1_795_170_600_000_000_000,
+        &Limits::default(),
+    );
 }
 
 pub fn fuzz_config(data: &[u8]) {

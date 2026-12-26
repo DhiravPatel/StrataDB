@@ -90,7 +90,11 @@ fn crash_child() {
 }
 
 fn recovered(dir: &Path) -> BTreeMap<usize, BTreeSet<usize>> {
-    let e = Engine::open(opts(dir)).expect("recovery open");
+    recovered_with(opts(dir))
+}
+
+fn recovered_with(o: EngineOptions) -> BTreeMap<usize, BTreeSet<usize>> {
+    let e = Engine::open(o).expect("recovery open");
     let rows = e.snapshot(&tenant()).scan_all().expect("scan");
     let mut seen = BTreeSet::new();
     let mut by_batch: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
@@ -109,13 +113,13 @@ fn recovered(dir: &Path) -> BTreeMap<usize, BTreeSet<usize>> {
     by_batch
 }
 
-fn run_case(failpoint: &str) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = tempfile::tempdir().unwrap();
+/// Run the test `child` on `dir` in a process of its own, which `failpoint`
+/// must kill; returns what it printed.
+fn run_killed(child: &str, env: &str, dir: &Path, failpoint: &str) -> String {
     let exe = std::env::current_exe().unwrap();
     let out = Command::new(exe)
-        .args(["crash_child", "--exact", "--nocapture", "--test-threads=1"])
-        .env(DIR_ENV, dir.path())
+        .args([child, "--exact", "--nocapture", "--test-threads=1"])
+        .env(env, dir)
         .env("STRATADB_FAILPOINTS", failpoint)
         .output()
         .unwrap();
@@ -131,6 +135,13 @@ fn run_case(failpoint: &str) {
         "{failpoint}: child did not exit via failpoint\nstderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    stdout.into_owned()
+}
+
+fn run_case(failpoint: &str) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let stdout = run_killed("crash_child", DIR_ENV, dir.path(), failpoint);
     let acked: BTreeSet<usize> = stdout
         .lines()
         // libtest may print "test crash_child ... " on the same line as the first ACK.
@@ -250,4 +261,97 @@ fn child_completes_without_failpoints() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("DONE"));
     let got = recovered(dir.path());
     assert_eq!(got.len(), BATCHES);
+}
+
+const ENCRYPT_DIR_ENV: &str = "STRATADB_CRASH_ENCRYPT_DIR";
+
+fn encrypted_opts(dir: &Path) -> EngineOptions {
+    let mut o = opts(dir);
+    o.encryption = Some(std::sync::Arc::new(stratadb_crypto::StaticKeyProvider(
+        stratadb_crypto::SecretKey::from_bytes([7; 32]),
+    )));
+    o
+}
+
+/// Child: `strata upgrade` of a plaintext directory with a key. A no-op unless
+/// launched by `crash_while_encrypting`.
+#[test]
+fn encrypt_child() {
+    let Ok(dir) = std::env::var(ENCRYPT_DIR_ENV) else {
+        return;
+    };
+    let e = Engine::open(encrypted_opts(Path::new(&dir))).expect("child open");
+    e.upgrade_segments(false).expect("child upgrade");
+    println!("DONE");
+}
+
+/// The upgrade that encrypts a plaintext directory (ADR-0024) deletes the
+/// plaintext files, WAL included. Killed at any step it loses no event, no
+/// idempotency key and no sequence number, and repeating it leaves nothing in
+/// the clear.
+#[test]
+fn crash_while_encrypting() {
+    // Whether the rows of the WAL are in segments already: the flush of the
+    // upgrade deletes the WAL otherwise, before the step that is there for it.
+    const CASES: &[(&str, bool)] = &[
+        ("keyring::before_rename=exit@1", false),
+        ("keyring::after_rename=exit@1", false),
+        ("wal::rotate::after_create=exit@1", false),
+        ("flush::after_freeze=exit@1", false),
+        ("segment::torn_write=exit@1", false),
+        ("flush::after_segment_write=exit@1", false),
+        ("manifest::before_rename=exit@1", false),
+        ("manifest::after_rename=exit@1", false),
+        ("flush::after_manifest_commit=exit@1", false),
+        ("wal::reclaim::after_delete=exit@1", false),
+        ("wal::reclaim::after_delete=exit@2", false),
+        ("compaction::after_output_write=exit@1", false),
+        ("compaction::after_output_write=exit@2", false),
+        ("compaction::after_manifest_commit=exit@1", false),
+        ("compaction::after_delete_obsolete=exit@1", false),
+        ("upgrade::before_wal_reclaim=exit@1", false),
+        ("upgrade::before_wal_reclaim=exit@1", true),
+        ("wal::reclaim::after_delete=exit@1", true),
+    ];
+    const N: usize = 40;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for &(failpoint, flushed) in CASES {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let write = |e: &Engine, b: usize| {
+            let batch = (0..PER_BATCH).map(|j| event(b, j)).collect();
+            e.write_batch_idempotent(&tenant(), batch, key(b)).unwrap()
+        };
+        let e = Engine::open(opts(dir)).unwrap();
+        for b in 0..N {
+            assert_eq!(write(&e, b).commit_seq, b as u64 + 1);
+            if b == 3 || b == 7 || (flushed && b == N - 1) {
+                e.flush().unwrap();
+            }
+        }
+        drop(e);
+
+        run_killed("encrypt_child", ENCRYPT_DIR_ENV, dir, failpoint);
+
+        let all: BTreeMap<_, _> = (0..N).map(|b| (b, (0..PER_BATCH).collect())).collect();
+        if !stratadb_crypto::Keyring::exists(dir) {
+            assert_eq!(recovered(dir), all, "{failpoint}: without the key");
+        }
+        assert_eq!(recovered_with(encrypted_opts(dir)), all, "{failpoint}");
+        let e = Engine::open(encrypted_opts(dir)).unwrap();
+        e.upgrade_segments(false).unwrap();
+        let left = stratadb_storage::plaintext_files(dir).unwrap();
+        assert!(left.is_empty(), "{failpoint}: {left:?}");
+        drop(e);
+        assert_eq!(recovered_with(encrypted_opts(dir)), all, "{failpoint}");
+        let e = Engine::open(encrypted_opts(dir)).unwrap();
+        for b in 0..N {
+            let r = write(&e, b);
+            assert!(r.duplicate, "{failpoint}: retry of batch {b}");
+            assert_eq!(r.commit_seq, b as u64 + 1, "{failpoint}");
+        }
+        assert_eq!(write(&e, N).commit_seq, N as u64 + 1, "{failpoint}");
+        e.flush().unwrap();
+        e.verify().unwrap();
+    }
 }

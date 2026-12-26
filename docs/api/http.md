@@ -5,14 +5,16 @@ Base path `/api/v1`. JSON bodies. TLS: start with `--tls-cert cert.pem
 insecure flag is given; ADR-0021). Security-relevant calls are recorded in
 the audit log (ADR-0022). All data endpoints require
 `Authorization: Bearer <token>`; the tenant is taken from the token.
-OpenAPI 3.1 document: [openapi.json](openapi.json) (a test asserts every documented route exists).
+OpenAPI 3.1 document: [openapi.json](openapi.json) (a test asserts that it lists exactly the
+operations the server routes, and that each path appears on this page).
 
 | Method | Path | Permission | Notes |
 |--------|------|------------|-------|
 | GET | `/health` | none | liveness: process is serving |
 | GET | `/ready` | none | 200 when the engine is healthy and the server is `READY` or `DEGRADED`; 503 when the engine has failed (`"status":"failed"`) or the server is starting or draining (`"status":"unavailable"`). `"state"` is the server lifecycle state (spec IX.22.7); `"device"` is `{state, reason, fsync_baseline_p99_s, read_baseline_p99_s}` (reason `fsync` or `read` when `DEGRADED`; ADR-0061) |
-| GET | `/version` | none | server, API and format versions |
+| GET | `/version` | none | server and API versions, and `formats`: the versions this server writes of the `wal` (follows `[storage] wal_format_version`), `segment`, `manifest` and `event_encoding` formats |
 | POST | `/ingest/batch`, `/ingest` | `ingest` | NDJSON (default) or `application/json` object/array |
+| POST | `/v1/logs` (no `/api/v1` prefix) | `ingest` | OTLP/HTTP logs, protobuf or JSON; gzip and `Idempotency-Key` as for `/ingest`; own response and error format: [otlp.md](otlp.md) |
 | POST | `/query` | `query` | `{"query", "timeout_ms"?, "max_rows"?, "query_id"?, "database"?: "default", "page_size"?, "cursor"?}`; unknown fields → 400; response includes `query_id` |
 | GET / DELETE | `/query/{id}` | `query` | status / cancel a **running** query of the caller's tenant (others' ids → 404); a cancelled query fails with `cancelled` |
 | GET | `/metrics` | `cluster.read` | Prometheus text format (series: docs/operations/metrics.md) |
@@ -71,7 +73,9 @@ digits; literals replaced, whitespace and keyword case ignored).
   ends with `"partial": true`, an `"error"` object (as in error responses)
   and `"stats": null`. Clients must check `partial`.
 - **Backpressure:** at most 16 encoded blocks are queued per query. A slow
-  client pauses the query, and a client that disconnects cancels it.
+  client pauses the query. A client that disconnects, or takes no data for
+  30 s, cancels it. One that needs longer than the query timeout (at least
+  30 s) to take a single block ends it with `timeout`.
 - **Restrictions:** not with `page_size`/`cursor`. The timing headers
   (`x-stratadb-exec-us`, ...) are not sent, because the values are in
   `stats`.
@@ -167,19 +171,60 @@ Row queries can be read page by page (ADR-0023). Send `page_size` (capped at
 - `LIMIT` bounds the total across pages.
 - Cursors are opaque, bound to the tenant and query text, and do not expire;
   a cursor for another query or tenant, or an edited cursor, → `400`.
-- Aggregate and `EXPLAIN` queries cannot be paginated (`400`).
+- Aggregate and `EXPLAIN` queries are not paginated, their results being
+  bounded: `page_size` is ignored (`"paginated": false`) and the whole result
+  returned. Sending a `cursor` with one gives `400`.
+
+**Disconnected clients.** A query whose client disconnects before the response
+is cancelled, streamed or not, running or still queued. It frees its slot and
+is recorded in `system.query_log` and the metrics as `cancelled`.
 
 ## Errors
 `{"error": "<kind>", "message": "...", "retryable": bool}`; retryable errors
 carry `Retry-After: 1`. Status mapping: invalid_input/unsupported 400,
-unauthenticated 401, permission_denied 403, payload too large 413,
+unauthenticated 401, permission_denied 403, request body not received in time
+408 (`timeout`), payload too large 413 (`invalid_input`),
 no valid records 422, resource_exhausted 429, unavailable/indeterminate 503,
 timeout 504, corruption/io/internal 500 (details logged server-side only).
 
+Decide on `retryable`, not on the status: a `429` says `"retryable": false`
+(and has no `Retry-After`) when the query alone is over a limit, because the
+same query would meet it again. These limits are:
+- result rows (`max_rows`): add a `LIMIT` or paginate;
+- rows scanned: narrow the time range or add filters;
+- memory, when the query by itself needs more than its own limit, its tenant's
+  quota or the query pool (see `GET /api/v1/admin/memory` below).
+
+The same holds for an ingest request that by itself needs more memory than the
+ingest region has: send smaller batches. When the region is only full at the
+moment, the `429` is retryable.
+
 ## Limits (defaults)
-Body 8 MiB · 32 concurrent ingest requests · 16 concurrent queries (interactive
-16, normal 12, batch 4; up to 64 more wait in the queue, then 429) ·
+Body 8 MiB · query text 64 KiB, expressions nested 64 deep
+([grammar](../query-language/grammar.md)) · 32 concurrent ingest requests ·
+16 concurrent queries (interactive 16, normal 12, batch 4; up to 64 more wait in
+the queue, then 429) ·
 query timeout ≤ 60 s · ≤ 100 000 result rows · 50 failed auth attempts/s globally (→ 429).
+
+Failed logins over that limit get no audit record of their own: they are counted
+in one `auth_failure_suppressed` record per second. Permission denials (403) beyond
+50/s are counted the same way per token and permission (ADR-0022).
+
+Connections:
+- **Open connections:** 10 000 (`[limits] max_connections`), and at most a
+  quarter of the soft `RLIMIT_NOFILE`. Further clients wait until one closes.
+  Over TLS, about 320 of them wait after their handshake; the rest are
+  disconnected.
+- **Request head:** 75 s from the start of the connection or the previous
+  response, so an idle keep-alive connection is closed after 75 s. Clients and
+  proxies that reuse connections need a shorter idle timeout.
+- **Request body:** 120 s to arrive, else `408`.
+- **Response:** a client that takes no data for 30 s is disconnected. TCP
+  frees buffer space in large steps, so this can also end a client that reads
+  steadily but very slowly (tens of kilobytes per second or less).
+- **Shutdown:** on SIGTERM the server stops accepting and gives open requests
+  30 s (`[limits] shutdown_timeout_ms`). It then closes their connections and
+  cancels their queries.
 
 ## Tokens
 `strata-server token create --data-dir D --tenant T --permissions ingest,query [--ttl-days N]`
@@ -224,8 +269,10 @@ The memory budget and its regions, plus the live accounting tree (ADR-0030):
 
 Tenants appear by name here, which is why it needs an operator token.
 
-A query refused for memory gets `429 resource_exhausted` (retryable). Its
-message starts with `MEMORY_LIMIT_EXCEEDED` and names:
+A query refused for memory gets `429 resource_exhausted`. It is retryable when
+it would fit once other queries finish, and not when the query by itself is
+over the limit that refused it. The message starts with
+`MEMORY_LIMIT_EXCEEDED` and names:
 - the tracker path that refused it, with its limit and usage;
 - the requested bytes;
 - the top 5 consumers. Other tenants appear only as `<other>`.
@@ -249,7 +296,8 @@ The caller's queued and running queries:
 
 ### `GET /api/v1/admin/backup` (backup.create)
 `{"enabled", "backups": [{"name", "created_unix_ms", "bytes", "rows", "segments"}], "truncated"}`:
-- backups under `--backup-dir`, newest first, at most 200;
+- backups under `--backup-dir`, newest first, at most 200; one that is still
+  being written, or was killed (`<name>.tmp`), is not listed;
 - `enabled: false` without `--backup-dir`.
 
 ### `GET /api/v1/admin/caches` (cluster.read)

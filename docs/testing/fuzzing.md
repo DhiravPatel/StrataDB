@@ -12,7 +12,7 @@ input surface. Contract: no panic and no unbounded allocation for any input.
 | `manifest` | MANIFEST envelope + JSON, BACKUP envelope + path validation |
 | `event_codec` | event/batch codec, idempotency record/extension, Bloom extension |
 | `query` | lexer, parser, planner and **executor** (tight budgets) on a fixed dataset |
-| `json_event` | JSON ingestion mapping and OTLP/JSON mapping |
+| `json_event` | JSON ingestion mapping (from text and from a parsed value; both must agree) and OTLP/JSON mapping |
 | `config` | TOML config parsing and resolution |
 | `security_files` | token store loading/verification, audit-log verification |
 | `cursor` | pagination cursor decoding (raw text and bodies **bypassing base64/CRC**) and cursors wrapped with a valid version/fingerprint/CRC so fuzzed key values reach the executor's cursor comparisons |
@@ -40,6 +40,11 @@ every mutation before it reaches the decoders (measured: `segment` coverage
 `cargo +nightly fuzz run segment corpus/segment -- -max_total_time=300`.
 Crashes land in `fuzz/artifacts/<target>/`; every crash must become a
 regression test before it is fixed.
+
+CI (`fuzz-smoke` in `.github/workflows/ci.yml`) exports the seeds, then runs
+every target for 30 s. `+nightly` is required in this repository:
+`rust-toolchain.toml` pins a stable compiler, and a plain `cargo fuzz` uses it
+and stops with "the option `Z` is only accepted on the nightly compiler".
 
 ## Campaign log
 | Date | Mode | Targets | Result |

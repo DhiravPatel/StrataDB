@@ -102,32 +102,49 @@ impl Encoder {
 
 /// Bounds-checked decoder. `what` names the structure being decoded so that
 /// corruption errors identify their location.
+///
+/// The small reads are inlined into the row loops of the callers; building an
+/// error is kept out of line so that it costs them nothing.
 #[derive(Debug, Clone)]
 pub struct Decoder<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    /// Input not consumed yet.
+    rest: &'a [u8],
+    /// Length of the whole input.
+    len: usize,
     what: &'static str,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(buf: &'a [u8], what: &'static str) -> Self {
-        Self { buf, pos: 0, what }
+        Self {
+            rest: buf,
+            len: buf.len(),
+            what,
+        }
     }
 
+    #[inline]
     pub fn position(&self) -> usize {
-        self.pos
+        self.len - self.rest.len()
     }
 
+    #[inline]
     pub fn remaining(&self) -> usize {
-        self.buf.len() - self.pos
+        self.rest.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.remaining() == 0
+        self.rest.is_empty()
     }
 
+    #[cold]
+    #[inline(never)]
     fn err(&self, detail: impl Into<String>) -> Error {
-        Error::corruption(format!("{} at byte {}", self.what, self.pos), detail.into())
+        Error::corruption(
+            format!("{} at byte {}", self.what, self.position()),
+            detail.into(),
+        )
     }
 
     /// Fail unless every byte has been consumed.
@@ -139,68 +156,121 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn truncated(&self, n: usize) -> Error {
+        self.err(format!(
+            "truncated: need {n} bytes, have {}",
+            self.remaining()
+        ))
+    }
+
+    #[inline]
     pub fn get_raw(&mut self, n: usize) -> Result<&'a [u8]> {
-        if n > self.remaining() {
-            return Err(self.err(format!(
-                "truncated: need {n} bytes, have {}",
-                self.remaining()
-            )));
+        match self.rest.split_at_checked(n) {
+            Some((s, rest)) => {
+                self.rest = rest;
+                Ok(s)
+            }
+            None => Err(self.truncated(n)),
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
     }
 
+    #[inline]
     fn get_array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let s = self.get_raw(N)?;
-        let mut a = [0u8; N];
-        a.copy_from_slice(s);
-        Ok(a)
+        match self.rest.split_first_chunk::<N>() {
+            Some((a, rest)) => {
+                self.rest = rest;
+                Ok(*a)
+            }
+            None => Err(self.truncated(N)),
+        }
     }
 
+    #[inline]
     pub fn get_u8(&mut self) -> Result<u8> {
         Ok(self.get_array::<1>()?[0])
     }
 
+    #[inline]
     pub fn get_u16(&mut self) -> Result<u16> {
         Ok(u16::from_le_bytes(self.get_array()?))
     }
 
+    #[inline]
     pub fn get_u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.get_array()?))
     }
 
+    #[inline]
     pub fn get_u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.get_array()?))
     }
 
+    #[inline]
     pub fn get_i64(&mut self) -> Result<i64> {
         Ok(i64::from_le_bytes(self.get_array()?))
     }
 
+    #[inline]
     pub fn get_f64(&mut self) -> Result<f64> {
         Ok(f64::from_bits(u64::from_le_bytes(self.get_array()?)))
     }
 
+    #[inline]
     pub fn get_uvarint(&mut self) -> Result<u64> {
-        let mut result: u64 = 0;
-        for i in 0..MAX_VARINT_LEN {
-            let b = self.get_u8()?;
-            let low = u64::from(b & 0x7f);
-            if i == MAX_VARINT_LEN - 1 && low > 1 {
-                return Err(self.err("varint overflows u64"));
+        // Most varints are lengths, counts and codes below 128.
+        match self.rest.split_first() {
+            Some((&b, rest)) if b < 0x80 => {
+                self.rest = rest;
+                Ok(u64::from(b))
             }
-            result |= low << (7 * i);
-            if b & 0x80 == 0 {
-                if i > 0 && b == 0 {
-                    return Err(self.err("non-canonical (overlong) varint"));
-                }
-                return Ok(result);
-            }
+            _ => self
+                .get_long_uvarint()
+                .ok_or_else(|| self.invalid_uvarint()),
         }
-        Err(self.err("varint longer than 10 bytes"))
     }
 
+    /// A varint of any length; `None`, with nothing consumed, if it is invalid.
+    #[inline(never)]
+    fn get_long_uvarint(&mut self) -> Option<u64> {
+        let mut result: u64 = 0;
+        for (i, b) in self.rest.iter().take(MAX_VARINT_LEN).enumerate() {
+            let low = u64::from(b & 0x7f);
+            result |= low << (7 * i);
+            if b & 0x80 == 0 {
+                let overlong = i > 0 && *b == 0;
+                let overflow = i == MAX_VARINT_LEN - 1 && low > 1;
+                if overlong || overflow {
+                    return None;
+                }
+                self.rest = self.rest.get(i + 1..)?;
+                return Some(result);
+            }
+        }
+        None
+    }
+
+    /// Why the varint at the current position is invalid (consumes it).
+    #[cold]
+    #[inline(never)]
+    fn invalid_uvarint(&mut self) -> Error {
+        for i in 0..MAX_VARINT_LEN {
+            let b = match self.get_u8() {
+                Ok(b) => b,
+                Err(e) => return e,
+            };
+            if i == MAX_VARINT_LEN - 1 && b & 0x7f > 1 {
+                return self.err("varint overflows u64");
+            }
+            if b & 0x80 == 0 {
+                return self.err("non-canonical (overlong) varint");
+            }
+        }
+        self.err("varint longer than 10 bytes")
+    }
+
+    #[inline]
     pub fn get_ivarint(&mut self) -> Result<i64> {
         let u = self.get_uvarint()?;
         Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
@@ -208,33 +278,66 @@ impl<'a> Decoder<'a> {
 
     /// Read a varint used as a length or count and check it against both an
     /// explicit cap and the remaining input (each element needs >= `min_elem_bytes`).
+    #[inline]
     pub fn get_len(&mut self, max: usize, min_elem_bytes: usize) -> Result<usize> {
         let n = self.get_uvarint()?;
         let n = usize::try_from(n).map_err(|_| self.err("length does not fit in usize"))?;
         if n > max {
-            return Err(self.err(format!("length {n} exceeds limit {max}")));
+            return Err(self.over_limit("length", n, max));
         }
         if n.saturating_mul(min_elem_bytes.max(1)) > self.remaining() && min_elem_bytes > 0 {
-            return Err(self.err(format!(
-                "length {n} cannot fit in remaining {} bytes",
-                self.remaining()
-            )));
+            return Err(self.implausible_len(n));
         }
         Ok(n)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn over_limit(&self, what: &str, n: usize, max: usize) -> Error {
+        self.err(format!("{what} {n} exceeds limit {max}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn implausible_len(&self, n: usize) -> Error {
+        self.err(format!(
+            "length {n} cannot fit in remaining {} bytes",
+            self.remaining()
+        ))
+    }
+
+    #[inline]
     pub fn get_bytes(&mut self, max: usize) -> Result<&'a [u8]> {
         let n = self.get_uvarint()?;
         let n = usize::try_from(n).map_err(|_| self.err("length does not fit in usize"))?;
         if n > max {
-            return Err(self.err(format!("byte string length {n} exceeds limit {max}")));
+            return Err(self.over_limit("byte string length", n, max));
         }
         self.get_raw(n)
     }
 
+    #[inline]
     pub fn get_str(&mut self, max: usize) -> Result<&'a str> {
         let b = self.get_bytes(max)?;
-        std::str::from_utf8(b).map_err(|e| self.err(format!("invalid UTF-8: {e}")))
+        std::str::from_utf8(b).map_err(|e| self.invalid_utf8(&e))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_utf8(&self, e: &std::str::Utf8Error) -> Error {
+        self.err(format!("invalid UTF-8: {e}"))
+    }
+
+    /// [`Decoder::get_str`] for callers that only need the validation: the
+    /// same inputs are rejected, but the bytes are returned as they are, which
+    /// for ASCII text costs a fraction of building a `&str`.
+    #[inline]
+    pub fn get_str_bytes(&mut self, max: usize) -> Result<&'a [u8]> {
+        let b = self.get_bytes(max)?;
+        if !b.is_ascii() {
+            std::str::from_utf8(b).map_err(|e| self.invalid_utf8(&e))?;
+        }
+        Ok(b)
     }
 
     pub fn get_string(&mut self, max: usize) -> Result<String> {
@@ -297,6 +400,188 @@ mod tests {
         assert!(Decoder::new(&b, "t").get_uvarint().is_err());
     }
 
+    /// The decoder before the one-byte fast path: one bounds check per byte.
+    mod reference {
+        use crate::error::{Error, Result};
+
+        pub struct Decoder<'a> {
+            buf: &'a [u8],
+            pub pos: usize,
+            what: &'static str,
+        }
+
+        impl<'a> Decoder<'a> {
+            pub fn new(buf: &'a [u8], what: &'static str) -> Self {
+                Self { buf, pos: 0, what }
+            }
+
+            fn remaining(&self) -> usize {
+                self.buf.len() - self.pos
+            }
+
+            fn err(&self, detail: impl Into<String>) -> Error {
+                Error::corruption(format!("{} at byte {}", self.what, self.pos), detail.into())
+            }
+
+            pub fn get_raw(&mut self, n: usize) -> Result<&'a [u8]> {
+                if n > self.remaining() {
+                    return Err(self.err(format!(
+                        "truncated: need {n} bytes, have {}",
+                        self.remaining()
+                    )));
+                }
+                let s = &self.buf[self.pos..self.pos + n];
+                self.pos += n;
+                Ok(s)
+            }
+
+            fn get_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+                let s = self.get_raw(N)?;
+                let mut a = [0u8; N];
+                a.copy_from_slice(s);
+                Ok(a)
+            }
+
+            pub fn get_u8(&mut self) -> Result<u8> {
+                Ok(self.get_array::<1>()?[0])
+            }
+
+            pub fn get_u16(&mut self) -> Result<u16> {
+                Ok(u16::from_le_bytes(self.get_array()?))
+            }
+
+            pub fn get_u32(&mut self) -> Result<u32> {
+                Ok(u32::from_le_bytes(self.get_array()?))
+            }
+
+            pub fn get_u64(&mut self) -> Result<u64> {
+                Ok(u64::from_le_bytes(self.get_array()?))
+            }
+
+            pub fn get_i64(&mut self) -> Result<i64> {
+                Ok(i64::from_le_bytes(self.get_array()?))
+            }
+
+            pub fn get_f64(&mut self) -> Result<f64> {
+                Ok(f64::from_bits(u64::from_le_bytes(self.get_array()?)))
+            }
+
+            pub fn get_uvarint(&mut self) -> Result<u64> {
+                let mut result: u64 = 0;
+                for i in 0..super::MAX_VARINT_LEN {
+                    let b = self.get_u8()?;
+                    let low = u64::from(b & 0x7f);
+                    if i == super::MAX_VARINT_LEN - 1 && low > 1 {
+                        return Err(self.err("varint overflows u64"));
+                    }
+                    result |= low << (7 * i);
+                    if b & 0x80 == 0 {
+                        if i > 0 && b == 0 {
+                            return Err(self.err("non-canonical (overlong) varint"));
+                        }
+                        return Ok(result);
+                    }
+                }
+                Err(self.err("varint longer than 10 bytes"))
+            }
+
+            pub fn get_ivarint(&mut self) -> Result<i64> {
+                let u = self.get_uvarint()?;
+                Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
+            }
+
+            pub fn get_len(&mut self, max: usize, min_elem_bytes: usize) -> Result<usize> {
+                let n = self.get_uvarint()?;
+                let n = usize::try_from(n).map_err(|_| self.err("length does not fit in usize"))?;
+                if n > max {
+                    return Err(self.err(format!("length {n} exceeds limit {max}")));
+                }
+                if n.saturating_mul(min_elem_bytes.max(1)) > self.remaining() && min_elem_bytes > 0
+                {
+                    return Err(self.err(format!(
+                        "length {n} cannot fit in remaining {} bytes",
+                        self.remaining()
+                    )));
+                }
+                Ok(n)
+            }
+
+            pub fn get_bytes(&mut self, max: usize) -> Result<&'a [u8]> {
+                let n = self.get_uvarint()?;
+                let n = usize::try_from(n).map_err(|_| self.err("length does not fit in usize"))?;
+                if n > max {
+                    return Err(self.err(format!("byte string length {n} exceeds limit {max}")));
+                }
+                self.get_raw(n)
+            }
+
+            pub fn get_str(&mut self, max: usize) -> Result<&'a str> {
+                let b = self.get_bytes(max)?;
+                std::str::from_utf8(b).map_err(|e| self.err(format!("invalid UTF-8: {e}")))
+            }
+        }
+    }
+
+    /// Encoded values, varints of every length (valid, overlong, overflowing)
+    /// and noise, back to back and possibly cut.
+    fn arb_input() -> impl Strategy<Value = Vec<u8>> {
+        let piece = prop_oneof![
+            (any::<u64>(), 0u32..64).prop_map(|(v, s)| {
+                let mut e = Encoder::new();
+                e.put_uvarint(v >> s);
+                e.into_inner()
+            }),
+            (1usize..12, 0u8..4).prop_map(|(n, last)| {
+                let mut v = vec![0xffu8; n];
+                v.push(last);
+                v
+            }),
+            "[a-z\u{e9}\u{4e2d}]{0,8}".prop_map(|s| {
+                let mut e = Encoder::new();
+                e.put_str(&s);
+                e.into_inner()
+            }),
+            proptest::collection::vec(any::<u8>(), 0..12),
+        ];
+        (
+            proptest::collection::vec(piece, 0..12),
+            any::<prop::sample::Index>(),
+            any::<bool>(),
+        )
+            .prop_map(|(pieces, cut, whole)| {
+                let mut v = pieces.concat();
+                if !whole && !v.is_empty() {
+                    v.truncate(cut.index(v.len()));
+                }
+                v
+            })
+    }
+
+    /// Every varint length, at the end of the input and followed by more.
+    #[test]
+    fn long_varints_agree_with_reference() {
+        for len in 1..=11 {
+            for last in [0u8, 1, 2, 0x7f, 0x80, 0xff] {
+                for fill in [0x80u8, 0xff, 0xa5] {
+                    for tail in [0usize, 1, 7, 8, 20] {
+                        let mut b = vec![fill; len - 1];
+                        b.push(last);
+                        b.extend(std::iter::repeat_n(0x33, tail));
+                        let mut new = Decoder::new(&b, "t");
+                        let mut old = reference::Decoder::new(&b, "t");
+                        let (n, o) = (new.get_uvarint(), old.get_uvarint());
+                        assert_eq!(
+                            n.map_err(|e| e.to_string()),
+                            o.map_err(|e| e.to_string()),
+                            "{b:x?}"
+                        );
+                        assert_eq!(new.position(), old.pos, "{b:x?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn truncated_reads_error() {
         let mut d = Decoder::new(&[1, 2, 3], "t");
@@ -320,6 +605,56 @@ mod tests {
             e.put_ivarint(v);
             let mut d = Decoder::new(e.as_slice(), "t");
             prop_assert_eq!(d.get_ivarint().unwrap(), v);
+        }
+
+        /// The decoder reads, rejects and reports exactly like the
+        /// byte-by-byte one it replaced, from any input.
+        #[test]
+        fn decoder_agrees_with_reference(
+            bytes in arb_input(),
+            ops in proptest::collection::vec((0u8..13, 0usize..40), 1..40),
+        ) {
+            let mut new = Decoder::new(&bytes, "t");
+            let mut old = reference::Decoder::new(&bytes, "t");
+            for (op, arg) in ops {
+                macro_rules! same {
+                    ($m:ident $(, $a:expr)*) => {
+                        prop_assert_eq!(
+                            new.$m($($a),*).map(|v| format!("{v:?}")).map_err(|e| e.to_string()),
+                            old.$m($($a),*).map(|v| format!("{v:?}")).map_err(|e| e.to_string())
+                        )
+                    };
+                }
+                match op {
+                    0 => same!(get_u8),
+                    1 => same!(get_u16),
+                    2 => same!(get_u32),
+                    3 => same!(get_u64),
+                    4 => same!(get_i64),
+                    5 => same!(get_f64),
+                    6 | 7 => same!(get_uvarint),
+                    8 => same!(get_ivarint),
+                    9 => same!(get_len, arg * 7, arg % 4),
+                    10 => same!(get_bytes, arg),
+                    11 => same!(get_raw, arg / 4),
+                    _ => {
+                        // The validating read is `get_str` without the type.
+                        let text = new.clone().get_str(arg).map(str::to_owned);
+                        prop_assert_eq!(
+                            new.get_str_bytes(arg).map(<[u8]>::to_vec).map_err(|e| e.to_string()),
+                            text.as_ref().map(|s| s.clone().into_bytes()).map_err(|e| e.to_string())
+                        );
+                        prop_assert_eq!(
+                            text.map_err(|e| e.to_string()),
+                            old.get_str(arg).map(str::to_owned).map_err(|e| e.to_string())
+                        );
+                    }
+                }
+                prop_assert_eq!(new.position(), old.pos);
+                prop_assert_eq!(new.remaining(), bytes.len() - old.pos);
+                prop_assert_eq!(new.is_empty(), old.pos == bytes.len());
+                prop_assert_eq!(new.expect_end().is_ok(), old.pos == bytes.len());
+            }
         }
 
         #[test]

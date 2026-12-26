@@ -18,6 +18,7 @@ use std::cmp::Ordering;
 
 use stratadb_common::{Error, Result};
 use stratadb_schema::column::{ColumnData, ColumnId, Scope};
+use stratadb_schema::text::TextColumn;
 use stratadb_schema::{Severity, Value};
 
 use crate::ast::{CmpOp, ColumnRef, Expr};
@@ -50,7 +51,7 @@ enum Pred {
     },
     IsNull(bool),
     IsMissing(bool),
-    Like(LikePattern, bool),
+    Like(Box<LikePattern>, bool),
     /// Bare column used as a condition (`truth_of`).
     Truthy,
 }
@@ -144,7 +145,8 @@ enum Node {
     SevTable(Box<[Truth; 256]>),
     /// `a AND b AND ...` (flattened), evaluated in an adaptive order.
     And(Conjunction),
-    Or(Box<Node>, Box<Node>),
+    /// `a OR b OR ...`, evaluated in the written order.
+    Or(Vec<Node>),
     Not(Box<Node>),
     /// Scalar fallback.
     Row(Expr),
@@ -244,7 +246,7 @@ fn static_cost(n: &Node) -> f64 {
         Node::Leaf(Access::Body, Pred::Like(..)) => 30.0,
         Node::Leaf(Access::Body, _) => 10.0,
         Node::And(c) => c.conj.iter().map(|x| static_cost(&x.node)).sum(),
-        Node::Or(a, b) => static_cost(a) + static_cost(b),
+        Node::Or(v) => v.iter().map(static_cost).sum(),
         Node::Not(x) => static_cost(x),
         Node::Row(_) => 60.0,
     }
@@ -297,10 +299,7 @@ impl Conjunction {
 
 fn flatten_and<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     match e {
-        Expr::And(l, r) => {
-            flatten_and(l, out);
-            flatten_and(r, out);
-        }
+        Expr::And(v) => v.iter().for_each(|x| flatten_and(x, out)),
         other => out.push(other),
     }
 }
@@ -314,7 +313,7 @@ fn compile(e: &Expr) -> Node {
             flatten_and(e, &mut parts);
             Node::And(Conjunction::new(parts.into_iter().map(compile).collect()))
         }
-        Expr::Or(l, r) => Node::Or(Box::new(compile(l)), Box::new(compile(r))),
+        Expr::Or(v) => Node::Or(v.iter().map(compile).collect()),
         Expr::Not(x) => Node::Not(Box::new(compile(x))),
         Expr::Cmp(l, op, r) => match (source(l), &**l, source(r), &**r) {
             (Some(s), _, None, Expr::Literal(v)) => leaf(
@@ -365,7 +364,10 @@ fn compile(e: &Expr) -> Node {
         } => match source(expr) {
             Some(s) => leaf(
                 s,
-                Pred::Like(LikePattern::new(pattern, *case_insensitive), *negated),
+                Pred::Like(
+                    Box::new(LikePattern::new(pattern, *case_insensitive)),
+                    *negated,
+                ),
             ),
             None => fallback(),
         },
@@ -439,18 +441,22 @@ impl Node {
                     c.rank();
                 }
             }
-            Node::Or(l, r) => {
-                l.eval(b, rows, base, out, buf)?;
-                // The right side matters only where the left did not decide.
-                let rest: Vec<usize> = rows
-                    .iter()
-                    .copied()
-                    .filter(|&i| out[i - base] != Some(true))
-                    .collect();
-                if !rest.is_empty() {
-                    let mut tmp = vec![None; out.len()];
-                    r.eval(b, &rest, base, &mut tmp, buf)?;
-                    for i in rest {
+            Node::Or(v) => {
+                let Some((first, others)) = v.split_first_mut() else {
+                    return Err(Error::internal("OR without operands"));
+                };
+                first.eval(b, rows, base, out, buf)?;
+                let mut rest: Vec<usize> = rows.to_vec();
+                let mut tmp = vec![None; out.len()];
+                for x in others {
+                    // An operand matters only where the ones before it did
+                    // not decide.
+                    rest.retain(|&i| out[i - base] != Some(true));
+                    if rest.is_empty() {
+                        break;
+                    }
+                    x.eval(b, &rest, base, &mut tmp, buf)?;
+                    for &i in &rest {
                         out[i - base] = eval::or(out[i - base], tmp[i - base]);
                     }
                 }
@@ -495,6 +501,10 @@ fn leaf_eval(
             }
         }
         Access::Strs(id) => {
+            if let Some(t) = b.text.cols.get(*id) {
+                text_eval(pred, t, rows, base, out, buf);
+                return Ok(());
+            }
             let Ok(ColumnData::Strs(v)) = b.col(*id) else {
                 return Err(not_loaded(*id));
             };
@@ -528,6 +538,10 @@ fn leaf_eval(
             }
         }
         Access::Body => {
+            if let Some(t) = b.text.cols.get(ColumnId::Body) {
+                text_eval(pred, t, rows, base, out, buf);
+                return Ok(());
+            }
             let Ok(ColumnData::Values(v)) = b.col(ColumnId::Body) else {
                 return Err(not_loaded(ColumnId::Body));
             };
@@ -543,7 +557,9 @@ fn leaf_eval(
             }
         }
         Access::Attr(scope, key) => {
-            if let Some(col) = b.shredded.get(*scope, key) {
+            if let Some(t) = b.text.keys.get(*scope, key) {
+                text_eval(pred, t, rows, base, out, buf);
+            } else if let Some(col) = b.shredded.get(*scope, key) {
                 for &i in rows {
                     let r = col[i].as_ref().map_or(VRef::Missing, VRef::V);
                     out[i - base] = pred.eval(r, buf);
@@ -564,6 +580,140 @@ fn leaf_eval(
         }
     }
     Ok(())
+}
+
+/// `pred` over text read in place.
+fn text_eval(
+    pred: &Pred,
+    t: &TextColumn,
+    rows: &[usize],
+    base: usize,
+    out: &mut [Truth],
+    buf: &mut Vec<char>,
+) {
+    match pred {
+        Pred::Cmp {
+            op: op @ (CmpOp::Eq | CmpOp::Ne),
+            lit: Value::String(lit),
+            ..
+        } => {
+            let text = t.text().as_bytes();
+            let eq = matches!(op, CmpOp::Eq);
+            for &i in rows {
+                out[i - base] = t.span(i).map(|r| (text[r] == *lit.as_bytes()) == eq);
+            }
+        }
+        Pred::Like(p, negated) if p.contained().is_some() => {
+            search_eval(p, *negated, t, rows, base, out, buf);
+        }
+        _ => {
+            for &i in rows {
+                let r = t.get(i).map_or(VRef::Missing, VRef::Str);
+                out[i - base] = pred.eval(r, buf);
+            }
+        }
+    }
+}
+
+/// Text searched at a time by [`search_eval`] (which copies it for `ILIKE`).
+const SEARCH_BYTES: usize = 32 << 10;
+
+/// `[NOT] [I]LIKE '%literal%'` over text in place: the rows lie side by side,
+/// so the literal is searched for in many at once. A match that is not
+/// inside one row (it crosses a boundary, or is in between) does not count.
+fn search_eval(
+    p: &LikePattern,
+    negated: bool,
+    t: &TextColumn,
+    rows: &[usize],
+    base: usize,
+    out: &mut [Truth],
+    buf: &mut Vec<char>,
+) {
+    let text = t.text();
+    let mut lower: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at < rows.len() {
+        // The next rows within `SEARCH_BYTES`, not matching until found.
+        let (first, mut end) = (at, at);
+        let mut range: Option<std::ops::Range<usize>> = None;
+        while let Some(&i) = rows.get(end) {
+            out[i - base] = match t.span(i) {
+                Some(s) => {
+                    let start = range.as_ref().map_or(s.start, |r| r.start);
+                    if end > first && s.end - start > SEARCH_BYTES {
+                        break;
+                    }
+                    range = Some(start..s.end);
+                    Some(negated)
+                }
+                None => None,
+            };
+            end += 1;
+        }
+        at = end;
+        let Some(range) = range else { continue };
+        let group = &rows[first..end];
+        // Unselected rows are searched too: not worth it for a few rows
+        // among many.
+        let sparse = 2 * group.len() < rows[end - 1] - rows[first];
+        let found = !sparse && range.len() <= SEARCH_BYTES && {
+            let hay = &text.as_bytes()[range.clone()];
+            match p.contained() {
+                Some((f, false)) => {
+                    mark(f, hay, range.start, t, group, |i| {
+                        out[i - base] = Some(!negated);
+                    });
+                    true
+                }
+                Some((f, true)) if hay.is_ascii() => {
+                    lower.clear();
+                    lower.extend_from_slice(hay);
+                    lower.make_ascii_lowercase();
+                    mark(f, &lower, range.start, t, group, |i| {
+                        out[i - base] = Some(!negated);
+                    });
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !found {
+            for &i in group {
+                out[i - base] = t.get(i).map(|s| p.matches(s, buf) != negated);
+            }
+        }
+    }
+}
+
+/// Calls `hit` for each of `rows` whose span of `t` contains what `f` looks
+/// for; `hay` is `t`'s text from `start` on, up to the last row's end.
+fn mark(
+    f: &memchr::memmem::Finder<'_>,
+    hay: &[u8],
+    start: usize,
+    t: &TextColumn,
+    rows: &[usize],
+    mut hit: impl FnMut(usize),
+) {
+    let mut spans = rows.iter().filter_map(|i| t.span(*i).map(|s| (*i, s)));
+    let Some((mut row, mut span)) = spans.next() else {
+        return;
+    };
+    let mut from = 0;
+    while let Some(off) = hay.get(from..).and_then(|h| f.find(h)) {
+        let pos = start + from + off;
+        while span.end <= pos {
+            let Some(next) = spans.next() else { return };
+            (row, span) = next;
+        }
+        from = if span.start <= pos && pos + f.needle().len() <= span.end {
+            hit(row);
+            span.end - start
+        } else {
+            pos + 1 - start
+        };
+    }
 }
 
 /// A compiled filter.
@@ -608,7 +758,7 @@ impl Filter {
         fn count(n: &Node) -> u64 {
             match n {
                 Node::And(c) => c.reorders + c.conj.iter().map(|x| count(&x.node)).sum::<u64>(),
-                Node::Or(l, r) => count(l) + count(r),
+                Node::Or(v) => v.iter().map(count).sum(),
                 Node::Not(x) => count(x),
                 _ => 0,
             }
@@ -619,8 +769,20 @@ impl Filter {
     /// Truth of the filter for rows `start..end` of `b`.
     pub(crate) fn eval(&mut self, b: &Batch<'_>, start: usize, end: usize) -> Result<Vec<Truth>> {
         let rows: Vec<usize> = (start..end).collect();
-        let mut out = vec![None; end - start];
-        self.root.eval(b, &rows, start, &mut out, &mut Vec::new())?;
+        self.eval_rows(b, &rows, start, end - start)
+    }
+
+    /// Truth of the filter for `rows` of `b` (ascending, within
+    /// `base..base + len`), indexed from `base`.
+    pub(crate) fn eval_rows(
+        &mut self,
+        b: &Batch<'_>,
+        rows: &[usize],
+        base: usize,
+        len: usize,
+    ) -> Result<Vec<Truth>> {
+        let mut out = vec![None; len];
+        self.root.eval(b, rows, base, &mut out, &mut Vec::new())?;
         Ok(out)
     }
 
@@ -642,7 +804,7 @@ impl Filter {
             match n {
                 Node::Row(_) => 1,
                 Node::And(c) => c.conj.iter().map(|x| count(&x.node)).sum(),
-                Node::Or(l, r) => count(l) + count(r),
+                Node::Or(v) => v.iter().map(count).sum(),
                 Node::Not(x) => count(x),
                 Node::Leaf(..) | Node::SevTable(_) => 0,
             }
@@ -811,9 +973,10 @@ mod tests {
         Batch {
             len: r.ints.len(),
             tenant: t,
-            cols,
+            cols: cols.into_iter().collect(),
             shredded,
             raw: Default::default(),
+            text: Default::default(),
         }
     }
 
@@ -930,10 +1093,8 @@ mod tests {
     fn arb_expr() -> impl Strategy<Value = Expr> {
         arb_leaf().prop_recursive(4, 24, 2, |inner| {
             prop_oneof![
-                (inner.clone(), inner.clone())
-                    .prop_map(|(a, b)| Expr::And(Box::new(a), Box::new(b))),
-                (inner.clone(), inner.clone())
-                    .prop_map(|(a, b)| Expr::Or(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::and(a, b)),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::or(a, b)),
                 inner.prop_map(|a| Expr::Not(Box::new(a))),
             ]
         })
@@ -984,12 +1145,10 @@ mod tests {
         let leaf = prop_oneof![2 => arb_leaf(), 1 => lit_leaf];
         leaf.prop_recursive(4, 24, 2, |inner| {
             prop_oneof![
-                (inner.clone(), inner.clone())
-                    .prop_map(|(a, b)| Expr::And(Box::new(a), Box::new(b))),
-                (inner.clone(), inner.clone())
-                    .prop_map(|(a, b)| Expr::Or(Box::new(a), Box::new(b))),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::and(a, b)),
+                (inner.clone(), inner.clone()).prop_map(|(a, b)| Expr::or(a, b)),
                 inner.clone().prop_map(|a| Expr::Not(Box::new(a))),
-                inner.prop_map(|a| Expr::And(Box::new(a.clone()), Box::new(a))),
+                inner.prop_map(|a| Expr::and(a.clone(), a)),
             ]
         })
     }
@@ -1065,22 +1224,23 @@ mod tests {
         let b = Batch {
             len: n,
             tenant: &t,
-            cols,
+            cols: cols.into_iter().collect(),
             shredded: Default::default(),
             raw: Default::default(),
+            text: Default::default(),
         };
-        let e = Expr::And(
-            Box::new(Expr::Like {
+        let e = Expr::and(
+            Expr::Like {
                 expr: Box::new(Expr::Column(ColumnRef::Body)),
                 pattern: "%TIMEOUT%".into(),
                 negated: true,
                 case_insensitive: true,
-            }),
-            Box::new(Expr::Cmp(
+            },
+            Expr::Cmp(
                 Box::new(Expr::Column(ColumnRef::Severity)),
                 CmpOp::Eq,
                 lit(Value::String("FATAL".into())),
-            )),
+            ),
         );
         for (name, mut f) in [
             ("adaptive", Filter::new(&e)),
@@ -1130,22 +1290,23 @@ mod tests {
         let b = Batch {
             len: n,
             tenant: &t,
-            cols,
+            cols: cols.into_iter().collect(),
             shredded: Default::default(),
             raw: Default::default(),
+            text: Default::default(),
         };
-        let e = Expr::And(
-            Box::new(Expr::Like {
+        let e = Expr::and(
+            Expr::Like {
                 expr: Box::new(Expr::Column(ColumnRef::Body)),
                 pattern: "%ok%".into(),
                 negated: false,
                 case_insensitive: true,
-            }),
-            Box::new(Expr::Cmp(
+            },
+            Expr::Cmp(
                 Box::new(Expr::Column(ColumnRef::Severity)),
                 CmpOp::Eq,
                 lit(Value::String("FATAL".into())),
-            )),
+            ),
         );
         let mut f = Filter::new(&e);
         // The static estimate already prefers the severity table.
@@ -1182,21 +1343,22 @@ mod tests {
         let b = Batch {
             len: n,
             tenant: &t,
-            cols,
+            cols: cols.into_iter().collect(),
             shredded: Default::default(),
             raw: Default::default(),
+            text: Default::default(),
         };
-        let e = Expr::And(
-            Box::new(Expr::Cmp(
+        let e = Expr::and(
+            Expr::Cmp(
                 Box::new(Expr::Column(ColumnRef::Severity)),
                 CmpOp::Ne,
                 lit(Value::String("FATAL".into())),
-            )),
-            Box::new(Expr::Cmp(
+            ),
+            Expr::Cmp(
                 Box::new(Expr::Column(ColumnRef::EventTime)),
                 CmpOp::Eq,
                 lit(Value::Timestamp(7)),
-            )),
+            ),
         );
         let mut f = Filter::new(&e);
         let Node::And(c) = &f.root else {
@@ -1272,25 +1434,21 @@ mod tests {
     #[test]
     fn common_shapes_compile_without_fallback() {
         let col = |c| Box::new(Expr::Column(c));
-        let e = Expr::And(
-            Box::new(Expr::Cmp(
-                col(ColumnRef::Service),
-                CmpOp::Eq,
-                lit(Value::from("api")),
-            )),
-            Box::new(Expr::Or(
-                Box::new(Expr::Cmp(
+        let e = Expr::and(
+            Expr::Cmp(col(ColumnRef::Service), CmpOp::Eq, lit(Value::from("api"))),
+            Expr::or(
+                Expr::Cmp(
                     lit(Value::from("ERROR")),
                     CmpOp::Eq,
                     col(ColumnRef::Severity),
-                )),
-                Box::new(Expr::Like {
+                ),
+                Expr::Like {
                     expr: col(ColumnRef::Body),
                     pattern: "%TIMEOUT%".into(),
                     negated: false,
                     case_insensitive: true,
-                }),
-            )),
+                },
+            ),
         );
         assert_eq!(Filter::new(&e).fallbacks(), 0);
         let whole_map = Expr::IsNull {
@@ -1298,5 +1456,105 @@ mod tests {
             negated: false,
         };
         assert_eq!(Filter::new(&whole_map).fallbacks(), 1);
+    }
+
+    /// A text column as storage reads one, value headers between the rows.
+    fn text_column(rows: &[Option<String>]) -> TextColumn {
+        let mut e = stratadb_common::codec::Encoder::new();
+        for s in rows {
+            e.put_u8(u8::from(s.is_some()));
+            if let Some(s) = s {
+                stratadb_schema::codec::encode_string_value(&mut e, s);
+            }
+        }
+        TextColumn::from_opt_values(e.into_inner(), rows.len(), None)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Every predicate over `rows` of a text column against evaluating it
+    /// on each string.
+    fn check_text(strings: &[Option<String>], rows: &[usize], preds: &[Pred]) {
+        let t = text_column(strings);
+        for pred in preds {
+            let mut got = vec![None; strings.len()];
+            text_eval(pred, &t, rows, 0, &mut got, &mut Vec::new());
+            for &i in rows {
+                let v = strings[i].as_deref().map_or(VRef::Missing, VRef::Str);
+                let want = pred.eval(v, &mut Vec::new());
+                assert_eq!(got[i], want, "{pred:?} row {i} of {strings:?}");
+            }
+        }
+    }
+
+    fn likes(pattern: &str) -> impl Iterator<Item = Pred> + '_ {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .map(move |(fold, negated)| {
+                Pred::Like(Box::new(LikePattern::new(pattern, fold)), negated)
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1500))]
+
+        /// Searching many rows at once finds what searching each does:
+        /// literals that also occur across rows, in value headers (tag and
+        /// length bytes) and in rows that are not asked for.
+        #[test]
+        fn text_predicates_equal_per_row_evaluation(
+            strings in prop::collection::vec(prop::option::weighted(0.85, prop_oneof![
+                6 => "[aAb\u{1}\u{2}\u{6}]{0,6}",
+                1 => "[ab\u{e9}\u{c9}]{0,4}",
+                1 => "[a-c]{126,131}",
+            ]), 1..40),
+            mask in prop::collection::vec(any::<bool>(), 40),
+            all in any::<bool>(),
+            literal in prop_oneof![
+                4 => "[aAb\u{1}\u{2}\u{6}]{1,3}",
+                1 => "[a\u{e9}\u{c9}]{1,2}",
+                1 => Just(String::new()),
+            ],
+        ) {
+            let rows: Vec<usize> = (0..strings.len()).filter(|i| all || mask[*i]).collect();
+            let mut preds: Vec<Pred> = ["%{}%", "{}%", "%{}", "{}", "%{}_%"]
+                .iter()
+                .flat_map(|p| likes(&p.replace("{}", &literal)).collect::<Vec<_>>())
+                .collect();
+            for op in [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Ge] {
+                for flip in [false, true] {
+                    preds.push(Pred::Cmp { op, lit: Value::String(literal.clone()), flip });
+                }
+            }
+            check_text(&strings, &rows, &preds);
+        }
+    }
+
+    #[test]
+    fn long_and_scattered_rows_are_searched_like_short_ones() {
+        // Rows longer than what is searched at once, among short ones.
+        let mut strings: Vec<Option<String>> = Vec::new();
+        for i in 0..600usize {
+            strings.push(match i % 97 {
+                0 => None,
+                5 => Some(format!("{}Needle", "x".repeat(SEARCH_BYTES + i))),
+                6 => Some("y".repeat(SEARCH_BYTES + i)),
+                _ => Some(format!(
+                    "{}{}",
+                    "z".repeat(i),
+                    if i.is_multiple_of(7) { "nEEDle" } else { "" }
+                )),
+            });
+        }
+        let preds: Vec<Pred> = likes("%needle%").chain(likes("%Needle%")).collect();
+        let all: Vec<usize> = (0..strings.len()).collect();
+        check_text(&strings, &all, &preds);
+        let some: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|i| i.is_multiple_of(5))
+            .collect();
+        check_text(&strings, &some, &preds);
+        check_text(&strings, &[], &preds);
     }
 }

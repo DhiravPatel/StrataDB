@@ -155,6 +155,92 @@ pub struct Truncation {
     pub kind: format::InvalidTail,
 }
 
+/// The first invalid frame of the final segment and everything after it
+/// ([`Wal::inspect_tail`]).
+#[derive(Debug, Clone)]
+pub struct DamagedTail {
+    pub segment: PathBuf,
+    /// File offset of the invalid frame.
+    pub offset: u64,
+    /// Bytes from there to the end of the file.
+    pub bytes: u64,
+    pub reason: format::FrameError,
+    /// Sequence number the invalid frame should have had.
+    pub expected_seq: u64,
+    pub kind: InvalidTail,
+    /// The segment's payloads are encrypted (ADR-0024).
+    pub encrypted: bool,
+}
+
+/// A checksum-valid record inside a [`DamagedTail`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailRecord {
+    pub seq: u64,
+    pub offset: u64,
+    /// Frame length: header and payload.
+    pub bytes: u64,
+    /// See [`RecordType`]; a raw number, since damage may precede it.
+    pub record_type: u8,
+}
+
+impl DamagedTail {
+    /// The records after the damage that are still readable, in file order.
+    pub fn records(&self) -> Result<Vec<TailRecord>> {
+        let data = self.read()?;
+        let version = format::decode_header(&data, &self.segment.display().to_string())?.version;
+        let start = self.offset as usize + 1;
+        let mut out: Vec<TailRecord> = Vec::new();
+        for (off, f) in format::later_valid_frames(&data[start..], self.expected_seq, version) {
+            let offset = (start + off) as u64;
+            // Skip bytes inside a record that happen to look like a frame.
+            if out.last().is_none_or(|r| offset >= r.offset + r.bytes) {
+                out.push(TailRecord {
+                    seq: f.seq,
+                    offset,
+                    bytes: f.encoded_len() as u64,
+                    record_type: f.record_type,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Operator override: copy the tail to the new file `save_to`, make the
+    /// copy durable, and only then cut the tail off the segment. This may
+    /// discard acknowledged records. No [`Wal`] may be open, and the caller
+    /// must have held the data directory's lock since the inspection.
+    pub fn discard(&self, save_to: &Path) -> Result<()> {
+        if save_to.exists() {
+            return Err(Error::invalid_input(format!(
+                "{} exists; refusing to overwrite it",
+                save_to.display()
+            )));
+        }
+        let data = self.read()?;
+        fsutil::atomic_write(save_to, &data[self.offset as usize..], "wal::save_tail")?;
+        self.truncate(&*stratadb_common::io::default_io())
+    }
+
+    /// The whole segment, which must not have changed since the inspection.
+    fn read(&self) -> Result<Vec<u8>> {
+        let data = read_file(&*stratadb_common::io::default_io(), &self.segment)?;
+        if data.len() as u64 != self.offset + self.bytes {
+            return Err(Error::unavailable(format!(
+                "{} changed since it was inspected",
+                self.segment.display()
+            )));
+        }
+        Ok(data)
+    }
+
+    /// Cut the tail off, durably.
+    fn truncate(&self, io: &dyn IoEngine) -> Result<()> {
+        let f = io.open_write(&self.segment)?;
+        f.set_len(self.offset)?;
+        f.sync(false)
+    }
+}
+
 /// Summary of a recovery scan.
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryReport {
@@ -190,12 +276,9 @@ struct Inner {
     header_len: u64,
     /// Frame key of the active segment (encrypted WAL).
     frame_key: Option<stratadb_crypto::FrameKey>,
-    /// Closed (non-active) segments, oldest first: (base_seq, path).
-    closed: Vec<(u64, PathBuf)>,
-    /// Lifecycle of the active segment and of each closed one (parallel to
-    /// `closed`; spec IX.22.3).
+    /// Closed (non-active) segments still on disk, oldest first.
+    closed: Vec<ClosedSegment>,
     active_life: Tracker<WalSegmentState>,
-    closed_life: Vec<Tracker<WalSegmentState>>,
     next_seq: u64,
     written_seq: u64,
     durable_seq: u64,
@@ -205,6 +288,13 @@ struct Inner {
     /// Frame bytes and records appended by this process.
     bytes_appended: u64,
     records_appended: u64,
+}
+
+struct ClosedSegment {
+    base_seq: u64,
+    path: PathBuf,
+    /// Spec IX.22.3.
+    life: Tracker<WalSegmentState>,
 }
 
 /// The write-ahead log. Thread-safe; share via `Arc`.
@@ -346,6 +436,19 @@ fn create_segment(
     })
 }
 
+/// What [`Wal::scan`] found.
+struct Scan {
+    /// Highest sequence number in the WAL, at least `replay_after`.
+    last_seq: u64,
+    /// Next sequence after the final segment's last valid frame.
+    prev_next: Option<u64>,
+    /// Format version and encryption of the final segment.
+    last_version: u16,
+    last_encrypted: bool,
+    /// Set if the final segment ends in invalid bytes.
+    tail: Option<DamagedTail>,
+}
+
 impl Wal {
     /// Open (creating if needed) the WAL in `dir` and replay every record with
     /// `seq > replay_after` through `on_record`, in sequence order.
@@ -358,7 +461,7 @@ impl Wal {
         dir: &Path,
         opts: WalOptions,
         replay_after: u64,
-        mut on_record: F,
+        on_record: F,
     ) -> Result<(Self, RecoveryReport)>
     where
         F: FnMut(u64, RecordType, &[u8]) -> Result<()>,
@@ -399,6 +502,166 @@ impl Wal {
         }
         segs.sort();
 
+        let Scan {
+            last_seq,
+            prev_next,
+            last_version,
+            last_encrypted,
+            tail,
+        } = Self::scan(
+            &*io,
+            &segs,
+            opts.keys.as_deref(),
+            replay_after,
+            &mut report,
+            on_record,
+        )?;
+        if let Some(t) = tail {
+            let loc = t.segment.display().to_string();
+            if t.kind == InvalidTail::PossiblyDurableDamage
+                && opts.recovery != RecoveryPolicy::ForceTruncate
+            {
+                return Err(Error::corruption(
+                    &loc,
+                    format!(
+                        "{} at offset {} (expected seq {}) is followed by \
+                         valid frames written after it was synced; refusing to \
+                         truncate (possible damage to acknowledged records). \
+                         `strata wal truncate-damaged` shows what discarding them would lose.",
+                        t.reason, t.offset, t.expected_seq
+                    ),
+                ));
+            }
+            t.truncate(&*io)?;
+            tracing::warn!(segment = %loc, offset = t.offset, bytes = t.bytes,
+                reason = %t.reason, "truncated invalid WAL tail");
+            report.truncation = Some(Truncation {
+                segment: t.segment,
+                offset: t.offset,
+                bytes_discarded: t.bytes,
+                reason: t.reason.to_string(),
+                discarded_valid_frames: t.kind != InvalidTail::Torn,
+                kind: t.kind,
+            });
+        }
+        report.last_seq = last_seq;
+
+        let next_seq = last_seq + 1;
+        let mut frame_key_new = None;
+        let mut active_life = Tracker::new(WalSegmentState::Active);
+        let (file, path, base_seq, len, closed, header_len) = match segs.last() {
+            // Reuse the last segment only if appending `next_seq` keeps it
+            // contiguous and it has the current format (frames of one segment
+            // share one layout; older segments are never appended to). With
+            // encryption a new segment (new frame key) is always started, so
+            // sequence numbers reused after a truncated tail never reuse a nonce.
+            Some((base, path))
+                if prev_next == Some(next_seq)
+                    && last_version == opts.format_version
+                    && !last_encrypted
+                    && opts.keys.is_none() =>
+            {
+                let f = io.open_write(path)?;
+                // Make recovered (possibly unsynced) bytes durable before new
+                // appends, and the file's name: a process killed while
+                // rotating may have left the rename unsynced.
+                f.sync(false)?;
+                fsutil::fsync_dir(dir)?;
+                let len = f.len()?;
+                let closed = segs[..segs.len() - 1].to_vec();
+                (f, path.clone(), *base, len, closed, HEADER_LEN as u64)
+            }
+            _ => {
+                // No WAL yet, the WAL ends before the manifest (e.g. Async
+                // tail lost on power failure after a flush), or encryption:
+                // start a new segment so sequence numbers never repeat in it.
+                let mut closed = segs.clone();
+                match closed.last() {
+                    // Empty: `create_segment` replaces it (same name), so it
+                    // is not a closed segment. Reclaiming it would delete the
+                    // new active one.
+                    Some((base, _)) if *base == next_seq => {
+                        closed.pop();
+                    }
+                    // Its tail may be only in the page cache (left there by a
+                    // killed process). Make it durable before the rename in
+                    // `create_segment`, which power loss may keep even without
+                    // the directory fsync: damage in a non-final segment is
+                    // fatal, and no later `sync` covers this file.
+                    Some((_, path)) => io.open_write(path)?.sync(false)?,
+                    None => {}
+                }
+                let mut life = Tracker::new(WalSegmentState::Preallocated);
+                let n = create_segment(
+                    &*io,
+                    dir,
+                    next_seq,
+                    opts.keys.as_deref(),
+                    opts.format_version,
+                )?;
+                life.to(WalSegmentState::Active, "segment created");
+                active_life = life;
+                frame_key_new = n.frame_key;
+                (n.file, n.path, next_seq, n.header_len, closed, n.header_len)
+            }
+        };
+
+        let wal = Wal {
+            dir: dir.to_path_buf(),
+            io,
+            opts,
+            inner: Mutex::new(Inner {
+                file,
+                path,
+                base_seq,
+                len,
+                header_len,
+                frame_key: frame_key_new,
+                closed: closed
+                    .into_iter()
+                    .map(|(base_seq, path)| ClosedSegment {
+                        base_seq,
+                        path,
+                        life: Tracker::new(WalSegmentState::Sealed),
+                    })
+                    .collect(),
+                active_life,
+                next_seq,
+                written_seq: last_seq,
+                durable_seq: last_seq,
+                syncing: false,
+                poisoned: None,
+                group: GroupStats::default(),
+                bytes_appended: 0,
+                records_appended: 0,
+            }),
+            cv: Condvar::new(),
+            published_ns: AtomicU64::new(0),
+            born: Instant::now(),
+            gather_cv: Condvar::new(),
+            sync_seconds: stratadb_common::metrics::Histogram::latency(),
+            group_size: stratadb_common::metrics::Histogram::sizes(),
+            append_seconds: stratadb_common::metrics::Histogram::stage(),
+            commit_wait_seconds: stratadb_common::metrics::Histogram::stage(),
+            group_delay_seconds: stratadb_common::metrics::Histogram::stage(),
+            commit_wake_seconds: stratadb_common::metrics::Histogram::stage(),
+        };
+        Ok((wal, report))
+    }
+
+    /// The recovery rules, without modifying anything: check `segs` (sorted)
+    /// and replay every record with `seq > replay_after`.
+    fn scan<F>(
+        io: &dyn IoEngine,
+        segs: &[(u64, PathBuf)],
+        keys: Option<&stratadb_crypto::Keyring>,
+        replay_after: u64,
+        report: &mut RecoveryReport,
+        mut on_record: F,
+    ) -> Result<Scan>
+    where
+        F: FnMut(u64, RecordType, &[u8]) -> Result<()>,
+    {
         // Continuity rules between segments (docs/storage-format/wal-v1.md §Recovery):
         // * a segment may not start before the previous segment's next sequence (overlap);
         // * sequences missing before a segment's base are allowed only if they are
@@ -406,6 +669,7 @@ impl Wal {
         let mut last_seq: u64 = replay_after;
         let mut last_version = FORMAT_VERSION;
         let mut last_encrypted = false;
+        let mut tail = None;
         // Next sequence after the previous segment's final valid frame.
         let mut prev_next: Option<u64> = None;
         let n = segs.len();
@@ -436,7 +700,7 @@ impl Wal {
                     ),
                 ));
             }
-            let data = read_file(&*io, path)?;
+            let data = read_file(io, path)?;
             let header = format::decode_header(&data, &loc)?;
             if header.base_seq != *base {
                 return Err(Error::corruption(
@@ -447,7 +711,7 @@ impl Wal {
             report.segments_scanned += 1;
             last_version = header.version;
             last_encrypted = header.encryption.is_some();
-            let frame_key = segment_frame_key(&header, opts.keys.as_deref(), &loc)?;
+            let frame_key = segment_frame_key(&header, keys, &loc)?;
             let mut pos = header.len();
             let mut next = *base;
             while pos < data.len() {
@@ -508,33 +772,18 @@ impl Wal {
                                 format!("{reason} at offset {pos} in a non-final WAL segment"),
                             ));
                         }
-                        let kind =
-                            format::classify_invalid_tail(&data[pos + 1..], next, header.version);
-                        if kind == InvalidTail::PossiblyDurableDamage
-                            && opts.recovery != RecoveryPolicy::ForceTruncate
-                        {
-                            return Err(Error::corruption(
-                                &loc,
-                                format!(
-                                    "{reason} at offset {pos} (expected seq {next}) is followed by \
-                                     valid frames written after it was synced; refusing to \
-                                     truncate (possible damage to acknowledged records). \
-                                     Inspect the WAL; recovery policy ForceTruncate discards them."
-                                ),
-                            ));
-                        }
-                        let f = io.open_write(path)?;
-                        f.set_len(pos as u64)?;
-                        f.sync(false)?;
-                        tracing::warn!(segment = %loc, offset = pos, bytes = data.len() - pos,
-                            %reason, "truncated invalid WAL tail");
-                        report.truncation = Some(Truncation {
+                        tail = Some(DamagedTail {
                             segment: path.clone(),
                             offset: pos as u64,
-                            bytes_discarded: (data.len() - pos) as u64,
-                            reason: reason.to_string(),
-                            discarded_valid_frames: kind != InvalidTail::Torn,
-                            kind,
+                            bytes: (data.len() - pos) as u64,
+                            reason,
+                            expected_seq: next,
+                            kind: format::classify_invalid_tail(
+                                &data[pos + 1..],
+                                next,
+                                header.version,
+                            ),
+                            encrypted: header.encryption.is_some(),
                         });
                         break;
                     }
@@ -542,94 +791,39 @@ impl Wal {
             }
             prev_next = Some(next);
         }
-        report.last_seq = last_seq;
+        Ok(Scan {
+            last_seq,
+            prev_next,
+            last_version,
+            last_encrypted,
+            tail,
+        })
+    }
 
-        let next_seq = last_seq + 1;
-        let mut frame_key_new = None;
-        let mut active_life = Tracker::new(WalSegmentState::Active);
-        let (file, path, base_seq, len, closed, header_len) = match segs.last() {
-            // Reuse the last segment only if appending `next_seq` keeps it
-            // contiguous and it has the current format (frames of one segment
-            // share one layout; older segments are never appended to). With
-            // encryption a new segment (new frame key) is always started, so
-            // sequence numbers reused after a truncated tail never reuse a nonce.
-            Some((base, path))
-                if prev_next == Some(next_seq)
-                    && last_version == opts.format_version
-                    && !last_encrypted
-                    && opts.keys.is_none() =>
-            {
-                let f = io.open_write(path)?;
-                // Make recovered (possibly unsynced) bytes durable before new appends.
-                f.sync(false)?;
-                let len = f.len()?;
-                let closed = segs[..segs.len() - 1].to_vec();
-                (f, path.clone(), *base, len, closed, HEADER_LEN as u64)
-            }
-            _ => {
-                // No WAL yet, the WAL ends before the manifest (e.g. Async
-                // tail lost on power failure after a flush), or encryption:
-                // start a new segment so sequence numbers never repeat in it.
-                let mut life = Tracker::new(WalSegmentState::Preallocated);
-                let n = create_segment(
-                    &*io,
-                    dir,
-                    next_seq,
-                    opts.keys.as_deref(),
-                    opts.format_version,
-                )?;
-                life.to(WalSegmentState::Active, "segment created");
-                active_life = life;
-                frame_key_new = n.frame_key;
-                (
-                    n.file,
-                    n.path,
-                    next_seq,
-                    n.header_len,
-                    segs.clone(),
-                    n.header_len,
-                )
-            }
-        };
-
-        let wal = Wal {
-            dir: dir.to_path_buf(),
-            io,
-            opts,
-            inner: Mutex::new(Inner {
-                file,
-                path,
-                base_seq,
-                len,
-                header_len,
-                frame_key: frame_key_new,
-                closed_life: closed
-                    .iter()
-                    .map(|_| Tracker::new(WalSegmentState::Sealed))
-                    .collect(),
-                closed,
-                active_life,
-                next_seq,
-                written_seq: last_seq,
-                durable_seq: last_seq,
-                syncing: false,
-                poisoned: None,
-                group: GroupStats::default(),
-                bytes_appended: 0,
-                records_appended: 0,
-            }),
-            cv: Condvar::new(),
-            published_ns: AtomicU64::new(0),
-            born: Instant::now(),
-            gather_cv: Condvar::new(),
-            sync_seconds: stratadb_common::metrics::Histogram::latency(),
-            group_size: stratadb_common::metrics::Histogram::sizes(),
-            append_seconds: stratadb_common::metrics::Histogram::stage(),
-            commit_wait_seconds: stratadb_common::metrics::Histogram::stage(),
-            group_delay_seconds: stratadb_common::metrics::Histogram::stage(),
-            commit_wake_seconds: stratadb_common::metrics::Histogram::stage(),
-        };
-        Ok((wal, report))
+    /// Check the WAL in `dir` by the same rules as [`Wal::open`] without
+    /// modifying it: the damaged tail of the final segment, if any. Damage
+    /// that no recovery policy accepts is an error, as in `open`.
+    pub fn inspect_tail(
+        dir: &Path,
+        keys: Option<&stratadb_crypto::Keyring>,
+        replay_after: u64,
+    ) -> Result<Option<DamagedTail>> {
+        let mut segs: Vec<(u64, PathBuf)> = fsutil::list_files(dir)?
+            .into_iter()
+            .filter_map(|p| {
+                Some((
+                    format::parse_segment_file_name(p.file_name()?.to_str()?)?,
+                    p,
+                ))
+            })
+            .collect();
+        segs.sort();
+        let mut report = RecoveryReport::default();
+        let io = stratadb_common::io::default_io();
+        let scan = Self::scan(&*io, &segs, keys, replay_after, &mut report, |_, _, _| {
+            Ok(())
+        })?;
+        Ok(scan.tail)
     }
 
     pub fn dir(&self) -> &Path {
@@ -946,10 +1140,12 @@ impl Wal {
         life.to(WalSegmentState::Active, "rotation");
         let mut old_life = std::mem::replace(&mut g.active_life, life);
         old_life.to(WalSegmentState::Sealed, "segment full");
-        g.closed_life.push(old_life);
-        let old_base = g.base_seq;
-        let old_path = std::mem::replace(&mut g.path, n.path);
-        g.closed.push((old_base, old_path));
+        let old = ClosedSegment {
+            base_seq: g.base_seq,
+            path: std::mem::replace(&mut g.path, n.path),
+            life: old_life,
+        };
+        g.closed.push(old);
         g.file = n.file;
         g.base_seq = base;
         g.len = n.header_len;
@@ -974,47 +1170,62 @@ impl Wal {
     ///
     /// The caller must guarantee those records are durable in committed
     /// segments referenced by a durable manifest. Segments are removed oldest
-    /// first so a crash mid-way never leaves a gap. The active segment is
-    /// never removed.
+    /// first. The active segment is never removed.
+    ///
+    /// A segment that cannot be deleted stays listed and is tried again by the
+    /// next call; the newer ones are still deleted, and the first error is
+    /// returned at the end. The hole this can leave between the older segment
+    /// and the next one is one recovery accepts (as after a power loss that
+    /// kept only some of the unlinks): it holds only records at or below
+    /// `flushed_through`, which the manifest covers.
     pub fn reclaim_through(&self, flushed_through: u64) -> Result<usize> {
-        let (victims, mut lives): (Vec<PathBuf>, Vec<Tracker<WalSegmentState>>) = {
+        let victims: Vec<(u64, PathBuf)> = {
             let mut g = self.inner.lock();
             Self::check_poisoned(&g)?;
             let mut count = 0;
             for i in 0..g.closed.len() {
-                let next_base = g.closed.get(i + 1).map_or(g.base_seq, |(b, _)| *b);
+                let next_base = g.closed.get(i + 1).map_or(g.base_seq, |c| c.base_seq);
                 if next_base.saturating_sub(1) <= flushed_through {
                     count += 1;
                 } else {
                     break;
                 }
             }
-            let count_lives = count.min(g.closed_life.len());
-            let mut lives: Vec<_> = g.closed_life.drain(..count_lives).collect();
-            for l in &mut lives {
-                l.to(
-                    WalSegmentState::Checkpointed,
-                    "records in committed segments",
-                );
-            }
-            (g.closed.drain(..count).map(|(_, p)| p).collect(), lives)
+            let victims = g.closed.iter_mut().take(count);
+            victims
+                .map(|c| {
+                    // Already CHECKPOINTED if an earlier deletion failed.
+                    if c.life.state() == WalSegmentState::Sealed {
+                        c.life.to(
+                            WalSegmentState::Checkpointed,
+                            "records in committed segments",
+                        );
+                    }
+                    (c.base_seq, c.path.clone())
+                })
+                .collect()
         };
-        for (i, p) in victims.iter().enumerate() {
-            fsutil::remove_if_exists(p)?;
-            if let Some(l) = lives.get_mut(i) {
-                l.to(WalSegmentState::Deleted, "recycling disabled");
+        let mut deleted = 0;
+        let mut failed = None;
+        for (base_seq, path) in &victims {
+            if let Err(e) = fsutil::remove_if_exists(path) {
+                failed.get_or_insert(e);
+                continue;
             }
+            let mut g = self.inner.lock();
+            if let Some(i) = g.closed.iter().position(|c| c.base_seq == *base_seq) {
+                let mut c = g.closed.remove(i);
+                c.life.to(WalSegmentState::Deleted, "recycling disabled");
+                deleted += 1;
+            }
+            drop(g);
             failpoint::hit("wal::reclaim::after_delete")?;
         }
-        if !victims.is_empty() {
+        if deleted > 0 {
             fsutil::fsync_dir(&self.dir)?;
-            tracing::debug!(
-                count = victims.len(),
-                flushed_through,
-                "reclaimed WAL segments"
-            );
+            tracing::debug!(count = deleted, flushed_through, "reclaimed WAL segments");
         }
-        Ok(victims.len())
+        failed.map_or(Ok(deleted), Err)
     }
 
     /// Highest sequence number written (acknowledged or not yet synced).

@@ -24,7 +24,7 @@ its decision; it is superseded by a new ADR. Status meanings:
 | [0010](0010-backup-format.md) | Backup format and procedure | Accepted |
 | [0011](0011-distributed-metadata.md) | Distributed metadata and consensus | Deferred |
 | [0012](0012-replication.md) | Replication semantics | Deferred |
-| [0013](0013-authn-authz.md) | Authentication and authorization | Proposed |
+| [0013](0013-authn-authz.md) | Authentication and authorization | Accepted |
 | [0014](0014-object-storage.md) | Object storage interface | Deferred |
 | [0015](0015-compatibility-policy.md) | Compatibility and upgrade policy | Accepted |
 | [0016](0016-license.md) | Project license | Proposed (owner sign-off required) |
@@ -44,13 +44,15 @@ its decision; it is superseded by a new ADR. Status meanings:
 | [0030](0030-memory-accounting.md) | Memory accounting hierarchy: budget, regions, tenant/query trackers, RSS gap | Accepted |
 | [0031](0031-columnar-wal.md) | WAL v3: columnar, LZ4-compressed batch payloads; v2 rollback window | Accepted |
 | [0032](0032-commit-wakeups-and-inflight-io.md) | One fsync per WAL; group-commit wake-up measured (parking_lot kept); per-device in-flight I/O bound | Accepted |
-| [0033](0033-columnar-memtable.md) | Columnar memtable: column chunks, published row counts, zone maps, O(1) freeze, replay into columns | Accepted |
+| [0033](0033-columnar-memtable.md) | Columnar memtable: column chunks, published row counts, zone maps, O(1) freeze, replay into columns; since 2026-12-26 write-once parts instead of cells: shared column vectors for batches of 256 rows on, shared blocks of rows below 64 | Accepted |
 | [0034](0034-typed-string-columns-and-selections.md) | Typed string columns (plain/dictionary), dictionary filter and group-key kernels, selection vectors, count fast path | Accepted |
 | [0035](0035-state-machine-metrics.md) | Spec IX.22 state machines: generic tracker, `strata_state_*` metrics, spec-conformance test, device health monitor | Accepted |
 | [0048](0048-segment-column-statistics.md) | Per-segment column statistics (footer tag 4): pruning on every column, top-k segment skipping, sound under f64 and prefix truncation | Accepted |
+| [0063](0063-late-materialization.md) | Late materialization: a source is read in stages (filter columns, first sort key, the rest) through `ScanSource::read_with`; a hint only allows skipping, a chunk that is read is validated in full; string columns read in place; `time_bucket` keys coded per batch | Accepted |
+| [0062](0062-studio-pgadmin-parity.md) | StrataStudio looks and works like pgAdmin 4: dock, workspaces, dialogs, Query Tool, three themes and forced colours; embedded Roboto (Apache 2.0) and Source Code Pro (OFL 1.1), own icons; disabled controls with reasons, numbers with all digits; the list of deliberate differences | Accepted |
 | [0061](0061-per-device-io-latency.md) | Per-device read/write/flush latency histograms in the I/O engine's device gates (`strata_io_latency_seconds{device,op}`, devices named from /sys/dev/block, bounded); device health adds data-device read p99 at 10× a 1 ms-floored baseline for 30 s, reason in `/ready` | Accepted |
 | [0060](0060-studio-workbench-layout.md) | StrataStudio workbench in the layout of desktop database admin tools: menu bar, Object Explorer tree (schema/whoami-driven, context menus), selection-following Dashboard/Properties/SQL/Statistics/Dependencies tabs, Query Tool with Data Output/Messages/Explain and status bar, graph dashboard; own code, icons and branding | Accepted |
-| [0059](0059-compaction-write-throttle.md) | Compaction write throttle: token bucket over background rewrite writes (1 MiB chunks), automatic rate 50% of the flush-measured device bandwidth with an idle ×4 boost, live setting; pacing stops when foreground work waits for the manifest lock or at close; `stats()` never waits for the manifest lock | Accepted |
+| [0059](0059-compaction-write-throttle.md) | Compaction write throttle: token bucket over background rewrite writes (1 MiB chunks), automatic rate 50% of the flush-measured device bandwidth with an idle ×4 boost, live setting; pacing stops when an automatic flush is due, when foreground work waits for the manifest lock, or at close; `async` WAL sync on its own thread; `stats()` never waits for the manifest lock | Accepted |
 | [0058](0058-elastic-cache-pool.md) | Elastic cache pool: column/partial/result caches shrink by the shortfall when a reservation fails at the process budget (never below `cache_min`), the query pool borrows the rest; under cgroup pressure (working set `memory.current − inactive_file`, or PSI) caches drop to the minimum and regrow in ⅛ steps | Accepted |
 | [0057](0057-cgroup-effective-limits.md) | Thread pools, thread budget, default parallelism and memory budget sized from the cgroup v2 effective limits (tightest ancestor; `floor(cpu.max)`, cpuset, affinity; `min(memory.max, memory.high)`); `cpu.stat` throttling exported and fed to admission; `io.max` reported | Accepted |
 | [0056](0056-approx-quantile.md) | `approx_quantile(x, q)`: exact to 256 values, then a DDSketch within 1% relative error (≤ 2,048 bins per sign); deterministic merges (parallel = cached = sequential, bit for bit); estimates and folds flagged | Accepted |

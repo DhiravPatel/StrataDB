@@ -35,7 +35,10 @@ pub struct ClientConfig {
     pub max_backoff: Duration,
     /// Gzip request bodies larger than 1 KiB.
     pub gzip: bool,
-    /// Extra trusted CA certificates (PEM) in addition to webpki roots.
+    /// The CA certificates to trust (PEM, one or more). They *replace* the
+    /// built-in public (webpki) roots: with a private CA alone here, a server
+    /// certificate issued by a public CA is refused. To trust both, include
+    /// the public roots in the PEM. `None`: the public roots.
     pub ca_pem: Option<Vec<u8>>,
     /// Set to true to stop retrying / abort before the next attempt.
     pub cancel: Option<Arc<AtomicBool>>,

@@ -45,12 +45,14 @@
 //! flags2: 1 BYTES, 2 string max exact, 4 bytes max exact
 //! ```
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use stratadb_common::codec::{Decoder, Encoder};
 use stratadb_common::{Error, Result};
 use stratadb_schema::Value;
 
+use crate::index_input::{short_word, IndexInput};
 use crate::{Extension, RowRef};
 
 pub const EXT_STATS: u16 = 4;
@@ -127,36 +129,108 @@ fn trunc(b: &[u8]) -> &[u8] {
     &b[..b.len().min(PREFIX)]
 }
 
-impl FieldStats {
-    fn add(&mut self, v: &Value) {
-        self.present += 1;
-        match v {
-            Value::Null => self.nulls += 1,
-            Value::Bool(false) => self.has_false = true,
-            Value::Bool(true) => self.has_true = true,
-            Value::Int(x) => self.add_num(*x as f64),
-            Value::UInt(x) => self.add_num(*x as f64),
-            Value::Float(x) => self.add_num(*x),
-            Value::Timestamp(t) => {
-                self.ts = Some(self.ts.map_or((*t, *t), |(a, b)| (a.min(*t), b.max(*t))));
+/// The least and greatest of a field's strings (or byte strings), by their
+/// [`PREFIX`]-byte prefixes, borrowed from the rows.
+#[derive(Default)]
+struct Bounds<'a> {
+    /// `(min, max)`, whole values.
+    range: Option<(&'a [u8], &'a [u8])>,
+    /// [`head`] of both.
+    heads: (u64, u64),
+    /// Every value with the prefix of the max fits it whole.
+    max_exact: bool,
+}
+
+/// The first eight bytes, zero-padded, as a number: when two differ, they
+/// order as the byte strings do.
+fn head(b: &[u8]) -> u64 {
+    short_word(b).swap_bytes()
+}
+
+impl<'a> Bounds<'a> {
+    fn add(&mut self, b: &'a [u8]) {
+        let h = head(b);
+        // Strictly between the bounds (never true before the first value).
+        if self.heads.0 < h && h < self.heads.1 {
+            return;
+        }
+        let whole = b.len() <= PREFIX;
+        let Some((min, max)) = &mut self.range else {
+            self.range = Some((b, b));
+            self.heads = (h, h);
+            self.max_exact = whole;
+            return;
+        };
+        if h < self.heads.0 || (h == self.heads.0 && trunc(b) < trunc(min)) {
+            *min = b;
+            self.heads.0 = h;
+        }
+        if h < self.heads.1 {
+            return;
+        }
+        match trunc(b).cmp(trunc(max)) {
+            Ordering::Greater => {
+                *max = b;
+                self.heads.1 = h;
+                self.max_exact = whole;
             }
-            Value::String(s) => {
-                let exact = Self::add_bytes(&mut self.str, s.as_bytes());
-                if let Some(e) = exact {
-                    self.str_max_exact = e;
-                }
-            }
-            Value::Bytes(b) => {
-                let exact = Self::add_bytes(&mut self.bytes, b);
-                if let Some(e) = exact {
-                    self.bytes_max_exact = e;
-                }
-            }
-            Value::List(_) => self.has_list = true,
-            Value::Map(_) => self.has_map = true,
+            // Same prefix: the max is exact only if both are whole.
+            Ordering::Equal => self.max_exact &= whole,
+            Ordering::Less => {}
         }
     }
 
+    /// The prefixes of the min and the max.
+    fn finish(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.range
+            .map(|(a, b)| (trunc(a).to_vec(), trunc(b).to_vec()))
+    }
+}
+
+/// Collects the [`FieldStats`] of one field.
+#[derive(Default)]
+struct FieldBuilder<'a> {
+    stats: FieldStats,
+    str: Bounds<'a>,
+    bytes: Bounds<'a>,
+}
+
+impl<'a> FieldBuilder<'a> {
+    fn add(&mut self, v: &'a Value) {
+        let s = &mut self.stats;
+        s.present += 1;
+        match v {
+            Value::Null => s.nulls += 1,
+            Value::Bool(false) => s.has_false = true,
+            Value::Bool(true) => s.has_true = true,
+            Value::Int(x) => s.add_num(*x as f64),
+            Value::UInt(x) => s.add_num(*x as f64),
+            Value::Float(x) => s.add_num(*x),
+            Value::Timestamp(t) => s.add_ts(*t),
+            Value::String(x) => self.str.add(x.as_bytes()),
+            Value::Bytes(b) => self.bytes.add(b),
+            Value::List(_) => s.has_list = true,
+            Value::Map(_) => s.has_map = true,
+        }
+    }
+
+    fn add_str(&mut self, s: &'a str) {
+        self.stats.present += 1;
+        self.str.add(s.as_bytes());
+    }
+
+    fn finish(self) -> FieldStats {
+        FieldStats {
+            str: self.str.finish(),
+            str_max_exact: self.str.max_exact,
+            bytes: self.bytes.finish(),
+            bytes_max_exact: self.bytes.max_exact,
+            ..self.stats
+        }
+    }
+}
+
+impl FieldStats {
     fn add_num(&mut self, x: f64) {
         if x.is_nan() {
             self.has_nan = true;
@@ -165,30 +239,8 @@ impl FieldStats {
         self.num = Some(self.num.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
     }
 
-    /// Fold `b` into the prefix bounds; `Some(exact)` when `b` became the
-    /// new max (whether it fits the prefix whole).
-    fn add_bytes(slot: &mut Option<(Vec<u8>, Vec<u8>)>, b: &[u8]) -> Option<bool> {
-        let t = trunc(b);
-        match slot {
-            None => {
-                *slot = Some((t.to_vec(), t.to_vec()));
-                Some(b.len() <= PREFIX)
-            }
-            Some((mn, mx)) => {
-                if t < mn.as_slice() {
-                    *mn = t.to_vec();
-                }
-                match t.cmp(mx.as_slice()) {
-                    std::cmp::Ordering::Greater => {
-                        *mx = t.to_vec();
-                        Some(b.len() <= PREFIX)
-                    }
-                    // Same prefix: the max is exact only if both are whole.
-                    std::cmp::Ordering::Equal if b.len() > PREFIX => Some(false),
-                    _ => None,
-                }
-            }
-        }
+    fn add_ts(&mut self, t: i64) {
+        self.ts = Some(self.ts.map_or((t, t), |(a, b)| (a.min(t), b.max(t))));
     }
 
     /// Whether some row may satisfy `field OP lit` (false only when none
@@ -340,68 +392,58 @@ pub struct StatsSet {
 impl StatsSet {
     /// Statistics of `rows`. Deterministic: equal rows give equal bytes.
     pub fn build(rows: &[RowRef<'_>]) -> Self {
-        let mut fields: BTreeMap<StatField, FieldStats> = BTreeMap::new();
-        let mut attrs: BTreeMap<&str, FieldStats> = BTreeMap::new();
-        let mut res: BTreeMap<&str, FieldStats> = BTreeMap::new();
-        for f in [
-            StatField::Service,
-            StatField::SeverityText,
-            StatField::TraceId,
-            StatField::SpanId,
-            StatField::EventId,
-            StatField::Body,
-            StatField::IngestTime,
-        ] {
-            fields.insert(f, FieldStats::default());
-        }
-        let mut add = |f: StatField, v: &Value| {
-            if let Some(s) = fields.get_mut(&f) {
-                s.add(v);
-            }
-        };
-        for r in rows {
+        Self::from_input(&IndexInput::new(rows))
+    }
+
+    /// As [`StatsSet::build`], from rows that are already grouped by key.
+    pub fn from_input(input: &IndexInput<'_>) -> Self {
+        let mut service = FieldBuilder::default();
+        let mut severity_text = FieldBuilder::default();
+        let mut trace_id = FieldBuilder::default();
+        let mut span_id = FieldBuilder::default();
+        let mut event_id = FieldBuilder::default();
+        let mut body = FieldBuilder::default();
+        let mut ingest_time = FieldBuilder::default();
+        for r in input.rows {
             let e = r.event;
-            let s = |x: &Option<String>| x.as_ref().map(|v| Value::String(v.clone()));
-            for (f, v) in [
-                (StatField::Service, s(&e.service)),
-                (StatField::SeverityText, s(&e.severity_text)),
-                (StatField::TraceId, s(&e.trace_id)),
-                (StatField::SpanId, s(&e.span_id)),
-                (StatField::EventId, s(&e.event_id)),
+            for (b, v) in [
+                (&mut service, e.service),
+                (&mut severity_text, e.severity_text),
+                (&mut trace_id, e.trace_id),
+                (&mut span_id, e.span_id),
+                (&mut event_id, e.event_id),
             ] {
                 if let Some(v) = v {
-                    add(f, &v);
+                    b.add_str(v);
                 }
             }
-            if let Some(b) = &e.body {
-                add(StatField::Body, b);
+            if let Some(b) = e.body {
+                body.add(b);
             }
-            add(StatField::IngestTime, &Value::Timestamp(e.ingest_time));
-            for (k, v) in &e.attributes {
-                attrs.entry(k.as_str()).or_default().add(v);
-            }
-            for (k, v) in &e.resource_attributes {
-                res.entry(k.as_str()).or_default().add(v);
-            }
+            ingest_time.stats.present += 1;
+            ingest_time.stats.add_ts(e.ingest_time);
         }
-        for (scope, keys) in [(true, attrs), (false, res)] {
-            let mut keys: Vec<(&str, FieldStats)> = keys.into_iter().collect();
-            if keys.len() > MAX_KEYS {
-                // The most frequent keys; ties by name (deterministic).
-                keys.sort_by(|a, b| b.1.present.cmp(&a.1.present).then(a.0.cmp(b.0)));
-                keys.truncate(MAX_KEYS);
+        let mut fields: BTreeMap<StatField, FieldStats> = [
+            (StatField::Service, service),
+            (StatField::SeverityText, severity_text),
+            (StatField::TraceId, trace_id),
+            (StatField::SpanId, span_id),
+            (StatField::EventId, event_id),
+            (StatField::Body, body),
+            (StatField::IngestTime, ingest_time),
+        ]
+        .into_iter()
+        .map(|(f, b)| (f, b.finish()))
+        .collect();
+        for (f, vals) in input.frequent_keys(MAX_KEYS) {
+            let mut b = FieldBuilder::default();
+            for v in vals {
+                b.add(v);
             }
-            for (k, st) in keys {
-                let f = if scope {
-                    StatField::Attr(k.to_owned())
-                } else {
-                    StatField::Resource(k.to_owned())
-                };
-                fields.insert(f, st);
-            }
+            fields.insert(f, b.finish());
         }
         StatsSet {
-            rows: rows.len() as u64,
+            rows: input.rows.len() as u64,
             fields,
         }
     }
@@ -448,17 +490,17 @@ impl StatsSet {
                 (StatField::EventId, &e.event_id),
             ] {
                 if let Some(v) = v {
-                    check(f, &Value::String(v.clone()));
+                    check(f, &Value::from(*v));
                 }
             }
             if let Some(b) = &e.body {
                 check(StatField::Body, b);
             }
             check(StatField::IngestTime, &Value::Timestamp(e.ingest_time));
-            for (k, v) in &e.attributes {
+            for (k, v) in e.attributes {
                 check(StatField::Attr(k.clone()), v);
             }
-            for (k, v) in &e.resource_attributes {
+            for (k, v) in e.resource_attributes {
                 check(StatField::Resource(k.clone()), v);
             }
         }
@@ -624,6 +666,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics are failures
 
     use super::*;
+    use crate::index_input::testgen;
     use proptest::prelude::*;
     use stratadb_common::TenantId;
     use stratadb_schema::Event;
@@ -650,7 +693,7 @@ mod tests {
             .map(|(i, e)| RowRef {
                 seq: 1,
                 idx: i as u32,
-                event: e,
+                event: e.into(),
             })
             .collect();
         StatsSet::build(&rows)
@@ -980,5 +1023,169 @@ mod tests {
         let mut extra = good;
         extra.push(0);
         assert!(StatsSet::decode(&extra).is_err(), "trailing bytes");
+    }
+
+    /// The builder this module had before it read an [`IndexInput`].
+    fn reference(rows: &[RowRef<'_>]) -> StatsSet {
+        let mut fields: BTreeMap<StatField, FieldStats> = BTreeMap::new();
+        let mut attrs: BTreeMap<&str, FieldStats> = BTreeMap::new();
+        let mut res: BTreeMap<&str, FieldStats> = BTreeMap::new();
+        for f in [
+            StatField::Service,
+            StatField::SeverityText,
+            StatField::TraceId,
+            StatField::SpanId,
+            StatField::EventId,
+            StatField::Body,
+            StatField::IngestTime,
+        ] {
+            fields.insert(f, FieldStats::default());
+        }
+        let mut add = |f: StatField, v: &Value| {
+            if let Some(s) = fields.get_mut(&f) {
+                s.add(v);
+            }
+        };
+        for r in rows {
+            let e = r.event;
+            let s = |x: Option<&str>| x.map(Value::from);
+            for (f, v) in [
+                (StatField::Service, s(e.service)),
+                (StatField::SeverityText, s(e.severity_text)),
+                (StatField::TraceId, s(e.trace_id)),
+                (StatField::SpanId, s(e.span_id)),
+                (StatField::EventId, s(e.event_id)),
+            ] {
+                if let Some(v) = v {
+                    add(f, &v);
+                }
+            }
+            if let Some(b) = &e.body {
+                add(StatField::Body, b);
+            }
+            add(StatField::IngestTime, &Value::Timestamp(e.ingest_time));
+            for (k, v) in e.attributes {
+                attrs.entry(k.as_str()).or_default().add(v);
+            }
+            for (k, v) in e.resource_attributes {
+                res.entry(k.as_str()).or_default().add(v);
+            }
+        }
+        for (scope, keys) in [(true, attrs), (false, res)] {
+            let mut keys: Vec<(&str, FieldStats)> = keys.into_iter().collect();
+            if keys.len() > MAX_KEYS {
+                // The most frequent keys; ties by name (deterministic).
+                keys.sort_by(|a, b| b.1.present.cmp(&a.1.present).then(a.0.cmp(b.0)));
+                keys.truncate(MAX_KEYS);
+            }
+            for (k, st) in keys {
+                let f = if scope {
+                    StatField::Attr(k.to_owned())
+                } else {
+                    StatField::Resource(k.to_owned())
+                };
+                fields.insert(f, st);
+            }
+        }
+        StatsSet {
+            rows: rows.len() as u64,
+            fields,
+        }
+    }
+
+    /// The reference's fold of one value.
+    trait ReferenceAdd {
+        fn add(&mut self, v: &Value);
+    }
+
+    impl ReferenceAdd for FieldStats {
+        fn add(&mut self, v: &Value) {
+            self.present += 1;
+            match v {
+                Value::Null => self.nulls += 1,
+                Value::Bool(false) => self.has_false = true,
+                Value::Bool(true) => self.has_true = true,
+                Value::Int(x) => self.add_num(*x as f64),
+                Value::UInt(x) => self.add_num(*x as f64),
+                Value::Float(x) => self.add_num(*x),
+                Value::Timestamp(t) => {
+                    self.ts = Some(self.ts.map_or((*t, *t), |(a, b)| (a.min(*t), b.max(*t))));
+                }
+                Value::String(s) => {
+                    let exact = add_bytes(&mut self.str, s.as_bytes());
+                    if let Some(e) = exact {
+                        self.str_max_exact = e;
+                    }
+                }
+                Value::Bytes(b) => {
+                    let exact = add_bytes(&mut self.bytes, b);
+                    if let Some(e) = exact {
+                        self.bytes_max_exact = e;
+                    }
+                }
+                Value::List(_) => self.has_list = true,
+                Value::Map(_) => self.has_map = true,
+            }
+        }
+    }
+
+    /// Fold `b` into the prefix bounds; `Some(exact)` when `b` became the
+    /// new max (whether it fits the prefix whole).
+    fn add_bytes(slot: &mut Option<(Vec<u8>, Vec<u8>)>, b: &[u8]) -> Option<bool> {
+        let t = trunc(b);
+        match slot {
+            None => {
+                *slot = Some((t.to_vec(), t.to_vec()));
+                Some(b.len() <= PREFIX)
+            }
+            Some((mn, mx)) => {
+                if t < mn.as_slice() {
+                    *mn = t.to_vec();
+                }
+                match t.cmp(mx.as_slice()) {
+                    Ordering::Greater => {
+                        *mx = t.to_vec();
+                        Some(b.len() <= PREFIX)
+                    }
+                    // Same prefix: the max is exact only if both are whole.
+                    Ordering::Equal if b.len() > PREFIX => Some(false),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(testgen::config())]
+
+        #[test]
+        fn build_matches_the_reference(events in testgen::events()) {
+            let rows = testgen::rows(&events);
+            let new = StatsSet::build(&rows).to_extension().data;
+            prop_assert_eq!(new, reference(&rows).to_extension().data);
+        }
+
+        /// Strings around the prefix cut and the eight-byte heads, where
+        /// bounds tie most often.
+        #[test]
+        fn bounds_match_the_reference(
+            vals in proptest::collection::vec(
+                (0usize..70, proptest::collection::vec(0u8..3, 0..4)),
+                1..12,
+            ),
+        ) {
+            let vals: Vec<Option<Value>> = vals
+                .into_iter()
+                .map(|(stem, tail)| {
+                    let mut b = vec![1u8; stem];
+                    b.extend(tail);
+                    Some(Value::Bytes(b))
+                })
+                .collect();
+            let events = rows_of(&vals);
+            let rows = testgen::rows(&events);
+            let new = StatsSet::build(&rows).to_extension().data;
+            prop_assert_eq!(new, reference(&rows).to_extension().data);
+        }
     }
 }

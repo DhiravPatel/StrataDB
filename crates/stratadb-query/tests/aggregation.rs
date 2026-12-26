@@ -208,3 +208,67 @@ proptest! {
         prop_assert_eq!(b.stats.dense_group_batches, 0);
     }
 }
+
+/// Groups ranked by their aggregates alone are the first of all groups in
+/// that order, ties in first-seen order.
+#[test]
+fn ranked_groups_are_a_prefix_of_all_groups_in_order() {
+    let snap = fixture().1.snapshot(&tenant());
+    let o = QueryOptions::default();
+    for order in ["n DESC", "n", "lo DESC, n", "n DESC, hi"] {
+        let sql = format!(
+            "SELECT time_bucket(INTERVAL '37 milliseconds', event_time) AS b, severity, count(service) AS n, min(event_time) AS lo, max(severity_number) AS hi FROM logs GROUP BY time_bucket(INTERVAL '37 milliseconds', event_time), severity ORDER BY {order}"
+        );
+        let all = execute(&snap, &sql, &o).unwrap();
+        assert!(all.rows.len() > 1000);
+        for k in [1, 10, 500] {
+            let top = execute(&snap, &format!("{sql} LIMIT {k}"), &o).unwrap();
+            assert_eq!(top.rows, all.rows[..k], "{order} LIMIT {k}");
+        }
+    }
+}
+
+/// With several aggregates failing, the error is the one a row-at-a-time
+/// scan meets first.
+#[test]
+fn the_first_failing_row_decides_the_error() {
+    let d = tempfile::tempdir().unwrap();
+    let mut o = EngineOptions::new(d.path());
+    o.background = false;
+    o.wal.durability = Durability::Async;
+    let e = Engine::open(o).unwrap();
+    let evs = (0..40i64)
+        .map(|i| {
+            let mut ev = event(i);
+            let value = |text: bool| match text {
+                true => Value::String("x".into()),
+                false => Value::Int(i),
+            };
+            ev.attributes.insert("a".into(), value(i == 21));
+            ev.attributes.insert("b".into(), value(i == 20));
+            ev.attributes.insert("ok".into(), Value::Int(i));
+            ev
+        })
+        .collect();
+    e.write_batch(&tenant(), evs).unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            e.flush().unwrap();
+        }
+        let snap = e.snapshot(&tenant());
+        for (sql, func) in [
+            ("SELECT avg(attributes['a']), sum(attributes['b']) FROM logs", "sum"),
+            ("SELECT sum(attributes['b']), avg(attributes['a']) FROM logs", "sum"),
+            ("SELECT avg(attributes['b']), sum(attributes['b']) FROM logs", "avg"),
+            ("SELECT service, sum(attributes['ok']), sum(attributes['a']) FROM logs GROUP BY service", "sum"),
+            ("SELECT avg(attributes['a']), sum(attributes['b']) FROM logs WHERE event_time > TIMESTAMP '1970-01-01T00:00:00Z'", "sum"),
+        ] {
+            let err = execute(&snap, sql, &QueryOptions::default()).unwrap_err();
+            assert_eq!(err.kind(), stratadb_common::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains(&format!("{func} requires numeric values")),
+                "{sql}: {err}"
+            );
+        }
+    }
+}

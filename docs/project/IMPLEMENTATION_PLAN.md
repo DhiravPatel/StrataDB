@@ -13,8 +13,8 @@ F + H + benchmarks ──► Phase 6 hardening ──► I (distributed, Phases 
 
 ## Ordering rationale
 1. **A→B→C→D** first: everything else relies on a durable, recoverable core
-   (spec §40). Exit gate: crash matrix passes; corruption detected. **Met
-   for process crashes** (power-loss simulation pending: T-P1-PL).
+   (spec §40). Exit gate: crash matrix passes; corruption detected. **Met**
+   for process crashes and simulated power loss (T-P1-PL).
 2. **E** next: queries are needed to measure anything (indexes, benchmarks).
 3. **Benchmark generator + harness** before **F**: every index must show
    measured benefit (spec §12, §27).

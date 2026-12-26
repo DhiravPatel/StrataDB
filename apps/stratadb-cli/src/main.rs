@@ -6,7 +6,7 @@
 //! by the operator, not derived from an authenticated principal.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -18,21 +18,25 @@ mod hostcheck;
 #[cfg(feature = "parquet")]
 mod parquet_io;
 mod shell;
+mod wal_repair;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map};
 use stratadb_common::{time, Error, Result, TenantId};
 use stratadb_query::{execute, Datum, QueryOptions};
-use stratadb_schema::json::event_from_json;
+use stratadb_schema::json::{event_from_json, event_from_str};
 use stratadb_schema::{Limits, Value};
-use stratadb_storage::{Durability, Engine, EngineOptions, IdempotencyKey, RetentionPolicy};
+use stratadb_storage::{
+    Durability, Engine, EngineOptions, IdempotencyKey, OfflineSegments, RetentionPolicy,
+};
 
 #[derive(Parser)]
 #[command(name = "strata", version, about = "StrataDB command-line tool")]
 struct Cli {
     /// Key-encryption key file of an encrypted data directory (ADR-0024);
     /// defaults to $STRATADB_KEY_FILE. Giving it for an unencrypted directory
-    /// enables encryption for new files.
+    /// enables encryption for new files, which cannot be undone; dry runs,
+    /// checks and commands that only read never do that.
     #[arg(long, global = true)]
     key_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -183,7 +187,8 @@ enum Cmd {
         /// Server configuration file: also check TLS, backups and memory sizing.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Also read every segment and verify index filters against the rows.
+        /// Also read every segment and verify index filters and column
+        /// statistics against the rows.
         #[arg(long)]
         deep: bool,
         /// Warn when the newest backup is older than this many hours.
@@ -199,6 +204,11 @@ enum Cmd {
     Keys {
         #[command(subcommand)]
         cmd: KeysCmd,
+    },
+    /// Repair a write-ahead log that recovery refuses to open.
+    Wal {
+        #[command(subcommand)]
+        cmd: WalCmd,
     },
     /// Print engine status and recovery report as JSON.
     Status {
@@ -329,10 +339,25 @@ enum KeysCmd {
         #[arg(long)]
         new_key_file: PathBuf,
     },
-    /// Start a new data key for new files; `strata upgrade` rewrites old ones.
+    /// Start a new data key for new files; compaction moves old segments to it.
     RotateDek {
         #[arg(long)]
         data_dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum WalCmd {
+    /// Show what discarding a damaged WAL tail would lose: for "followed by
+    /// valid frames; refusing to truncate" at startup. Changes nothing unless
+    /// --accept-data-loss is given. Offline; copy the data directory first.
+    TruncateDamaged {
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Discard the bytes shown, after saving them to a file in the data
+        /// directory's quarantine/. Acknowledged records among them are lost.
+        #[arg(long)]
+        accept_data_loss: bool,
     },
 }
 
@@ -342,7 +367,8 @@ enum SegCmd {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Verify every checksum and footer statistic of every segment.
+    /// Verify every checksum of every segment, and its row count, time and
+    /// sequence bounds and row order against its rows.
     Verify {
         #[arg(long)]
         data_dir: PathBuf,
@@ -350,14 +376,48 @@ enum SegCmd {
 }
 
 fn open(dir: PathBuf, flush_on_close: bool) -> Result<Engine> {
+    open_with(dir, flush_on_close, key_provider())
+}
+
+/// For commands that only read events. Recovery runs as for every engine, but
+/// a key does not turn encryption on for a plaintext directory: it may be set
+/// (`STRATADB_KEY_FILE`) for another one.
+fn open_to_read(dir: PathBuf, flush_on_close: bool) -> Result<Engine> {
+    let plaintext = dir.join("MANIFEST").exists() && !stratadb_crypto::Keyring::exists(&dir);
+    open_with(dir, flush_on_close, key_provider().filter(|_| !plaintext))
+}
+
+/// For dry runs and checks: nothing in the directory changes.
+fn open_offline(dir: PathBuf) -> Result<OfflineSegments> {
+    let mut o = EngineOptions::new(dir);
+    o.encryption = key_provider();
+    OfflineSegments::open(o)
+}
+
+fn open_with(
+    dir: PathBuf,
+    flush_on_close: bool,
+    key: Option<std::sync::Arc<dyn stratadb_crypto::KeyProvider>>,
+) -> Result<Engine> {
     let mut o = EngineOptions::new(dir);
     o.background = false;
     o.flush_on_close = flush_on_close;
     o.wal.durability = Durability::GroupCommit {
         max_delay: Duration::from_millis(1),
     };
-    o.encryption = key_provider();
+    o.encryption = key;
     Engine::open(o)
+}
+
+/// The MANIFEST of `dir`, read without opening the engine (no lock taken,
+/// nothing changed). An encrypted directory needs the configured key.
+fn load_manifest(dir: &Path) -> Result<stratadb_storage::Manifest> {
+    let keys = match key_provider() {
+        Some(k) => stratadb_crypto::Keyring::load(dir, k.as_ref())?,
+        None => None,
+    };
+    stratadb_storage::Manifest::load(dir, keys.as_ref())?
+        .ok_or_else(|| Error::not_found("no MANIFEST in data directory"))
 }
 
 fn tenant(s: &str) -> Result<TenantId> {
@@ -418,10 +478,8 @@ struct Importer<'e> {
 
 impl Importer<'_> {
     /// One input record (1-based `line`; `raw` feeds the batch digest).
-    fn add(&mut self, line: usize, parsed: Result<serde_json::Value>, raw: &[u8]) -> Result<()> {
+    fn add(&mut self, line: usize, ev: Result<stratadb_schema::Event>, raw: &[u8]) -> Result<()> {
         use sha2::Digest;
-        let ev = parsed
-            .and_then(|v| event_from_json(&v, &self.tenant, time::now_unix_nanos(), &self.lim));
         match ev {
             Ok(ev) => {
                 self.digest.update(raw);
@@ -524,7 +582,9 @@ fn ingest(
         #[cfg(feature = "parquet")]
         parquet_io::read_rows(&file, |i, row| {
             let raw = row.as_ref().map(|v| v.to_string()).unwrap_or_default();
-            imp.add(i + 1, row, raw.as_bytes())
+            let ev = row
+                .and_then(|v| event_from_json(&v, &imp.tenant, time::now_unix_nanos(), &imp.lim));
+            imp.add(i + 1, ev, raw.as_bytes())
         })?;
         #[cfg(not(feature = "parquet"))]
         return Err(Error::unsupported("this build has no Parquet support"));
@@ -542,9 +602,8 @@ fn ingest(
             if line.trim().is_empty() {
                 continue;
             }
-            let parsed = serde_json::from_str::<serde_json::Value>(&line)
-                .map_err(|e| Error::invalid_input(format!("invalid JSON: {e}")));
-            imp.add(lineno + 1, parsed, line.as_bytes())?;
+            let ev = event_from_str(&line, &imp.tenant, time::now_unix_nanos(), &imp.lim);
+            imp.add(lineno + 1, ev, line.as_bytes())?;
         }
     }
     imp.flush()?;
@@ -615,7 +674,7 @@ fn run(cli: Cli) -> Result<bool> {
                 }
                 #[cfg(feature = "parquet")]
                 {
-                    let engine = open(data_dir, false)?;
+                    let engine = open_to_read(data_dir, false)?;
                     let summary = parquet_io::export(
                         &engine,
                         &tenant(&t)?,
@@ -640,7 +699,7 @@ fn run(cli: Cli) -> Result<bool> {
                 resume,
                 max_pages,
             };
-            let engine = open(data_dir, false)?;
+            let engine = open_to_read(data_dir, false)?;
             let summary = export::run(&engine, &args)?;
             engine.close()?;
             println!("{summary}");
@@ -650,7 +709,7 @@ fn run(cli: Cli) -> Result<bool> {
             tenant: t,
         } => {
             let t = tenant(&t)?;
-            let engine = open(data_dir, true)?;
+            let engine = open_to_read(data_dir, true)?;
             let stdout = std::io::stdout();
             let ok = shell::run(&engine, &t, std::io::stdin().lock(), &mut stdout.lock())?;
             engine.close()?;
@@ -675,7 +734,7 @@ fn run(cli: Cli) -> Result<bool> {
                     ))
                 }
             };
-            let engine = open(data_dir, false)?;
+            let engine = open_to_read(data_dir, false)?;
             let opts = QueryOptions {
                 timeout: Duration::from_millis(timeout_ms),
                 max_result_rows: max_rows,
@@ -709,8 +768,7 @@ fn run(cli: Cli) -> Result<bool> {
         Cmd::Segments {
             cmd: SegCmd::List { data_dir },
         } => {
-            let m = stratadb_storage::Manifest::load(&data_dir, None)?
-                .ok_or_else(|| Error::not_found("no MANIFEST in data directory"))?;
+            let m = load_manifest(&data_dir)?;
             for s in &m.segments {
                 println!(
                     "{}",
@@ -724,10 +782,8 @@ fn run(cli: Cli) -> Result<bool> {
         Cmd::Segments {
             cmd: SegCmd::Verify { data_dir },
         } => {
-            let e = open(data_dir, false)?;
-            let n = e.verify()?;
+            let n = open_offline(data_dir)?.verify()?;
             println!("{}", json!({"segments_verified": n, "result": "ok"}));
-            e.close()?;
         }
         Cmd::Compact { data_dir } => {
             let e = open(data_dir, false)?;
@@ -785,8 +841,7 @@ fn run(cli: Cli) -> Result<bool> {
                 e.close()?;
             }
             RetCmd::Inspect { data_dir } => {
-                let m = stratadb_storage::Manifest::load(&data_dir, None)?
-                    .ok_or_else(|| Error::not_found("no MANIFEST in data directory"))?;
+                let m = load_manifest(&data_dir)?;
                 for (t, p) in &m.retention {
                     println!(
                         "{}",
@@ -850,43 +905,7 @@ fn run(cli: Cli) -> Result<bool> {
                      or --skip-backup, or use --dry-run",
                 ));
             }
-            let e = open(data_dir, false)?;
-            let plan = e.upgrade_segments(true)?;
-            let mut backup = None;
-            if !dry_run {
-                if let Some(dir) = &backup_to {
-                    let r = e.backup(dir)?;
-                    stratadb_storage::verify_backup(dir, None)?;
-                    backup =
-                        Some(json!({"path": r.path, "segments": r.segments, "verified": true}));
-                }
-            }
-            let r = if dry_run {
-                plan.clone()
-            } else {
-                e.upgrade_segments(false)?
-            };
-            let to_upgrade: usize = plan
-                .versions_before
-                .iter()
-                .filter(|(v, _)| **v < stratadb_segment::FORMAT_VERSION)
-                .map(|(_, n)| n)
-                .sum();
-            println!(
-                "{}",
-                json!({
-                    "dry_run": dry_run,
-                    "target_segment_format": stratadb_segment::FORMAT_VERSION,
-                    "segments_by_version_before": plan.versions_before.iter().map(|(k, v)| (k.to_string(), *v)).collect::<std::collections::BTreeMap<_, _>>(),
-                    "segments_to_upgrade": to_upgrade,
-                    "segments_upgraded": r.segments_upgraded,
-                    "bytes_before": plan.bytes_before,
-                    "bytes_after": r.bytes_after,
-                    "backup": backup,
-                    "rollback": "older binaries cannot read upgraded segments; restore the backup to roll back",
-                })
-            );
-            e.close()?;
+            return upgrade(data_dir, dry_run, backup_to);
         }
         Cmd::Keys { cmd } => return keys(cmd),
         Cmd::Indexes { cmd } => return indexes(cmd),
@@ -946,8 +965,15 @@ fn run(cli: Cli) -> Result<bool> {
             );
             return Ok(worst != "fail");
         }
+        Cmd::Wal {
+            cmd:
+                WalCmd::TruncateDamaged {
+                    data_dir,
+                    accept_data_loss,
+                },
+        } => wal_repair::truncate_damaged(&data_dir, key_provider().as_deref(), accept_data_loss)?,
         Cmd::Status { data_dir } => {
-            let e = open(data_dir, false)?;
+            let e = open_to_read(data_dir, false)?;
             let s = e.stats();
             let r = e.open_report();
             println!(
@@ -971,6 +997,108 @@ fn run(cli: Cli) -> Result<bool> {
     Ok(true)
 }
 
+/// Files named in a message about plaintext files; the rest are only counted.
+const MAX_PLAINTEXT_SHOWN: usize = 20;
+
+/// Files of an encrypted data directory and its query log that are in the clear.
+fn plaintext_left(data_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut left = stratadb_storage::plaintext_files(data_dir)?;
+    left.extend(stratadb_storage::plaintext_files(
+        &stratadb_server::query_log::dir(data_dir),
+    )?);
+    Ok(left)
+}
+
+fn plaintext_warning(left: &[PathBuf]) -> String {
+    let shown: Vec<_> = left
+        .iter()
+        .take(MAX_PLAINTEXT_SHOWN)
+        .map(|p| p.display().to_string())
+        .collect();
+    format!(
+        "{} file(s) are NOT encrypted ({}{}). `strata upgrade` with the key encrypts or replaces \
+         them, except in quarantine/: those may be the only copy of some events, so check them \
+         and delete them yourself (docs/runbooks/encryption.md)",
+        left.len(),
+        shown.join(", "),
+        if left.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        }
+    )
+}
+
+/// `strata upgrade`. `false` (exit code 3): done, but files stay in the clear
+/// although encryption is on.
+fn upgrade(data_dir: PathBuf, dry_run: bool, backup_to: Option<PathBuf>) -> Result<bool> {
+    let encrypt = key_provider().is_some();
+    let encryption = match encrypt {
+        false => "off",
+        true if dry_run && !stratadb_crypto::Keyring::exists(&data_dir) => "would be turned on",
+        true => "on",
+    };
+    let mut backup = None;
+    let (mut wal_removed, mut query_log_segments) = (0, 0);
+    let (plan, done) = if dry_run {
+        let plan = open_offline(data_dir.clone())?.upgrade_plan();
+        (plan.clone(), plan)
+    } else {
+        // Before the key turns encryption on, which cannot be undone.
+        if let Some(dir) = &backup_to {
+            stratadb_storage::check_backup_destination(dir)?;
+        }
+        let e = open(data_dir.clone(), false)?;
+        let wal_segments = e.stats().wal.segments;
+        let plan = e.upgrade_segments(true)?;
+        if let Some(dir) = &backup_to {
+            let r = e.backup(dir)?;
+            stratadb_storage::verify_backup(dir, key_provider().as_deref())?;
+            backup = Some(json!({"path": r.path, "segments": r.segments, "verified": true}));
+        }
+        let done = e.upgrade_segments(false)?;
+        wal_removed = wal_segments.saturating_sub(e.stats().wal.segments);
+        e.close()?;
+        // The server encrypts its query log with the same key. Like backups,
+        // an upgrade of the formats alone leaves this diagnostic data out.
+        let mut o = stratadb_server::query_log::engine_options(&data_dir);
+        if encrypt && o.data_dir.join("MANIFEST").exists() {
+            o.background = false;
+            o.flush_on_close = false;
+            o.encryption = key_provider();
+            let e = Engine::open(o)?;
+            query_log_segments = e.upgrade_segments(false)?.segments_upgraded;
+            e.close()?;
+        }
+        (plan, done)
+    };
+    let left = if encrypt {
+        plaintext_left(&data_dir)?
+    } else {
+        Vec::new()
+    };
+    println!(
+        "{}",
+        json!({
+            "dry_run": dry_run,
+            "target_segment_format": stratadb_segment::FORMAT_VERSION,
+            "segments_by_version_before": plan.versions_before.iter().map(|(k, v)| (k.to_string(), *v)).collect::<std::collections::BTreeMap<_, _>>(),
+            "segments_to_upgrade": plan.segments_to_upgrade,
+            "segments_upgraded": done.segments_upgraded,
+            "bytes_before": plan.bytes_before,
+            "bytes_after": done.bytes_after,
+            "encryption": encryption,
+            "query_log_segments_upgraded": query_log_segments,
+            "wal_segments_removed": wal_removed,
+            "plaintext_files": left.len(),
+            "warning": (!dry_run && !left.is_empty()).then(|| plaintext_warning(&left)),
+            "backup": backup,
+            "rollback": "older binaries cannot read upgraded segments; restore the backup to roll back",
+        })
+    );
+    Ok(dry_run || left.is_empty())
+}
+
 fn indexes(cmd: IndexCmd) -> Result<bool> {
     let row = |s: &stratadb_storage::SegmentIndexes| {
         let mut j = json!({"segment": s.segment_id, "tenant": s.tenant.as_str(), "rows": s.rows,
@@ -986,17 +1114,13 @@ fn indexes(cmd: IndexCmd) -> Result<bool> {
     };
     match cmd {
         IndexCmd::List { data_dir } => {
-            let e = open(data_dir, false)?;
-            for s in e.indexes(false)? {
+            for s in open_offline(data_dir)?.indexes(false)? {
                 println!("{}", row(&s));
             }
-            e.close()?;
             Ok(true)
         }
         IndexCmd::Verify { data_dir } => {
-            let e = open(data_dir, false)?;
-            let all = e.indexes(true)?;
-            e.close()?;
+            let all = open_offline(data_dir)?.indexes(true)?;
             let (mut stale, mut unsound) = (0, 0);
             for s in &all {
                 println!("{}", row(s));
@@ -1020,9 +1144,14 @@ fn indexes(cmd: IndexCmd) -> Result<bool> {
             Ok(true)
         }
         IndexCmd::Rebuild { data_dir, dry_run } => {
-            let e = open(data_dir, false)?;
-            let r = e.rebuild_indexes(dry_run)?;
-            e.close()?;
+            let r = if dry_run {
+                open_offline(data_dir)?.rebuild_plan()?
+            } else {
+                let e = open(data_dir, false)?;
+                let r = e.rebuild_indexes(false)?;
+                e.close()?;
+                r
+            };
             println!(
                 "{}",
                 json!({"segments_checked": r.segments_checked, "stale": r.segments_stale,
@@ -1031,6 +1160,47 @@ fn indexes(cmd: IndexCmd) -> Result<bool> {
             Ok(true)
         }
     }
+}
+
+/// Re-wrap the keyring of `data_dir`, and the one its query log has under the
+/// same key, with a new key; returns its id. A keyring that has the new key
+/// already is left alone: repeating an interrupted rotation finishes it.
+fn rotate_kek(
+    data_dir: &Path,
+    old: &dyn stratadb_crypto::KeyProvider,
+    new: &dyn stratadb_crypto::KeyProvider,
+) -> Result<String> {
+    use stratadb_crypto::Keyring;
+    let query_log = stratadb_server::query_log::dir(data_dir);
+    let (mut locks, mut rings, mut to_rotate) = (Vec::new(), Vec::new(), 0);
+    // Every key is checked before anything changes.
+    for dir in [data_dir, &query_log] {
+        if !Keyring::exists(dir) {
+            continue;
+        }
+        locks.push(stratadb_storage::acquire_lock(dir)?);
+        if let Ok(Some(ring)) = Keyring::load(dir, new) {
+            // The process that rotated it may have died before this.
+            stratadb_common::fsutil::fsync_dir(dir)?;
+            rings.push((dir, ring, true));
+        } else {
+            let ring =
+                Keyring::load(dir, old)?.ok_or_else(|| Error::internal("KEYRING disappeared"))?;
+            rings.push((dir, ring, false));
+            to_rotate += 1;
+        }
+    }
+    if to_rotate == 0 {
+        return Err(Error::invalid_input("the new key is the current key"));
+    }
+    for (dir, ring, done) in &mut rings {
+        if !*done {
+            ring.rotate_kek(dir, new)?;
+        }
+    }
+    Ok(rings
+        .first()
+        .map_or_else(String::new, |(_, ring, _)| ring.kek_id().to_owned()))
 }
 
 fn keys(cmd: KeysCmd) -> Result<bool> {
@@ -1078,15 +1248,11 @@ fn keys(cmd: KeysCmd) -> Result<bool> {
         } => {
             require_encrypted(&data_dir)?;
             let p = need_key()?;
-            // Opening proves exclusive access and the current key.
-            let e = open(data_dir.clone(), false)?;
-            let mut k = Keyring::load(&data_dir, p.as_ref())?
-                .ok_or_else(|| Error::internal("KEYRING disappeared"))?;
-            k.rotate_kek(&data_dir, &FileKeyProvider::new(&new_key_file))?;
-            e.close()?;
+            let new = FileKeyProvider::new(&new_key_file);
+            let key_id = rotate_kek(&data_dir, p.as_ref(), &new)?;
             println!(
                 "{}",
-                json!({"rotated": "key-encryption key", "key_id": k.kek_id(),
+                json!({"rotated": "key-encryption key", "key_id": key_id,
                        "note": "use the new key file from now on; keep the old one for older backups"})
             );
         }
@@ -1101,7 +1267,7 @@ fn keys(cmd: KeysCmd) -> Result<bool> {
             println!(
                 "{}",
                 json!({"rotated": "data key", "active_data_key": id,
-                       "note": "new files use the new data key; run `strata upgrade` to rewrite older segments"})
+                       "note": "new files use the new data key; older segments keep theirs until compaction rewrites them"})
             );
         }
     }

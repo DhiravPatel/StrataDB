@@ -319,15 +319,25 @@ mod tests {
         // 2.5 ms): the system cannot keep up, so latency from the intended
         // time must grow well beyond the service time. A closed-loop client
         // would report ~5 ms for every request (coordinated omission).
+        // How long the sleeps really took: some machines wake up much later.
+        let slept = Mutex::new(Vec::new());
         let run = || {
+            slept.lock().unwrap().clear();
             run_open(400.0, 40, 1, |_| {
+                let t = Instant::now();
                 std::thread::sleep(Duration::from_millis(5));
+                slept.lock().unwrap().push(t.elapsed().as_secs_f64() * 1e3);
                 Ok(())
             })
         };
         let r = eventually(run, |r| !r.flags.contains(&"CLIENT_BOUND"));
         assert_eq!(r.requests, 40);
-        assert!(r.service_ms.median < 15.0, "{:?}", r.service_ms);
+        let slept = summarize(&slept.lock().unwrap()).median;
+        assert!(
+            r.service_ms.median < slept + 10.0,
+            "slept {slept} ms: {:?}",
+            r.service_ms
+        );
         assert!(
             r.latency_ms.max > 50.0,
             "queueing hidden: {:?}",
