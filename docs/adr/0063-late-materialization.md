@@ -25,7 +25,8 @@ A source (a segment or a memtable window) is read in stages:
 A source with no rows left is not read any further, and an unsorted `LIMIT`
 stops at the rows it needs. `QueryOptions::enable_late_materialization` turns
 this off (on by default); `QueryStats::rows_materialized` counts the rows read
-in full. EXPLAIN names the stages, and EXPLAIN ANALYZE adds the count.
+in full. EXPLAIN names the stages, and EXPLAIN ANALYZE adds the count, which is
+also in the response `stats` and in `system.query_log`.
 
 ### The contract of a read hint (`ScanSource::read_with`)
 - `ReadHint::rows` is only a **permission to skip**. The batch keeps one entry
@@ -45,6 +46,11 @@ A decoded chunk of strings stays one buffer with spans. Filters, group keys,
 aggregates and sort keys read it there, and `LIKE '%literal%'` searches many rows
 at once. `QueryOptions::enable_text_columns` turns this off. A column that also
 holds other types is decoded into values, as before.
+
+*Update 2026-12-27:* when every row of a chunk is wanted and the whole chunk is
+valid UTF-8, runs of missing and short strings are stepped over by their first
+bytes (`ChunkSteps::short_strings`). A string that would end inside a character
+goes to the full decoder, which reports it.
 
 ### Grouping by `time_bucket`
 Buckets get codes per batch, so dense grouping applies (ADR-0037). Beyond 64

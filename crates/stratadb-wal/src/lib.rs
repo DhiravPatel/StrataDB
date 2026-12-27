@@ -22,8 +22,8 @@
 //!   never the active segment.
 
 pub mod format;
+mod replay;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ use stratadb_common::{failpoint, fsutil, time, Error, IoResultExt, Result};
 
 pub use format::RecordType;
 use format::{InvalidTail, FORMAT_VERSION, FRAME_HEADER_LEN, HEADER_LEN};
+use replay::Replay;
 
 /// When an append is acknowledged relative to fsync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +94,11 @@ pub struct WalOptions {
     /// record types newer than 2, readable by the previous release; for a
     /// rollback window after upgrading). Reading accepts 1..=3 regardless.
     pub format_version: u16,
+    /// The caller knows that everything in the directory is durable, because
+    /// it was closed after [`Wal::sync`] and nothing changed since. Opening
+    /// then skips the fsyncs of what a killed process may have left in the
+    /// page cache only.
+    pub closed_cleanly: bool,
 }
 
 impl Default for WalOptions {
@@ -109,6 +115,7 @@ impl Default for WalOptions {
             group_bytes: 1 << 20,
             io: None,
             format_version: FORMAT_VERSION,
+            closed_cleanly: false,
         }
     }
 }
@@ -424,7 +431,7 @@ fn create_segment(
     write_all_at(&*f, &header, 0)?;
     f.sync(false)?;
     drop(f);
-    fs::rename(&tmp, &path).ctx(|| format!("renaming {}", tmp.display()))?;
+    fsutil::rename(&tmp, &path).ctx(|| format!("renaming {}", tmp.display()))?;
     fsutil::fsync_dir(dir)?;
     failpoint::hit("wal::rotate::after_create")?;
     let file = io.open_write(&path)?;
@@ -461,11 +468,31 @@ impl Wal {
         dir: &Path,
         opts: WalOptions,
         replay_after: u64,
-        on_record: F,
+        mut on_record: F,
     ) -> Result<(Self, RecoveryReport)>
     where
         F: FnMut(u64, RecordType, &[u8]) -> Result<()>,
     {
+        Self::open_with(
+            dir,
+            opts,
+            replay_after,
+            |_, t, payload| Ok((t, payload.to_vec())),
+            |seq, (t, payload)| on_record(seq, t, &payload),
+        )
+    }
+
+    /// [`Wal::open`] in two steps, for records whose decoding takes time:
+    /// `decode` runs on several threads, a bounded number of bytes ahead of
+    /// `apply`, which sees the records one by one in sequence order. If
+    /// several records are bad, the error is that of the first.
+    pub fn open_with<T: Send + Sync>(
+        dir: &Path,
+        opts: WalOptions,
+        replay_after: u64,
+        decode: impl Fn(u64, RecordType, &[u8]) -> Result<T> + Sync,
+        apply: impl FnMut(u64, T) -> Result<()>,
+    ) -> Result<(Self, RecoveryReport)> {
         if !(format::MIN_WRITE_VERSION..=FORMAT_VERSION).contains(&opts.format_version) {
             return Err(Error::invalid_input(format!(
                 "WAL format_version must be within {}..={FORMAT_VERSION}",
@@ -514,7 +541,8 @@ impl Wal {
             opts.keys.as_deref(),
             replay_after,
             &mut report,
-            on_record,
+            decode,
+            apply,
         )?;
         if let Some(t) = tail {
             let loc = t.segment.display().to_string();
@@ -565,8 +593,10 @@ impl Wal {
                 // Make recovered (possibly unsynced) bytes durable before new
                 // appends, and the file's name: a process killed while
                 // rotating may have left the rename unsynced.
-                f.sync(false)?;
-                fsutil::fsync_dir(dir)?;
+                if !opts.closed_cleanly {
+                    f.sync(false)?;
+                    fsutil::fsync_dir(dir)?;
+                }
                 let len = f.len()?;
                 let closed = segs[..segs.len() - 1].to_vec();
                 (f, path.clone(), *base, len, closed, HEADER_LEN as u64)
@@ -588,8 +618,10 @@ impl Wal {
                     // `create_segment`, which power loss may keep even without
                     // the directory fsync: damage in a non-final segment is
                     // fatal, and no later `sync` covers this file.
-                    Some((_, path)) => io.open_write(path)?.sync(false)?,
-                    None => {}
+                    Some((_, path)) if !opts.closed_cleanly => {
+                        io.open_write(path)?.sync(false)?;
+                    }
+                    _ => {}
                 }
                 let mut life = Tracker::new(WalSegmentState::Preallocated);
                 let n = create_segment(
@@ -651,17 +683,15 @@ impl Wal {
 
     /// The recovery rules, without modifying anything: check `segs` (sorted)
     /// and replay every record with `seq > replay_after`.
-    fn scan<F>(
+    fn scan<T: Send + Sync>(
         io: &dyn IoEngine,
         segs: &[(u64, PathBuf)],
         keys: Option<&stratadb_crypto::Keyring>,
         replay_after: u64,
         report: &mut RecoveryReport,
-        mut on_record: F,
-    ) -> Result<Scan>
-    where
-        F: FnMut(u64, RecordType, &[u8]) -> Result<()>,
-    {
+        decode: impl Fn(u64, RecordType, &[u8]) -> Result<T> + Sync,
+        mut apply: impl FnMut(u64, T) -> Result<()>,
+    ) -> Result<Scan> {
         // Continuity rules between segments (docs/storage-format/wal-v1.md §Recovery):
         // * a segment may not start before the previous segment's next sequence (overlap);
         // * sequences missing before a segment's base are allowed only if they are
@@ -714,81 +744,78 @@ impl Wal {
             let frame_key = segment_frame_key(&header, keys, &loc)?;
             let mut pos = header.len();
             let mut next = *base;
-            while pos < data.len() {
-                match format::parse_frame(&data[pos..], header.version) {
-                    Ok(frame) => {
-                        if frame.seq != next {
-                            return Err(Error::corruption(
-                                &loc,
-                                format!(
-                                    "sequence discontinuity at offset {pos}: found {}, expected {next}",
-                                    frame.seq
-                                ),
-                            ));
-                        }
-                        let rtype = RecordType::from_u8(frame.record_type).ok_or_else(|| {
-                            Error::unsupported(format!(
-                                "{loc}: unknown WAL record type {} at seq {}",
-                                frame.record_type, frame.seq
-                            ))
-                        })?;
-                        // A checksum-valid frame whose type its segment's
-                        // version cannot hold was not written by StrataDB.
-                        if rtype.min_version() > header.version {
-                            return Err(Error::corruption(
-                                &loc,
-                                format!(
-                                    "record type {} at seq {} in a v{} segment",
-                                    frame.record_type, frame.seq, header.version
-                                ),
-                            ));
-                        }
-                        if frame.seq > replay_after {
-                            match &frame_key {
-                                Some(k) => {
-                                    let aad = format::frame_aad(
-                                        frame.record_type,
-                                        frame.seq,
-                                        frame.synced_through.unwrap_or(0),
-                                    );
-                                    let mut ct = frame.payload.to_vec();
-                                    let plain = k.open(frame.seq, &aad, &mut ct, &loc)?;
-                                    on_record(frame.seq, rtype, plain)?;
-                                }
-                                None => on_record(frame.seq, rtype, frame.payload)?,
+            let mut replay = Replay::new(path, frame_key.as_ref(), &decode, &mut apply);
+            let mut read = || -> Result<()> {
+                while pos < data.len() {
+                    match format::parse_frame(&data[pos..], header.version) {
+                        Ok(frame) => {
+                            if frame.seq != next {
+                                return Err(Error::corruption(
+                                    &loc,
+                                    format!(
+                                        "sequence discontinuity at offset {pos}: found {}, expected {next}",
+                                        frame.seq
+                                    ),
+                                ));
                             }
-                            report.records_replayed += 1;
-                        } else {
-                            report.records_skipped += 1;
+                            let rtype =
+                                RecordType::from_u8(frame.record_type).ok_or_else(|| {
+                                    Error::unsupported(format!(
+                                        "{loc}: unknown WAL record type {} at seq {}",
+                                        frame.record_type, frame.seq
+                                    ))
+                                })?;
+                            // A checksum-valid frame whose type its segment's
+                            // version cannot hold was not written by StrataDB.
+                            if rtype.min_version() > header.version {
+                                return Err(Error::corruption(
+                                    &loc,
+                                    format!(
+                                        "record type {} at seq {} in a v{} segment",
+                                        frame.record_type, frame.seq, header.version
+                                    ),
+                                ));
+                            }
+                            last_seq = last_seq.max(frame.seq);
+                            pos += frame.encoded_len();
+                            next += 1;
+                            if frame.seq > replay_after {
+                                replay.push(frame, rtype)?;
+                                report.records_replayed += 1;
+                            } else {
+                                report.records_skipped += 1;
+                            }
                         }
-                        last_seq = last_seq.max(frame.seq);
-                        pos += frame.encoded_len();
-                        next += 1;
-                    }
-                    Err(reason) => {
-                        if !is_last {
-                            return Err(Error::corruption(
-                                &loc,
-                                format!("{reason} at offset {pos} in a non-final WAL segment"),
-                            ));
+                        Err(reason) => {
+                            if !is_last {
+                                return Err(Error::corruption(
+                                    &loc,
+                                    format!("{reason} at offset {pos} in a non-final WAL segment"),
+                                ));
+                            }
+                            tail = Some(DamagedTail {
+                                segment: path.clone(),
+                                offset: pos as u64,
+                                bytes: (data.len() - pos) as u64,
+                                reason,
+                                expected_seq: next,
+                                kind: format::classify_invalid_tail(
+                                    &data[pos + 1..],
+                                    next,
+                                    header.version,
+                                ),
+                                encrypted: header.encryption.is_some(),
+                            });
+                            break;
                         }
-                        tail = Some(DamagedTail {
-                            segment: path.clone(),
-                            offset: pos as u64,
-                            bytes: (data.len() - pos) as u64,
-                            reason,
-                            expected_seq: next,
-                            kind: format::classify_invalid_tail(
-                                &data[pos + 1..],
-                                next,
-                                header.version,
-                            ),
-                            encrypted: header.encryption.is_some(),
-                        });
-                        break;
                     }
                 }
-            }
+                Ok(())
+            };
+            let read = read();
+            // A bad record before the place where reading stopped comes first.
+            replay.finish()?;
+            read?;
             prev_next = Some(next);
         }
         Ok(Scan {
@@ -820,9 +847,15 @@ impl Wal {
         segs.sort();
         let mut report = RecoveryReport::default();
         let io = stratadb_common::io::default_io();
-        let scan = Self::scan(&*io, &segs, keys, replay_after, &mut report, |_, _, _| {
-            Ok(())
-        })?;
+        let scan = Self::scan(
+            &*io,
+            &segs,
+            keys,
+            replay_after,
+            &mut report,
+            |_, _, _| Ok(()),
+            |_, ()| Ok(()),
+        )?;
         Ok(scan.tail)
     }
 
@@ -1003,10 +1036,25 @@ impl Wal {
     /// How long the sync leader waits to gather a group (it holds `syncing`;
     /// appenders keep writing meanwhile). Returns the time waited.
     fn gather(&self, g: &mut MutexGuard<'_, Inner>, max_delay: Duration) -> Duration {
+        self.gather_with(g, max_delay, Instant::now, |g, deadline| {
+            self.gather_cv.wait_until(g, deadline).timed_out()
+        })
+    }
+
+    /// [`Wal::gather`] with the time from `now` and the wait for the next
+    /// append from `wait`, which returns whether it reached the deadline: tests
+    /// simulate both.
+    fn gather_with(
+        &self,
+        g: &mut MutexGuard<'_, Inner>,
+        max_delay: Duration,
+        now: impl Fn() -> Instant,
+        mut wait: impl FnMut(&mut MutexGuard<'_, Inner>, Instant) -> bool,
+    ) -> Duration {
         if max_delay.is_zero() {
             return Duration::ZERO;
         }
-        let start = Instant::now();
+        let start = now();
         let limit = if self.opts.adaptive_group_delay {
             let gs = &g.group;
             // Expected appends during one fsync; with too few, waiting only
@@ -1028,18 +1076,18 @@ impl Wal {
         // back, or enough bytes are pending.
         let want = g.durable_seq + g.group.last_group.max(1);
         g.group.gathering = true;
-        while Instant::now() < deadline {
+        while now() < deadline {
             if self.opts.adaptive_group_delay
                 && (g.written_seq >= want || g.group.pending_bytes >= self.opts.group_bytes)
             {
                 break;
             }
-            if self.gather_cv.wait_until(g, deadline).timed_out() {
+            if wait(g, deadline) {
                 break;
             }
         }
         g.group.gathering = false;
-        start.elapsed()
+        now().saturating_duration_since(start)
     }
 
     /// Leader/follower group commit: the first waiter that finds no sync in
@@ -1153,6 +1201,22 @@ impl Wal {
         g.frame_key = n.frame_key;
         tracing::debug!(base_seq = base, "rotated WAL segment");
         Ok(())
+    }
+
+    /// Start a new segment if the active one holds records and is larger than
+    /// `bytes`. Before a shutdown, so that the next open need not read a large
+    /// segment that [`Wal::reclaim_through`] can then delete.
+    pub fn rotate_if_larger(&self, bytes: u64) -> Result<bool> {
+        let mut g = self.inner.lock();
+        while g.syncing {
+            self.cv.wait(&mut g);
+        }
+        Self::check_poisoned(&g)?;
+        if g.len <= bytes.max(g.header_len) {
+            return Ok(false);
+        }
+        self.rotate_locked(&mut g)?;
+        Ok(true)
     }
 
     /// Make every written record durable (used by `Async` mode tickers and shutdown).

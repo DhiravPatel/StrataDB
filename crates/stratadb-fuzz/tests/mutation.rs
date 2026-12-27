@@ -112,7 +112,8 @@ fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
             e.flush().unwrap();
         }
     }
-    let backup = dir.path().join("bk");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let backup = elsewhere.path().join("bk");
     e.backup(&backup).unwrap();
     let read_all = |sub: &str| -> Vec<Vec<u8>> {
         std::fs::read_dir(dir.path().join(sub))
@@ -150,6 +151,10 @@ fn seeds() -> Vec<(&'static str, Vec<Vec<u8>>)> {
         "SELECT time_bucket(INTERVAL '10 s', event_time) AS b, count(*) FROM logs GROUP BY time_bucket(INTERVAL '10 s', event_time) ORDER BY b",
         "EXPLAIN ANALYZE SELECT body FROM logs WHERE trace_id IN ('00000000000000000000000000000001', 'x') AND body ILIKE '%mess_ge%' AND NOT (attributes['z'] IS NOT NULL) AND attributes['q'] IS MISSING",
         "SELECT attributes['nested'], resource_attributes['h'] FROM logs WHERE severity_number >= 9 OR service != 'a' ORDER BY 1",
+        "SELECT time_bucket(INTERVAL '10 s', event_time) AS b, service, count(*) AS n FROM logs GROUP BY b, 2 HAVING n > 1 AND max(attributes['n']) IS NOT NULL OR b IS NULL ORDER BY n DESC, 1 LIMIT 3",
+        "SELECT DISTINCT service, severity AS s FROM logs WHERE attributes['n'] BETWEEN 1 AND 50 AND severity_number NOT BETWEEN 13 AND 21 ORDER BY s, service",
+        "SELECT count(*) FROM logs HAVING count(*) BETWEEN 1 AND 1000 AND NOT avg(attributes['f']) < -1.5",
+        "SELEC sevrity, cuont(*) FORM logs",
     ]
     .iter()
     .map(|s| s.as_bytes().to_vec())
@@ -332,6 +337,29 @@ fn no_decoder_panics_on_mutated_inputs() {
         "decoder panics:\n{}",
         failures.join("\n")
     );
+}
+
+/// Inputs libFuzzer crashed on, as (target, input).
+const FOUND: &[(&str, &[u8])] = &[
+    // 2026-12-26, CI: a cursor that claims 2^64 - 1 returned rows overflowed
+    // the count of the next page's cursor.
+    (
+        "cursor",
+        &[
+            96, 3, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 0, 2, 0, 1, 0, 0,
+        ],
+    ),
+];
+
+#[test]
+fn inputs_that_crashed_before_no_longer_do() {
+    for (name, input) in FOUND {
+        let (_, run) = stratadb_fuzz::TARGETS
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap();
+        run(input);
+    }
 }
 
 /// Write the seed artifacts to `fuzz/corpus/<target>/` for libFuzzer:

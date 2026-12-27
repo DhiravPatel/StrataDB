@@ -149,6 +149,55 @@ fn end_to_end() {
     assert!(strata(&["compact", "--data-dir", d]).status.success());
 }
 
+/// A damaged segment does not stop retention for the other tenants, but the
+/// command fails: expired rows are still there.
+#[test]
+fn retention_enforce_reports_a_segment_it_cannot_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let d = data.to_str().unwrap();
+    assert!(strata(&["init", "--data-dir", d]).status.success());
+    let input = dir.path().join("e.ndjson");
+    let now = stratadb_common::time::now_unix_nanos();
+    let lines = [now - 2 * 86_400_000_000_000, now].map(|t| {
+        let t = stratadb_common::time::format_rfc3339(t);
+        format!("{{\"event_time\":\"{t}\"}}\n")
+    });
+    std::fs::write(&input, lines.concat()).unwrap();
+    let input = input.to_str().unwrap();
+    for t in ["a", "b"] {
+        let to = ["--data-dir", d, "--tenant", t];
+        for args in [
+            [&["ingest"][..], &to, &["--file", input]].concat(),
+            [&["retention", "set"][..], &to, &["--max-age-days", "1"]].concat(),
+        ] {
+            let o = strata(&args);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+    let segments = data.join("segments").join("a");
+    let file = std::fs::read_dir(segments).unwrap().next().unwrap();
+    let file = file.unwrap().path();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[24] ^= 0xFF;
+    std::fs::write(&file, bytes).unwrap();
+
+    let o = strata(&["retention", "enforce", "--data-dir", d]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("checksum"), "{err}");
+    let r: serde_json::Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    let n = |k: &str| r[k].as_u64().unwrap();
+    assert_eq!(
+        (
+            n("segments_failed"),
+            n("segments_rewritten"),
+            n("rows_deleted")
+        ),
+        (1, 1, 1),
+        "{r}"
+    );
+}
+
 /// A destination given as a bare name is made in the current directory.
 #[test]
 fn bare_relative_destinations() {
@@ -244,4 +293,56 @@ fn backup_and_restore_take_a_bare_name() {
     run(&["backup", "create", "--data-dir", "d", "--output", "b"]);
     run(&["backup", "verify", "b"]);
     run(&["backup", "restore", "b", "--data-dir", "r"]);
+}
+
+/// `strata` does not know how long the server remembers idempotency keys, so a
+/// merge it does keeps those of the longest window a server can have.
+#[test]
+fn a_merge_keeps_keys_older_than_the_default_window() {
+    use stratadb_storage::idempotency::{encode_record, IdempotencyKey, MAX_WINDOW};
+    use stratadb_storage::{Engine, EngineOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut o = EngineOptions::new(dir.path());
+        o.background = false;
+        o.idempotency_window = MAX_WINDOW;
+        Engine::open(o).unwrap()
+    };
+    let t = stratadb_common::TenantId::new("t").unwrap();
+    let event = |i| stratadb_schema::Event::new(t.clone(), i, 0);
+    let key = IdempotencyKey::new("three-days-old", [1; 32]).unwrap();
+    open().close().unwrap();
+    // A batch committed three days ago.
+    let wal = stratadb_wal::Wal::open(
+        &dir.path().join("wal"),
+        stratadb_wal::WalOptions::default(),
+        0,
+        |_, _, _| Ok(()),
+    );
+    let (wal, _) = wal.unwrap();
+    let then = stratadb_common::time::now_unix_millis() - 3 * 86_400_000;
+    let batch = stratadb_schema::codec::encode_batch(&[event(0)]);
+    let record = encode_record(&key, then, &batch);
+    let seq = wal
+        .append(stratadb_wal::RecordType::IdempotentEventBatch, &record)
+        .unwrap();
+    drop(wal);
+    // Four segments, the first with the key.
+    let e = open();
+    for i in 1..=4 {
+        e.flush().unwrap();
+        if i < 4 {
+            e.write_batch(&t, vec![event(i)]).unwrap();
+        }
+    }
+    e.close().unwrap();
+    let o = strata(&["compact", "--data-dir", dir.path().to_str().unwrap()]);
+    assert!(o.status.success(), "{o:?}");
+    let e = open();
+    assert_eq!(e.snapshot(&t).segments().len(), 1);
+    let again = e
+        .write_batch_idempotent(&t, vec![event(0)], Some(key))
+        .unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.commit_seq, seq);
 }

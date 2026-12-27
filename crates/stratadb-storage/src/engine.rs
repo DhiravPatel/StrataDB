@@ -30,7 +30,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -47,18 +46,34 @@ use stratadb_segment::{RowRef, SegmentReader};
 use stratadb_wal::{Durability, RecordType, RecoveryReport, Wal, WalOptions, WalStats};
 
 mod backup;
+mod destination;
+mod ingest_memory;
+mod keys;
 mod maintenance;
 mod offline;
+mod parts;
+mod rekey;
+mod retention;
+mod startup;
 
 pub use backup::{
-    check_backup_destination, read_backup_manifest, restore_backup, verify_backup, BackupFile,
-    BackupManifest, BackupReport, RestoreReport,
+    check_backup, check_backup_destination, read_backup_manifest, restore_backup, verify_backup,
+    BackupCheck, BackupFile, BackupManifest, BackupReport, RestoreReport,
+};
+pub use ingest_memory::{IngestBudget, Shortage};
+pub use keys::{
+    files_by_key, remove_unused_data_keys, rotate_data_keys, rotate_key_encryption_key, FileKey,
+    KeyedFile, RemovedKeys, RotatedKeyring,
 };
 pub use maintenance::{
-    CompactionOptions, CompactionReport, IndexCheck, IndexRebuildReport, RetentionReport,
-    SegmentIndexes, UpgradeReport,
+    CompactionOptions, CompactionReport, IndexCheck, IndexRebuildReport, SegmentIndexes,
+    UpgradeReport,
 };
-pub use offline::{plaintext_files, OfflineSegments, ENCRYPTED_TAIL};
+pub use offline::{plaintext_files, OfflineSegments, ENCRYPTED_TAIL, PLAINTEXT_TAIL};
+pub use parts::PartInfo;
+pub use rekey::KeyRewriteReport;
+pub use retention::RetentionReport;
+pub use startup::OpenSteps;
 
 use crate::idempotency::{self, BatchMeta, DedupIndex, IdempotencyKey, Reservation};
 use crate::manifest::RetentionPolicy;
@@ -97,7 +112,8 @@ pub struct EngineOptions {
     pub flush_on_close: bool,
     /// How long idempotency keys are remembered (spec §7.3).
     pub idempotency_window: Duration,
-    /// Maximum remembered keys; the oldest are evicted early beyond this.
+    /// Maximum remembered keys of all tenants; beyond this the tenants with
+    /// the most lose their oldest early ([`crate::idempotency::DedupIndex`]).
     pub idempotency_max_keys: usize,
     pub compaction: CompactionOptions,
     /// Write-rate limit of background rewrites (compaction, retention,
@@ -106,6 +122,12 @@ pub struct EngineOptions {
     /// device write bandwidth; `Some(0)`: unlimited. Flushes are never
     /// throttled.
     pub merge_max_write_bytes_per_sec: Option<u64>,
+    /// Segment bytes compaction and retention may read per second on average
+    /// (0: unlimited; ADR-0071). Suspended while merges are behind.
+    pub merge_max_read_bytes_per_sec: u64,
+    /// CPU time compaction and retention may use on average, in percent of
+    /// one CPU (0: unlimited; ADR-0071). Suspended while merges are behind.
+    pub merge_max_cpu_percent: u32,
     /// How long an obsolete segment (replaced by compaction, retention or
     /// an upgrade) is kept after no snapshot references it, before its file
     /// is deleted (spec STRATA-SYS-17-004 `old_parts_lifetime`, default
@@ -160,9 +182,10 @@ pub struct EngineOptions {
     /// Cache memory region: decoded Bloom and trigram filters are tracked
     /// here (not evictable yet, so tracked without a limit check).
     pub cache_memory: Option<Arc<stratadb_common::memory::MemoryTracker>>,
-    /// Background memory region (compaction, retention and upgrade
-    /// rewrites): a rewrite reserves its input rows here first; compaction
-    /// is postponed while the region is full.
+    /// Background memory region: a rewrite (compaction, retention, upgrade)
+    /// reserves its input rows and index builders here first, and is
+    /// postponed while the region is full. The index builders of a flush are
+    /// tracked here too, but never refused (ADR-0071).
     pub background_memory: Option<Arc<stratadb_common::memory::MemoryTracker>>,
 }
 
@@ -192,6 +215,8 @@ impl EngineOptions {
             idempotency_max_keys: 100_000,
             compaction: CompactionOptions::default(),
             merge_max_write_bytes_per_sec: None,
+            merge_max_read_bytes_per_sec: 0,
+            merge_max_cpu_percent: 0,
             old_segments_lifetime: Duration::from_secs(8 * 60),
             column_cache_bytes: 0,
             retention_interval: Duration::from_secs(60),
@@ -271,6 +296,8 @@ pub struct WriteTimings {
 #[derive(Debug, Clone, Default)]
 pub struct OpenReport {
     pub created: bool,
+    /// The last shutdown was clean and nothing changed since.
+    pub clean: bool,
     pub manifest_version: u64,
     pub segments: usize,
     pub orphan_segments_removed: usize,
@@ -281,6 +308,8 @@ pub struct OpenReport {
     pub wal: RecoveryReport,
     pub rows_recovered_from_wal: u64,
     pub elapsed: Duration,
+    /// What `elapsed` consists of.
+    pub steps: OpenSteps,
 }
 
 /// A committed segment with an open reader.
@@ -493,6 +522,9 @@ pub struct EngineStats {
     pub column_cache: Option<stratadb_common::cache::CacheStats>,
     /// Compaction write throttle (ADR-0059).
     pub merge_throttle: crate::throttle::MergeThrottleStats,
+    /// Read and CPU budgets, and postponed, split and paused maintenance
+    /// (ADR-0071).
+    pub maintenance: crate::budget::MaintenanceStats,
 }
 
 /// A consistent, tenant-scoped read view (spec §9.4): committed segments plus
@@ -508,6 +540,8 @@ pub struct Snapshot {
     /// Memtable rows visible at the snapshot instant: chunk pointers and
     /// counts (frozen memtables first, then the active one).
     memory: Vec<MemView>,
+    /// The rows of a table built for one query ([`Snapshot::built`]).
+    built: Option<parts::Built>,
 }
 
 impl Snapshot {
@@ -557,12 +591,13 @@ impl Snapshot {
         &self.segments
     }
 
-    /// The committed segments as executor scan sources (spec
-    /// STRATA-ARCH-01-003).
+    /// The committed segments (or the rows of a [`Snapshot::built`] table)
+    /// as executor scan sources (spec STRATA-ARCH-01-003).
     pub fn sources(&self) -> Vec<Arc<dyn crate::scan::ScanSource>> {
         self.segments
             .iter()
             .map(|s| Arc::clone(s) as Arc<dyn crate::scan::ScanSource>)
+            .chain(self.built_source())
             .collect()
     }
 
@@ -594,9 +629,15 @@ impl Snapshot {
     /// see exactly the same rows (segments are immutable and keep their
     /// identity; memtables only grow, and every write raises both numbers).
     /// Other tenants' writes do not change it. Keys result caches (spec
-    /// STRATA-ARCH-09-001).
+    /// STRATA-ARCH-09-001). A [`Snapshot::built`] table equals no other.
     pub fn identity(&self) -> SnapshotIdentity {
-        let mut segments: Vec<u64> = self.segments.iter().map(|s| s.uid()).collect();
+        let built = self.built.as_ref();
+        let mut segments: Vec<u64> = self
+            .segments
+            .iter()
+            .map(|s| s.uid())
+            .chain(built.map(|_| NEXT_SEGMENT_UID.fetch_add(1, Ordering::Relaxed)))
+            .collect();
         segments.sort_unstable();
         SnapshotIdentity {
             segments,
@@ -615,7 +656,8 @@ impl Snapshot {
     pub fn max_visible_seq(&self) -> u64 {
         let seg = self.segments.iter().map(|s| s.entry.max_seq).max();
         let mem = self.memory.iter().map(MemView::max_seq).max();
-        seg.max(mem).unwrap_or(0)
+        let built = self.built_source().map(|s| s.seq_range().1);
+        seg.max(mem).max(built).unwrap_or(0)
     }
 
     /// Materialize every row, ordered by `(event_time, seq, idx)`.
@@ -866,14 +908,23 @@ struct Shared {
     open_report: OpenReport,
     dedup: Mutex<DedupIndex>,
     disk: Mutex<DiskState>,
-    _lock_file: File,
+    lock_file: DirLock,
+    /// The directories as they were when open had made them durable.
+    durable_layout: Option<startup::DirState>,
     /// Encryption keyring (ADR-0024); `None` for a plaintext directory.
     keys: Option<Arc<stratadb_crypto::Keyring>>,
+    /// Temporary files of queries (ADR-0066).
+    spill: Arc<crate::spill::SpillArea>,
     /// Memtable bytes reserved on the ingest tracker (released on flush and
     /// when the engine is dropped).
     ingest: IngestAccount,
     /// Background rewrite write throttle (ADR-0059).
     merge: crate::throttle::MergeThrottle,
+    /// Read and CPU budgets of compaction and retention (ADR-0071).
+    budget: crate::budget::MergeBudget,
+    maintenance: crate::budget::MaintenanceCounters,
+    /// Where the next retention pass goes on.
+    retention_turns: Mutex<retention::Turns>,
     /// Foreground work (flushes, retention reads and changes, backups)
     /// waiting for the manifest lock: a throttled rewrite holding it writes
     /// the rest of its output at full speed.
@@ -938,29 +989,56 @@ const WAL_DIR: &str = "wal";
 const SEGMENTS_DIR: &str = "segments";
 const QUARANTINE_DIR: &str = "quarantine";
 
-/// Take the exclusive lock of a data directory until the returned file is
+/// The exclusive lock of a data directory, held until this is dropped.
+#[derive(Debug)]
+pub struct DirLock(File);
+
+impl Drop for DirLock {
+    /// Unlocks explicitly. Closing the file is not enough: the lock belongs to
+    /// the open file description, and a child process that another thread is
+    /// starting shares it until its `exec`, so the directory would stay locked
+    /// a moment longer.
+    fn drop(&mut self) {
+        // On an error the close that follows still releases the lock.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Take the exclusive lock of a data directory until the returned value is
 /// dropped; [`Engine::open`] does this itself. For offline tools that change
-/// files without an engine.
-// The LOCK file only carries an advisory lock (no data), so it is opened
-// directly rather than through the I/O engine.
+/// files without an engine: the mark of the last clean shutdown is removed, so
+/// that the next open makes durable whatever a killed tool left (ADR-0072).
+pub fn acquire_lock(dir: &Path) -> Result<DirLock> {
+    let lock = lock_dir(dir)?;
+    startup::drop_clean_mark(dir, &lock)?;
+    Ok(lock)
+}
+
+// The LOCK file holds no data, only an advisory lock and the mark of a clean
+// shutdown, so it is opened directly rather than through the I/O engine.
 #[allow(clippy::disallowed_methods)]
-pub fn acquire_lock(dir: &Path) -> Result<File> {
+fn lock_dir(dir: &Path) -> Result<DirLock> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
     let p = dir.join(LOCK_FILE);
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(fsutil::FILE_MODE)
-        .open(&p)
-        .ctx(|| format!("opening {}", p.display()))?;
-    try_lock(f, dir)
+    let open = || OpenOptions::new().read(true).write(true).open(&p);
+    let f = match open() {
+        Err(e) if e.kind() == NotFound => {
+            match fsutil::create_new_file(&p) {
+                // Another process was first.
+                Err(Error::Io { source, .. }) if source.kind() == AlreadyExists => {}
+                r => drop(r?),
+            }
+            open()
+        }
+        r => r,
+    };
+    try_lock(f.ctx(|| format!("opening {}", p.display()))?, dir)
 }
 
 /// [`acquire_lock`] for a tool that must not write: a missing `LOCK` file is
 /// not created (`None`: no engine ever opened the directory).
 #[allow(clippy::disallowed_methods)]
-pub fn acquire_lock_read_only(dir: &Path) -> Result<Option<File>> {
+pub fn acquire_lock_read_only(dir: &Path) -> Result<Option<DirLock>> {
     let p = dir.join(LOCK_FILE);
     match File::open(&p) {
         Ok(f) => try_lock(f, dir).map(Some),
@@ -969,9 +1047,9 @@ pub fn acquire_lock_read_only(dir: &Path) -> Result<Option<File>> {
     }
 }
 
-fn try_lock(f: File, dir: &Path) -> Result<File> {
+fn try_lock(f: File, dir: &Path) -> Result<DirLock> {
     match f.try_lock() {
-        Ok(()) => Ok(f),
+        Ok(()) => Ok(DirLock(f)),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
             ErrorKind::Unavailable,
             format!(
@@ -1088,13 +1166,27 @@ impl Engine {
     pub fn open(opts: EngineOptions) -> Result<Self> {
         let started = Instant::now();
         let dir = opts.data_dir.clone();
-        fsutil::create_dir_durable(&dir)?;
-        let lock_file = acquire_lock(&dir)?;
+        // What is created here is durable at once, with its name.
+        let existed = dir.is_dir();
+        if !existed {
+            fsutil::adopt_dir_durable(&dir)?;
+        }
+        let lock_file = lock_dir(&dir)?;
         let mut report = OpenReport::default();
+        let mut laps = startup::Laps::start(started);
         // A process killed before its directory fsync may have left a renamed
         // MANIFEST or KEYRING, or a new directory, that power loss could still
-        // undo. Recovery deletes files and accepts writes relying on them.
-        fsutil::fsync_dir(&dir)?;
+        // undo; the data directory itself may be such a one. Recovery deletes
+        // files and accepts writes relying on them.
+        // After a clean shutdown everything is durable already (ADR-0072).
+        let clean = startup::take_clean_mark(&dir, &lock_file)?;
+        if !clean {
+            if existed {
+                fsutil::adopt_dir_durable(&dir)?;
+            }
+            fsutil::fsync_dir(&dir)?;
+        }
+        report.clean = clean;
 
         // 0. Encryption keyring (ADR-0024): created before anything else is
         // written encrypted; an encrypted directory never opens without its key.
@@ -1114,6 +1206,16 @@ impl Engine {
             (None, None) => None,
         };
         let k = keys.as_deref();
+        let spill = Arc::new(crate::spill::SpillArea::open(
+            &dir,
+            opts.io_engine(),
+            keys.is_some(),
+            opts.disk_reserve_bytes,
+            opts.disk_reserve_ratio,
+        )?);
+        report.tmp_files_removed += spill.stats().leftovers_removed as usize;
+
+        report.steps.directory = laps.lap();
 
         // 1. Manifest (authoritative). Never silently re-initialize over data.
         if fsutil::remove_if_exists(&fsutil::tmp_path(&dir.join(crate::manifest::MANIFEST_FILE)))? {
@@ -1152,6 +1254,7 @@ impl Engine {
             manifest.commit_with(&dir, k, &*opts.io_engine())?;
         }
         report.manifest_version = manifest.version;
+        report.steps.manifest = laps.lap();
 
         // 2. Segments: open every committed segment; clean up unreferenced files.
         let referenced: BTreeSet<(String, u64)> = manifest
@@ -1161,7 +1264,9 @@ impl Engine {
             .collect();
         let seg_root = dir.join(SEGMENTS_DIR);
         fsutil::create_dir_durable(&seg_root)?;
-        fsutil::fsync_dir(&seg_root)?;
+        if !clean {
+            fsutil::fsync_dir(&seg_root)?;
+        }
         for tdir in fsutil::list_dirs(&seg_root)? {
             let tname = tdir
                 .file_name()
@@ -1199,7 +1304,7 @@ impl Engine {
                     let qdir = dir.join(QUARANTINE_DIR);
                     fsutil::create_dir_durable(&qdir)?;
                     let target = qdir.join(format!("{tname}-{name}"));
-                    std::fs::rename(&file, &target)
+                    fsutil::rename(&file, &target)
                         .ctx(|| format!("quarantining {}", file.display()))?;
                     fsutil::fsync_dir(&qdir)?;
                     tracing::warn!(file = %file.display(), "quarantined unreferenced segment");
@@ -1211,6 +1316,7 @@ impl Engine {
                 fsutil::fsync_dir(&tdir)?;
             }
         }
+        report.steps.cleanup = laps.lap();
         // Decoded column cache (opt-in), charged to the cache region.
         let column_cache = (opts.column_cache_bytes > 0).then(|| {
             Arc::new(crate::colcache::ColumnCache::new(
@@ -1218,41 +1324,41 @@ impl Engine {
                 opts.cache_memory.clone(),
             ))
         });
-        let mut handles = Vec::with_capacity(manifest.segments.len());
-        for entry in &manifest.segments {
-            handles.push(Arc::new(
-                open_segment(
-                    &dir,
-                    entry,
-                    opts.verify_segments_on_open,
-                    k,
-                    &opts.io_engine(),
-                )?
-                .tracked(opts.cache_memory.as_ref(), column_cache.as_ref()),
-            ));
-        }
+        let io = opts.io_engine();
+        let handles = startup::open_all(&manifest.segments, |entry| {
+            open_segment(&dir, entry, opts.verify_segments_on_open, k, &io)
+                .map(|h| Arc::new(h.tracked(opts.cache_memory.as_ref(), column_cache.as_ref())))
+        })?;
         report.segments = handles.len();
+        report.steps.segments = laps.lap();
 
         // 3. WAL replay into the active memtable.
         let active = Arc::new(Memtable::new());
         let lim = DecodeLimits::default();
         let mut recovered_rows = 0u64;
-        let mut metas: Vec<(TenantId, BatchMeta)> = Vec::new();
+        let mut keys_found = idempotency::Recovery::new(
+            i64::try_from(opts.idempotency_window.as_millis()).unwrap_or(i64::MAX),
+            opts.idempotency_max_keys,
+            time::now_unix_millis(),
+        );
         for h in &handles {
             if let Some(x) = h.reader.footer().extension(idempotency::EXT_IDEMPOTENCY) {
                 let ms = idempotency::decode_extension(&x.data).map_err(|e| {
                     Error::corruption(h.reader.path().display().to_string(), e.to_string())
                 })?;
-                metas.extend(ms.into_iter().map(|m| (h.entry.tenant.clone(), m)));
+                for m in ms {
+                    keys_found.add(&h.entry.tenant, m);
+                }
             }
         }
         let corrupt =
             |seq: u64, e: Error| Error::corruption(format!("WAL record {seq}"), e.to_string());
-        let (wal, wal_report) = Wal::open(
+        let (wal, wal_report) = Wal::open_with(
             &dir.join(WAL_DIR),
             WalOptions {
                 keys: keys.clone(),
                 io: Some(opts.wal.io.clone().unwrap_or_else(|| opts.io_engine())),
+                closed_cleanly: clean,
                 ..opts.wal.clone()
             },
             manifest.flushed_through_seq,
@@ -1268,7 +1374,7 @@ impl Engine {
                         stratadb_schema::columnar::decode_columns(b, &lim)
                     }
                 };
-                let (cols, meta) = match rtype {
+                Ok(match rtype {
                     RecordType::EventBatch | RecordType::ColumnarEventBatch => {
                         (decode(payload).map_err(|e| corrupt(seq, e))?, None)
                     }
@@ -1283,34 +1389,34 @@ impl Engine {
                             accepted: cols.len() as u32,
                             committed_ms,
                         };
-                        metas.push((cols.tenant.clone(), meta.clone()));
                         (cols, Some(meta))
                     }
-                };
+                })
+            },
+            |seq, (cols, meta): (EventColumns, Option<BatchMeta>)| {
+                if let Some(m) = &meta {
+                    keys_found.add(&cols.tenant, m.clone());
+                }
                 recovered_rows += cols.len() as u64;
                 active.insert_columns(seq, cols, meta)
             },
         )?;
-        let now_ms = time::now_unix_millis();
-        let mut dedup = DedupIndex::new(
-            i64::try_from(opts.idempotency_window.as_millis()).unwrap_or(i64::MAX),
-            opts.idempotency_max_keys,
-        );
-        metas.sort_by_key(|(_, m)| (m.committed_ms, m.commit_seq));
-        for (t, m) in metas {
-            dedup.insert_recovered(&t, m, now_ms);
-        }
+        let dedup = keys_found.finish(time::now_unix_millis());
         report.wal = wal_report;
         report.rows_recovered_from_wal = recovered_rows;
+        report.steps.wal = laps.lap();
         report.elapsed = started.elapsed();
         tracing::info!(
             segments = report.segments,
             wal_rows = recovered_rows,
             orphans = report.orphan_segments_removed,
+            after_clean_shutdown = report.clean,
             elapsed_ms = report.elapsed.as_millis() as u64,
             "storage engine opened"
         );
 
+        // Everything open changed is durable, or it would have failed.
+        let durable_layout = startup::DirState::read(&dir)?;
         let initial = State::new(active, handles);
         let (seen_version, seen_flushed) = (manifest.version, manifest.flushed_through_seq);
         let shared = Arc::new(Shared {
@@ -1338,13 +1444,21 @@ impl Engine {
                 total: u64::MAX,
                 checked: None,
             }),
-            _lock_file: lock_file,
+            lock_file,
+            durable_layout,
             keys,
+            spill,
             ingest: IngestAccount {
                 tracker: opts.memory.clone(),
                 held: AtomicU64::new(0),
             },
             merge: crate::throttle::MergeThrottle::new(opts.merge_max_write_bytes_per_sec),
+            budget: crate::budget::MergeBudget::new(
+                opts.merge_max_read_bytes_per_sec,
+                opts.merge_max_cpu_percent,
+            ),
+            maintenance: crate::budget::MaintenanceCounters::default(),
+            retention_turns: Mutex::default(),
             foreground_waiting: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             seen_manifest_version: AtomicU64::new(seen_version),
@@ -1387,6 +1501,11 @@ impl Engine {
         &self.shared.dir
     }
 
+    /// Where queries keep temporary files (ADR-0066).
+    pub fn spill_area(&self) -> &Arc<crate::spill::SpillArea> {
+        &self.shared.spill
+    }
+
     pub fn open_report(&self) -> &OpenReport {
         &self.shared.open_report
     }
@@ -1394,7 +1513,7 @@ impl Engine {
     /// Commit a batch of events for `tenant`. All events must carry
     /// `tenant` as their tenant id (set from the authenticated principal).
     pub fn write_batch(&self, tenant: &TenantId, events: Vec<Event>) -> Result<WriteReceipt> {
-        self.shared.write_batch(tenant, events, None)
+        self.shared.write_batch(tenant, events, None, None)
     }
 
     /// Like [`Engine::write_batch`], deduplicated by `key` within the
@@ -1405,7 +1524,26 @@ impl Engine {
         events: Vec<Event>,
         key: Option<IdempotencyKey>,
     ) -> Result<WriteReceipt> {
-        self.shared.write_batch(tenant, events, key)
+        self.shared.write_batch(tenant, events, key, None)
+    }
+
+    /// [`Engine::write_batch_idempotent`] for events whose memory is reserved
+    /// already ([`Engine::ingest_budget`]): the reservation passes to the
+    /// memtable, and only what it is short of is reserved in addition.
+    pub fn write_batch_reserved(
+        &self,
+        tenant: &TenantId,
+        events: Vec<Event>,
+        key: Option<IdempotencyKey>,
+        held: Option<stratadb_common::memory::Reservation>,
+    ) -> Result<WriteReceipt> {
+        self.shared.write_batch(tenant, events, key, held)
+    }
+
+    /// The memory of one request on the ingest region, from its body to its
+    /// batch.
+    pub fn ingest_budget(&self) -> IngestBudget {
+        IngestBudget::new(&self.shared)
     }
 
     /// Flush all memtables to segments now.
@@ -1413,8 +1551,8 @@ impl Engine {
         self.shared.flush()
     }
 
-    /// Create a consistent, verified backup in `dest` (must be absent or
-    /// empty). See [`backup`](self) module docs for the consistency point.
+    /// Create a consistent, verified backup in `dest` (see
+    /// [`check_backup_destination`] for where that may be). See [`backup`](self) module docs for the consistency point.
     pub fn backup(&self, dest: &Path) -> Result<BackupReport> {
         self.shared.backup(dest)
     }
@@ -1428,6 +1566,21 @@ impl Engine {
     /// [`OfflineSegments::upgrade_plan`] does so without an engine.
     pub fn upgrade_segments(&self, dry_run: bool) -> Result<UpgradeReport> {
         self.shared.upgrade(dry_run)
+    }
+
+    /// Move everything that is not under the newest data key to it, for use
+    /// after a data key rotation: segments are copied byte for byte, so nothing
+    /// in them changes except their id, the memtables are flushed, and the WAL
+    /// segments they no longer need deleted. What `quarantine/` holds stays as
+    /// it is. An interrupted run is continued by the next one. `progress` is
+    /// called after every batch of segments. The writes are not throttled:
+    /// meant for a database at rest.
+    /// [`OfflineSegments::key_rewrite_plan`] tells what there is to do.
+    pub fn rewrite_to_active_key(
+        &self,
+        progress: &mut dyn FnMut(&KeyRewriteReport),
+    ) -> Result<KeyRewriteReport> {
+        self.shared.rewrite_to_active_key(progress)
     }
 
     /// Index filters of every committed segment (spec §12.8). With `verify`,
@@ -1452,9 +1605,12 @@ impl Engine {
         self.shared.compact()
     }
 
-    /// Apply retention policies as of `now_ms` (Unix milliseconds).
+    /// Apply retention policies as of `now_ms` (Unix milliseconds). A segment
+    /// that cannot be rewritten does not stop the others: see `failed` and
+    /// `deferred_for_memory` in the report. Foreground work goes first between
+    /// two segments.
     pub fn enforce_retention(&self, now_ms: i64) -> Result<RetentionReport> {
-        self.shared.enforce_retention(now_ms)
+        self.shared.enforce_retention_fully(now_ms)
     }
 
     /// Set (or with `None`, remove) a tenant's retention policy; durable.
@@ -1579,7 +1735,8 @@ impl Engine {
     }
 
     /// Graceful shutdown: stop background work, flush (if configured and
-    /// healthy), and sync the WAL.
+    /// healthy), sync the WAL, and prepare a quick start: do not leave it a
+    /// large WAL segment to read, and mark the shutdown as clean (ADR-0072).
     pub fn close(self) -> Result<()> {
         self.stop_background();
         let s = &self.shared;
@@ -1591,7 +1748,12 @@ impl Engine {
         if s.opts.flush_on_close {
             s.flush()?;
         }
-        s.wal.sync()
+        s.wal.sync()?;
+        // The data is safe. Without the rest, the next start is slower.
+        if let Err(e) = s.prepare_quick_start() {
+            tracing::warn!(error = %e, "could not prepare a quick start");
+        }
+        Ok(())
     }
 
     fn stop_background(&self) {
@@ -1669,10 +1831,7 @@ impl Shared {
     /// bytes would take free space below the reserve.
     fn check_disk(&self, extra: u64) -> Result<()> {
         let (free, total) = self.disk_space();
-        let reserve = self
-            .opts
-            .disk_reserve_bytes
-            .max((total as f64 * self.opts.disk_reserve_ratio) as u64);
+        let reserve = self.opts.disk_reserve(total);
         if free < reserve.saturating_add(extra) {
             self.counters
                 .disk_rejections
@@ -1712,6 +1871,12 @@ impl Shared {
 }
 
 impl EngineOptions {
+    /// Free space that writes leave on a volume of `total` bytes.
+    fn disk_reserve(&self, total: u64) -> u64 {
+        self.disk_reserve_bytes
+            .max((total as f64 * self.disk_reserve_ratio) as u64)
+    }
+
     /// Index extensions (Bloom, trigram) the current configuration builds for
     /// `rows`. Deterministic: equal rows and settings give equal bytes.
     pub(crate) fn index_extensions(&self, rows: &[RowRef<'_>]) -> Vec<stratadb_segment::Extension> {
@@ -1773,16 +1938,24 @@ impl Shared {
     /// Reserve `bytes` of ingest memory. When the region is full, ask for a
     /// flush (which releases memtable memory) and wait up to the stall
     /// timeout; a batch larger than the whole region is refused at once, for
-    /// good. Returns the bytes reserved (0 without a tracker) and whether the
-    /// write had to wait.
-    fn reserve_ingest(&self, bytes: u64) -> Result<(u64, bool)> {
+    /// good. What the request holds already (`held`) counts towards `bytes`;
+    /// the rest of it stays there. Returns the bytes reserved (0 without a
+    /// tracker) and whether the write had to wait.
+    fn reserve_ingest(
+        &self,
+        bytes: u64,
+        held: Option<&mut stratadb_common::memory::Reservation>,
+    ) -> Result<(u64, bool)> {
         let Some(t) = &self.ingest.tracker else {
             return Ok((0, false));
         };
+        let had = held.map_or(0, |h| h.hand_over(t, bytes));
+        let more = bytes - had;
         let mut waited = false;
-        if t.try_reserve(bytes).is_err() {
+        if t.try_reserve(more).is_err() {
             if let Some(limit) = t.lowest_limit().filter(|l| bytes > *l) {
                 self.counters.rejections.fetch_add(1, Ordering::Relaxed);
+                t.release(had);
                 return Err(Error::limit_exceeded(format!(
                     "the batch needs {} of ingest memory but the limit is {}; send smaller batches",
                     human(bytes),
@@ -1792,8 +1965,9 @@ impl Shared {
             waited = true;
             self.counters.stalls.fetch_add(1, Ordering::Relaxed);
             self.request_flush();
-            if let Err(e) = t.reserve_wait(bytes, self.opts.write_stall_timeout) {
+            if let Err(e) = t.reserve_wait(more, self.opts.write_stall_timeout) {
                 self.counters.rejections.fetch_add(1, Ordering::Relaxed);
+                t.release(had);
                 return Err(Error::resource_exhausted(format!(
                     "write stalled: ingest memory is full; retry with backoff ({})",
                     e.to_string().trim_start_matches("resource_exhausted: ")
@@ -1817,6 +1991,7 @@ impl Shared {
         tenant: &TenantId,
         events: Vec<Event>,
         key: Option<IdempotencyKey>,
+        mut held: Option<stratadb_common::memory::Reservation>,
     ) -> Result<WriteReceipt> {
         if events.is_empty() {
             return Err(Error::invalid_input("batch contains no events"));
@@ -1916,9 +2091,10 @@ impl Shared {
         let encode = encoding.elapsed();
         self.stage_encode.observe_duration(encode);
         // Ingest memory (spec VIII.5.2): reserved before the WAL append, so a
-        // write is refused before it is durable, never after.
+        // write is refused before it is durable, never after. What `held` has
+        // beyond that is for the events, which live until they are committed.
         let reserving = Instant::now();
-        let reserved = match self.reserve_ingest(bytes as u64) {
+        let reserved = match self.reserve_ingest(bytes as u64, held.as_mut()) {
             Ok((b, waited)) => {
                 // A wait for ingest memory is throttling too.
                 if waited {
@@ -1934,6 +2110,7 @@ impl Shared {
             }
         };
         let committed = self.commit(rtype, &payload, events, bytes, key.as_ref(), now_ms);
+        drop(held);
         if committed.is_err() {
             self.ingest.release(reserved);
         }
@@ -2102,6 +2279,9 @@ impl Shared {
                 let path = segment_path(&self.dir, tenant, id);
                 written.push(path.clone());
                 let metas = frozen.metas.get(tenant).map_or(&[][..], Vec::as_slice);
+                let load = stratadb_segment::index_memory::IndexLoad::of_rows(&rows);
+                let _index_memory =
+                    self.hold_background_memory(load.memory_bytes(&self.opts.index_kinds()));
                 let extensions = self.segment_extensions(&rows, metas);
                 let ws = stratadb_segment::write_segment_io(
                     &*self.opts.io_engine(),
@@ -2231,6 +2411,7 @@ impl Shared {
             segments,
             pin,
             memory,
+            built: None,
         }
     }
 
@@ -2353,6 +2534,7 @@ impl Shared {
             ],
             column_cache: self.column_cache.as_ref().map(|c| c.stats()),
             merge_throttle: self.merge.stats(),
+            maintenance: crate::budget::MaintenanceStats::new(&self.budget, &self.maintenance),
         }
     }
 }
@@ -2393,8 +2575,11 @@ fn background_loop(s: &Shared) {
             // A flush that became due during the compaction goes first.
             let requested = std::mem::take(&mut s.bg.lock().flush_requested);
             flush_if_needed(s, requested, &mut backoff);
-            if let Err(e) = s.enforce_retention(time::now_unix_millis()) {
-                tracing::error!(error = %e, "background retention failed");
+            match s.enforce_retention(time::now_unix_millis()) {
+                // Go on after the flush that is due, not in a minute.
+                Ok(r) if r.paused => continue,
+                Ok(_) => {}
+                Err(e) => tracing::error!(error = %e, "background retention failed"),
             }
             last_retention = Instant::now();
         }
@@ -2445,5 +2630,31 @@ fn wal_sync_loop(s: &Shared) {
                 s.fail(&e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    #![allow(clippy::unwrap_used)] // test code: panics are failures
+    use super::*;
+
+    /// The duplicated descriptor stands for the one a child process has
+    /// between `fork` and `exec`. It must not keep the directory locked.
+    #[test]
+    fn the_lock_ends_with_its_owner_while_a_child_still_shares_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = EngineOptions::new(dir.path());
+        o.background = false;
+        let e = Engine::open(o.clone()).unwrap();
+        let inherited = e.shared.lock_file.0.try_clone().unwrap();
+        assert!(acquire_lock(dir.path()).is_err());
+        e.close().unwrap();
+
+        let e = Engine::open(o).unwrap();
+        // The child's copy belongs to the first lock, not to this one.
+        drop(inherited);
+        let err = acquire_lock_read_only(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        e.close().unwrap();
     }
 }

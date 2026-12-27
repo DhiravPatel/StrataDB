@@ -51,6 +51,10 @@ timeout, and it bounds neither the open connections nor a graceful shutdown.
 - **Shutdown:** open requests get `shutdown_timeout_ms` (30 s). After that
   their connections are closed.
 
+*Update 2026-12-26 (ADR-0068):* the time limits are configurable, one client may
+hold only part of the connections, the credentials are checked before the body
+is read, and a client that reads slowly but steadily is no longer cut off.
+
 ## Security defaults
 - Every data endpoint requires a bearer API token; there is **no
   unauthenticated mode and no default credential**. Tokens are created

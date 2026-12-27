@@ -6,6 +6,7 @@
 //! * `strata-bench compare CANDIDATE --baseline DIR` — regression detection
 //!   (Mann-Whitney U, p < 0.01, ≥ 3% median change).
 //! * `strata-bench ledger [--write]` — operator CPU-cost ledger.
+//! * `strata-bench startup` — time and I/O of opening a database.
 //!
 //! Output never contains comparisons with other systems or capacity claims;
 //! reports follow docs/benchmarks/methodology.md.
@@ -15,6 +16,7 @@ mod ledger;
 mod manifest;
 mod openloop;
 mod scenario;
+mod startup;
 mod stats;
 mod suite;
 
@@ -81,6 +83,8 @@ enum Cmd {
         #[arg(long, default_value = DEFAULT_HW)]
         hw_profile: String,
     },
+    /// Measure opening databases of several segment counts, step by step.
+    Startup(startup::Args),
 }
 
 /// Physical memory in bytes (Linux `/proc/meminfo`, macOS `sysctl`).
@@ -227,6 +231,13 @@ fn main() -> ExitCode {
                     ExitCode::from(2)
                 }
             }
+            Err(e) => fail(&e),
+        },
+        Some(Cmd::Startup(a)) => match startup::run(&a) {
+            Ok(j) => emit(
+                &serde_json::to_string_pretty(&j).unwrap_or_default(),
+                a.out.as_ref(),
+            ),
             Err(e) => fail(&e),
         },
     }

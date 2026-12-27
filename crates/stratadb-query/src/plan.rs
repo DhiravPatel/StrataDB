@@ -6,7 +6,7 @@
 //! segment columns to read (projection pruning), and extract *sound* segment
 //! pruning predicates from top-level conjuncts of `WHERE`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use stratadb_common::{Error, Result};
 use stratadb_schema::column::ColumnId;
@@ -18,6 +18,10 @@ pub use stratadb_storage::scan::Pruning;
 use stratadb_storage::scan::{IndexField, StatCmp, StatField};
 
 use crate::ast::*;
+use crate::diag::clip;
+use crate::expr_index::ExprIndex;
+use crate::having::{must_be_grouped, Aggregates, Binder};
+use crate::systable::ColumnType;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SortSource {
@@ -47,7 +51,10 @@ pub struct Plan {
     pub filter: Option<Expr>,
     pub aggregate: bool,
     pub group_by: Vec<Expr>,
+    /// Of the select list and of `HAVING`.
     pub aggregates: Vec<(AggFunc, Option<Expr>)>,
+    /// `HAVING`: only groups for which it is true are results.
+    pub having: Option<Expr>,
     pub order: Vec<(SortSource, bool)>,
     pub limit: Option<u64>,
     pub columns: BTreeSet<ColumnId>,
@@ -78,7 +85,7 @@ pub(crate) fn column_id(c: &ColumnRef) -> Option<ColumnId> {
         ColumnRef::SpanId => ColumnId::SpanId,
         ColumnRef::EventId => ColumnId::EventId,
         ColumnRef::SchemaVersion => ColumnId::SchemaVersion,
-        ColumnRef::Attributes | ColumnRef::Attr(_) => ColumnId::Attributes,
+        ColumnRef::Attributes | ColumnRef::Attr(_) | ColumnRef::Field(..) => ColumnId::Attributes,
         ColumnRef::ResourceAttributes | ColumnRef::Resource(_) => ColumnId::ResourceAttributes,
         ColumnRef::TenantId => return None,
     })
@@ -86,10 +93,11 @@ pub(crate) fn column_id(c: &ColumnRef) -> Option<ColumnId> {
 
 /// Expected literal class for a canonical column, used for static type checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Class {
+pub(crate) enum Class {
     Timestamp,
     Text,
     Number,
+    Bool,
     Dynamic,
 }
 
@@ -104,17 +112,38 @@ fn class_of(c: &ColumnRef) -> Class {
         | ColumnRef::EventId
         | ColumnRef::TenantId => Class::Text,
         ColumnRef::SeverityNumber | ColumnRef::SchemaVersion => Class::Number,
+        ColumnRef::Field(_, ty) => match ty {
+            ColumnType::Timestamp => Class::Timestamp,
+            ColumnType::String => Class::Text,
+            ColumnType::Int | ColumnType::Float => Class::Number,
+            ColumnType::Bool => Class::Bool,
+            ColumnType::Value | ColumnType::Map => Class::Dynamic,
+        },
+        _ => Class::Dynamic,
+    }
+}
+
+pub(crate) fn class_of_expr(e: &Expr) -> Class {
+    match e {
+        Expr::Column(c) => class_of(c),
+        Expr::TimeBucket { .. } => Class::Timestamp,
         _ => Class::Dynamic,
     }
 }
 
 fn check_literal(col: &ColumnRef, lit: &Value) -> Result<()> {
+    check_class(col, class_of(col), lit)
+}
+
+/// Whether `what`, of this class, can be compared with `lit`.
+pub(crate) fn check_class(what: impl std::fmt::Display, class: Class, lit: &Value) -> Result<()> {
     let ok = matches!(
-        (class_of(col), lit),
+        (class, lit),
         (_, Value::Null)
             | (Class::Dynamic, _)
             | (Class::Timestamp, Value::Timestamp(_))
             | (Class::Text, Value::String(_))
+            | (Class::Bool, Value::Bool(_))
             | (
                 Class::Number,
                 Value::Int(_) | Value::UInt(_) | Value::Float(_)
@@ -123,15 +152,21 @@ fn check_literal(col: &ColumnRef, lit: &Value) -> Result<()> {
     if ok {
         return Ok(());
     }
-    let hint = match class_of(col) {
+    let hint = match class {
         Class::Timestamp => " (use TIMESTAMP '2026-01-01T00:00:00Z')",
         _ => "",
     };
     Err(Error::invalid_input(format!(
-        "type mismatch: `{col}` cannot be compared with {}{hint}",
+        "type mismatch: `{}` cannot be compared with {}{hint}",
+        clip(what),
         lit.type_name()
     )))
 }
+
+/// Largest product of the lengths of a constant text and its `LIKE` pattern.
+/// Matching the two can take as many steps, and planning does it to fold the
+/// condition, before admission: one 64 KiB query could take 500 million.
+const MAX_CONSTANT_LIKE: usize = 1 << 20;
 
 fn type_check(e: &Expr) -> Result<()> {
     let mut err = None;
@@ -150,10 +185,22 @@ fn type_check(e: &Expr) -> Result<()> {
                 Expr::Column(c) => list.iter().try_for_each(|v| check_literal(c, v)),
                 _ => Ok(()),
             },
-            Expr::Like { expr, .. } => match expr.as_ref() {
-                Expr::Column(c) if !matches!(class_of(c), Class::Text | Class::Dynamic) => Err(
-                    Error::invalid_input(format!("LIKE requires a text column, `{c}` is not")),
-                ),
+            Expr::Like { expr, pattern, .. } => match expr.as_ref() {
+                Expr::Literal(Value::String(s))
+                    if s.len().saturating_mul(pattern.len()) > MAX_CONSTANT_LIKE =>
+                {
+                    Err(Error::invalid_input(format!(
+                        "LIKE between a constant of {} bytes and a pattern of {} bytes is too much work to plan; the product may be at most {MAX_CONSTANT_LIKE}",
+                        s.len(),
+                        pattern.len()
+                    )))
+                }
+                Expr::Column(c) if !matches!(class_of(c), Class::Text | Class::Dynamic) => {
+                    let c = clip(c);
+                    Err(Error::invalid_input(format!(
+                        "LIKE requires a text column, `{c}` is not"
+                    )))
+                }
                 _ => Ok(()),
             },
             _ => Ok(()),
@@ -539,6 +586,7 @@ pub fn fold(e: &Expr) -> Expr {
             let mut parts = Vec::new();
             flatten(e, and, &mut parts);
             let mut kept: Vec<Expr> = Vec::new();
+            let mut index = ExprIndex::default();
             for p in parts {
                 let f = fold(p);
                 match literal_truth(&f) {
@@ -548,7 +596,7 @@ pub fn fold(e: &Expr) -> Expr {
                     Some(Some(_)) => continue,
                     _ => {}
                 }
-                if !kept.contains(&f) {
+                if index.find_or_add(&f, kept.len(), |i| &kept[i]).is_none() {
                     kept.push(f);
                 }
             }
@@ -703,7 +751,9 @@ impl Plan {
         }
         let items: Vec<SelectItem> = match q.select {
             Some(items) => items,
-            None => ColumnRef::star()
+            None => q
+                .table
+                .star()
                 .into_iter()
                 .map(|c| SelectItem {
                     expr: Expr::Column(c),
@@ -714,8 +764,28 @@ impl Plan {
         for it in &items {
             type_check(&it.expr)?;
         }
-        let aggregate = !q.group_by.is_empty() || items.iter().any(|i| i.expr.contains_agg());
-        let mut aggregates: Vec<(AggFunc, Option<Expr>)> = Vec::new();
+        let has_agg = items.iter().any(|i| i.expr.contains_agg());
+        if q.distinct {
+            if has_agg || !q.group_by.is_empty() || q.having.is_some() {
+                return Err(Error::invalid_input(
+                    "SELECT DISTINCT cannot be combined with GROUP BY, HAVING or aggregate functions",
+                ));
+            }
+            // DISTINCT is grouping by the whole select list.
+            let mut index = ExprIndex::default();
+            for it in &items {
+                let next = q.group_by.len();
+                if index
+                    .find_or_add(&it.expr, next, |i| &q.group_by[i])
+                    .is_none()
+                {
+                    q.group_by.push(it.expr.clone());
+                }
+            }
+        }
+        let aggregate = !q.group_by.is_empty() || q.having.is_some() || has_agg;
+        let mut aggregates = Aggregates::default();
+        let group_index = ExprIndex::of(q.group_by.iter(), |i| &q.group_by[i]);
         let mut outputs = Vec::with_capacity(items.len());
         for it in &items {
             if !aggregate {
@@ -723,34 +793,47 @@ impl Plan {
                 continue;
             }
             match &it.expr {
-                Expr::Agg { func, arg } => {
-                    let key = (*func, arg.as_deref().cloned());
-                    let idx = match aggregates.iter().position(|a| a == &key) {
-                        Some(i) => i,
-                        None => {
-                            aggregates.push(key);
-                            aggregates.len() - 1
-                        }
-                    };
-                    outputs.push(OutputSource::Agg(idx));
+                Expr::Agg { .. } => {
+                    outputs.push(OutputSource::Agg(aggregates.find_or_add(&it.expr)));
                 }
                 e if e.contains_agg() => {
                     return Err(Error::invalid_input(format!(
-                        "`{e}`: expressions over aggregates are not supported"
+                        "`{}`: expressions over aggregates are not supported",
+                        clip(e)
                     )))
                 }
-                e => match q.group_by.iter().position(|g| g == e) {
+                e => match group_index.find(e, |i| &q.group_by[i]) {
                     Some(i) => outputs.push(OutputSource::Group(i)),
-                    None => {
-                        return Err(Error::invalid_input(format!(
-                            "`{e}` must appear in GROUP BY or be inside an aggregate"
-                        )))
-                    }
+                    None => return Err(ungrouped(it, &q.group_by)),
                 },
             }
         }
+        let having = match q.having {
+            Some(mut h) => {
+                type_check(&h)?;
+                Binder {
+                    outputs: &outputs,
+                    group_by: &q.group_by,
+                    group_index: &group_index,
+                    aggregates: &mut aggregates,
+                }
+                .bind(&mut h)?;
+                Some(fold(&h)).filter(|h| literal_truth(h) != Some(Some(true)))
+            }
+            None => None,
+        };
+        let aggregates = aggregates.into_list();
         let output_names: Vec<String> = items.iter().map(SelectItem::name).collect();
         let mut order = Vec::new();
+        let sorts = !q.order_by.is_empty();
+        let sort_items = if sorts { items.as_slice() } else { &[] };
+        let item_aliases = aliases(sort_items);
+        let item_index = ExprIndex::of(sort_items.iter().map(|i| &i.expr), |i| &items[i].expr);
+        // A key that repeats an earlier one is left out: rows that reach it
+        // are equal in it.
+        let mut sorted_outputs = BTreeSet::new();
+        let mut hidden: Vec<&Expr> = Vec::new();
+        let mut hidden_index = ExprIndex::default();
         for ob in &q.order_by {
             let src = match &ob.key {
                 OrderKey::Position(n) => {
@@ -762,31 +845,46 @@ impl Plan {
                     }
                     SortSource::Output(n - 1)
                 }
-                OrderKey::Alias(a) => match items
-                    .iter()
-                    .position(|i| i.alias.as_deref() == Some(a.as_str()))
-                {
-                    Some(i) => SortSource::Output(i),
+                OrderKey::Alias(a) => match item_aliases.get(a.as_str()) {
+                    Some(i) => SortSource::Output(*i),
                     None => {
                         return Err(Error::invalid_input(format!(
-                            "ORDER BY `{a}` is neither a column nor an output alias"
+                            "ORDER BY `{}` is neither a column nor an output alias",
+                            clip(a)
                         )))
                     }
                 },
-                OrderKey::Expr(e) => match items.iter().position(|i| &i.expr == e) {
+                OrderKey::Expr(e) => match item_index.find(e, |i| &items[i].expr) {
                     Some(i) => SortSource::Output(i),
                     None if !aggregate && !e.contains_agg() => {
                         type_check(e)?;
                         SortSource::Hidden(e.clone())
                     }
                     None => {
+                        let kind = if q.distinct {
+                            "with SELECT DISTINCT"
+                        } else {
+                            "in aggregate queries"
+                        };
                         return Err(Error::invalid_input(format!(
-                            "ORDER BY `{e}` must reference an output column in aggregate queries"
-                        )))
+                            "ORDER BY `{}` must reference an output column {kind}",
+                            clip(e)
+                        )));
                     }
                 },
             };
-            order.push((src, ob.desc));
+            let repeated = match (&src, &ob.key) {
+                (SortSource::Output(i), _) => !sorted_outputs.insert(*i),
+                (SortSource::Hidden(_), OrderKey::Expr(e)) => {
+                    let next = hidden.len();
+                    hidden.push(e);
+                    hidden_index.find_or_add(e, next, |i| hidden[i]).is_some()
+                }
+                (SortSource::Hidden(_), _) => false,
+            };
+            if !repeated {
+                order.push((src, ob.desc));
+            }
         }
         let mut columns = BTreeSet::new();
         let (mut attr_keys, mut resource_keys) = (BTreeSet::new(), BTreeSet::new());
@@ -798,7 +896,8 @@ impl Plan {
                         columns.insert(id);
                     }
                     match c {
-                        ColumnRef::Attr(k) => {
+                        // A built system table serves its columns by name.
+                        ColumnRef::Attr(k) | ColumnRef::Field(k, _) => {
                             attr_keys.insert(k.clone());
                         }
                         ColumnRef::Resource(k) => {
@@ -812,6 +911,8 @@ impl Plan {
             })
         };
         items.iter().for_each(|i| add(&i.expr));
+        // Those of HAVING too.
+        aggregates.iter().flat_map(|(_, a)| a).for_each(&mut add);
         q.filter.iter().for_each(&mut add);
         q.group_by.iter().for_each(&mut add);
         for (s, _) in &order {
@@ -820,7 +921,7 @@ impl Plan {
             }
         }
         let (raw_group_attr_keys, raw_group_resource_keys) =
-            raw_group_keys(aggregate, &items, &outputs, q.filter.as_ref(), &q.group_by);
+            raw_group_keys(aggregate, &aggregates, q.filter.as_ref(), &q.group_by);
         let pruning = q.filter.as_ref().map(extract_pruning).unwrap_or_default();
         Ok(Plan {
             explain: stmt.explain,
@@ -831,6 +932,7 @@ impl Plan {
             aggregate,
             group_by: q.group_by,
             aggregates,
+            having,
             order,
             limit: q.limit,
             columns,
@@ -845,12 +947,32 @@ impl Plan {
     }
 }
 
+/// The first select item of each alias.
+fn aliases(items: &[SelectItem]) -> HashMap<&str, usize> {
+    let mut first = HashMap::new();
+    for (i, it) in items.iter().enumerate() {
+        if let Some(a) = &it.alias {
+            first.entry(a.as_str()).or_insert(i);
+        }
+    }
+    first
+}
+
+/// A select item that is neither a group key nor an aggregate.
+fn ungrouped(it: &SelectItem, group_by: &[Expr]) -> Error {
+    let mut e = must_be_grouped(&it.expr);
+    let column = it.alias.as_deref().and_then(ColumnRef::from_name);
+    if let Some(c) = column.map(Expr::Column).filter(|c| group_by.contains(c)) {
+        e = format!("{e}; `{c}` in GROUP BY is the column, not the alias");
+    }
+    Error::invalid_input(e)
+}
+
 /// Keys of `GROUP BY attributes['k']` / `resource['k']` entries that no other
 /// part of the query evaluates per row (see `Plan::raw_group_attr_keys`).
 fn raw_group_keys(
     aggregate: bool,
-    items: &[SelectItem],
-    outputs: &[OutputSource],
+    aggregates: &[(AggFunc, Option<Expr>)],
     filter: Option<&Expr>,
     group_by: &[Expr],
 ) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -858,8 +980,8 @@ fn raw_group_keys(
     if !aggregate {
         return (attr, res);
     }
-    // Every other per-row use: filters, aggregate arguments and non-group
-    // outputs, and group keys that are expressions over the attribute.
+    // Every other per-row use: filters, aggregate arguments, and group keys
+    // that are expressions over the attribute.
     let mut other: BTreeSet<(bool, String)> = BTreeSet::new();
     let mut note = |e: &Expr| {
         e.walk(&mut |x| match x {
@@ -872,11 +994,7 @@ fn raw_group_keys(
             _ => {}
         })
     };
-    for (it, src) in items.iter().zip(outputs) {
-        if !matches!(src, OutputSource::Group(_)) {
-            note(&it.expr);
-        }
-    }
+    aggregates.iter().flat_map(|(_, a)| a).for_each(&mut note);
     filter.into_iter().for_each(&mut note);
     for g in group_by {
         match g {
@@ -933,6 +1051,46 @@ mod tests {
         )
         .unwrap();
         assert!(p.pruning.time_lo.is_some());
+    }
+
+    /// Constants are matched while planning, so what that can cost is
+    /// bounded, wherever the condition is.
+    #[test]
+    fn a_long_like_between_constants_is_refused() {
+        let like = |text: usize, pattern: usize| {
+            let (t, p) = ("a".repeat(text), "a".repeat(pattern));
+            format!("'{t}' LIKE '%_{p}b'")
+        };
+        for q in [
+            format!("SELECT body FROM logs WHERE {}", like(40_000, 16_000)),
+            format!(
+                "SELECT body FROM logs WHERE NOT (body = 'x' OR {})",
+                like(2_000, 1_000)
+            ),
+            format!("SELECT {} FROM logs", like(2_000, 1_000)),
+            format!("SELECT body FROM logs ORDER BY {}", like(2_000, 1_000)),
+            format!("SELECT count(*) FROM logs HAVING {}", like(2_000, 1_000)),
+            format!("SELECT DISTINCT {} FROM logs", like(2_000, 1_000)),
+            format!("SELECT {} AS x FROM logs GROUP BY x", like(2_000, 1_000)),
+        ] {
+            let e = plan(&q).unwrap_err();
+            assert_eq!(e.kind(), stratadb_common::ErrorKind::InvalidInput);
+            assert!(e.to_string().contains("too much work"), "{e}");
+        }
+        let short = plan(&format!(
+            "SELECT body FROM logs WHERE {}",
+            like(1_000, 1_000)
+        ));
+        assert_eq!(
+            short.unwrap().filter,
+            Some(Expr::Literal(Value::Bool(false)))
+        );
+        // A long pattern for a column is fine: rows are matched after admission.
+        let column = format!(
+            "SELECT body FROM logs WHERE body LIKE '%{}'",
+            "a_".repeat(9_000)
+        );
+        assert!(plan(&column).is_ok());
     }
 
     #[test]
@@ -1009,9 +1167,145 @@ mod tests {
             "SELECT service FROM logs ORDER BY 2",
             "SELECT service, count(*) FROM logs GROUP BY service ORDER BY body",
             "SELECT service FROM logs ORDER BY nope",
+            // HAVING sees group keys and aggregates only, of the right type.
+            "SELECT count(*) FROM logs GROUP BY service HAVING body = 'a'",
+            "SELECT service FROM logs HAVING service = 'a'",
+            "SELECT service AS s, count(*) FROM logs GROUP BY body HAVING s = 'a'",
+            "SELECT count(*) FROM logs HAVING count(*) > '5'",
+            "SELECT count(*) AS n FROM logs HAVING n IN (1, 'x')",
+            "SELECT count(*) FROM logs GROUP BY service HAVING service = 5",
+            "SELECT count(*) FROM logs HAVING max(event_time) > 5",
+            "SELECT time_bucket(INTERVAL '1 h', event_time) AS t FROM logs GROUP BY t HAVING t > 'x'",
+            "SELECT count(*) FROM logs HAVING sum(event_time > 5) > 1",
+            "SELECT count(*) FROM logs HAVING count(*) LIKE '5%'",
+            // DISTINCT.
+            "SELECT DISTINCT count(*) FROM logs",
+            "SELECT DISTINCT service FROM logs GROUP BY service",
+            "SELECT DISTINCT service FROM logs HAVING TRUE",
+            "SELECT DISTINCT service FROM logs ORDER BY body",
+            // A type error inside BETWEEN.
+            "SELECT * FROM logs WHERE event_time BETWEEN '2026-01-01' AND '2026-01-02'",
         ] {
             assert!(plan(bad).is_err(), "{bad} accepted");
         }
+    }
+
+    #[test]
+    fn messages_repeat_only_a_short_piece_of_the_query() {
+        let k = format!("attributes['{}']", "k".repeat(20_000));
+        for sql in [
+            format!("SELECT {k}, count(*) FROM logs"),
+            format!("SELECT count(*) FROM logs GROUP BY service HAVING {k} = 1"),
+            format!("SELECT count(*) = {k} FROM logs"),
+            format!("SELECT DISTINCT service FROM logs ORDER BY {k}"),
+            format!("SELECT count(*) FROM logs HAVING count({k}) = 'a'"),
+        ] {
+            let e = plan(&sql).unwrap_err().to_string();
+            assert!(e.len() < 200, "{} bytes", e.len());
+        }
+        // An alias that a column hides is explained.
+        let e = plan("SELECT attributes['s'] AS service, count(*) FROM logs GROUP BY service");
+        let e = e.unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "invalid_input: `attributes['s']` must appear in GROUP BY or be inside an aggregate; \
+             `service` in GROUP BY is the column, not the alias"
+        );
+    }
+
+    #[test]
+    fn having_is_bound_to_group_keys_and_aggregates() {
+        let p = plan(
+            "SELECT service AS s, count(*) AS n FROM logs GROUP BY service, body IS NULL \
+             HAVING n > 1 AND count(*) < 9 AND (body IS NULL) = TRUE AND s = service \
+             AND max(attributes['k']) IS NOT NULL AND TRUE",
+        )
+        .unwrap();
+        // The new aggregate comes after those of the select list.
+        assert_eq!(p.aggregates.len(), 2);
+        assert_eq!(p.output_names, ["s", "n"]);
+        assert_eq!(p.attr_keys, BTreeSet::from(["k".to_owned()]));
+        let mut slots = Vec::new();
+        p.having.as_ref().unwrap().walk(&mut |e| match e {
+            Expr::Computed { from, .. } => slots.push(*from),
+            Expr::Column(c) => panic!("{c} is left"),
+            _ => {}
+        });
+        use Slot::{Agg, Group};
+        assert_eq!(
+            slots,
+            [Agg(0), Agg(0), Group(1), Group(0), Group(0), Agg(1)]
+        );
+        // EXPLAIN shows it as written, without the constant.
+        assert_eq!(
+            p.having.unwrap().to_string(),
+            "((((n > 1 AND count(*) < 9) AND body IS NULL = TRUE) AND s = service) \
+             AND max(attributes['k']) IS NOT NULL)"
+        );
+        assert!(plan("SELECT count(*) FROM logs HAVING 1 = 1")
+            .unwrap()
+            .having
+            .is_none());
+        // An attribute that HAVING aggregates is not only a group key.
+        let raw = |h: &str| {
+            let k = "attributes['u']";
+            let p = plan(&format!("SELECT {k} FROM logs GROUP BY {k} HAVING {h}")).unwrap();
+            p.raw_group_attr_keys.len()
+        };
+        assert_eq!(raw("attributes['u'] IS NOT MISSING AND count(*) > 1"), 1);
+        assert_eq!(raw("count(attributes['u']) > 1"), 0);
+    }
+
+    #[test]
+    fn distinct_and_between_plan_like_the_long_form() {
+        let same = |a: &str, b: &str| {
+            assert_eq!(
+                format!("{:?}", plan(a).unwrap()),
+                format!("{:?}", plan(b).unwrap()),
+                "{a}"
+            );
+        };
+        same(
+            "SELECT DISTINCT service, body FROM logs ORDER BY 2 LIMIT 5",
+            "SELECT service, body FROM logs GROUP BY service, body ORDER BY 2 LIMIT 5",
+        );
+        assert_eq!(
+            plan("SELECT DISTINCT service, service FROM logs")
+                .unwrap()
+                .group_by
+                .len(),
+            1
+        );
+        assert_eq!(
+            plan("SELECT DISTINCT * FROM logs").unwrap().group_by.len(),
+            11
+        );
+        // Pruning by time and by statistics, and metadata answers, need the
+        // comparisons in the top-level AND.
+        let t = |s: i64| format!("TIMESTAMP '1970-01-01T00:00:{s:02}Z'");
+        let (a, b) = (t(1), t(2));
+        same(
+            &format!("SELECT count(*) FROM logs WHERE event_time BETWEEN {a} AND {b}"),
+            &format!("SELECT count(*) FROM logs WHERE event_time >= {a} AND event_time <= {b}"),
+        );
+        let p = plan(&format!(
+            "SELECT body FROM logs WHERE service = 'a' AND event_time BETWEEN {a} AND {b} \
+             AND attributes['ms'] BETWEEN 5 AND 9"
+        ))
+        .unwrap();
+        assert_eq!(
+            (p.pruning.time_lo, p.pruning.time_hi),
+            (Some(1_000_000_000), Some(2_000_000_000))
+        );
+        assert_eq!(p.pruning.required_attrs, BTreeSet::from(["ms".to_owned()]));
+        assert_eq!(
+            p.filter
+                .as_ref()
+                .map(|f| matches!(f, Expr::And(v) if v.len() == 5)),
+            Some(true),
+            "{:?}",
+            p.filter
+        );
     }
 
     #[test]
@@ -1030,5 +1324,8 @@ mod tests {
             ]
         );
         assert_eq!(p.order, vec![(SortSource::Output(1), true)]);
+        // Of two outputs with one alias, `ORDER BY` means the first.
+        let p = plan("SELECT service AS x, body AS x FROM logs ORDER BY x").unwrap();
+        assert_eq!(p.order, vec![(SortSource::Output(0), false)]);
     }
 }

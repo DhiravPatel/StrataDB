@@ -251,6 +251,11 @@ pub trait ScanSource: Send + Sync + std::fmt::Debug {
     fn rows(&self) -> u64;
     /// Inclusive `event_time` range of the rows.
     fn event_time_range(&self) -> (i64, i64);
+    /// Bounds of every row's `event_time` that cost nothing to find; wider
+    /// than [`Self::event_time_range`] when finding that means visiting rows.
+    fn event_time_bounds(&self) -> (i64, i64) {
+        self.event_time_range()
+    }
     /// Inclusive commit sequence range of the rows.
     fn seq_range(&self) -> (u64, u64);
     /// `Some` when `p` proves that no row of this source can match.
@@ -1037,6 +1042,13 @@ impl ScanSource for MemChunk<'_> {
             range
         } else {
             (0, 0)
+        }
+    }
+
+    fn event_time_bounds(&self) -> (i64, i64) {
+        match self.whole_part() {
+            Some(p) => p.zone().0,
+            None => self.chunk.zone().0,
         }
     }
 

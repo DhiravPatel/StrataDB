@@ -74,6 +74,8 @@ class QueryResult:
     columns: list
     rows: list  # dicts; missing values are absent, null is None
     explain: Optional[str] = None
+    # What the query cost, as the server reports it (rows_scanned,
+    # rows_materialized, q_error, ...): docs/api/http.md.
     stats: dict = field(default_factory=dict)
     query_id: Optional[str] = None
     next_cursor: Optional[str] = None  # set while more pages remain

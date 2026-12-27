@@ -174,3 +174,87 @@ fn concurrent_same_key_commits_once() {
         .all(|w| w[0].commit_seq == w[1].commit_seq));
     assert_eq!(rows(&e), 4);
 }
+
+/// One tenant's flood of keys costs no other tenant a key (ADR-0073). A restart
+/// changes no answer, whether the keys are in the WAL or in segments.
+#[test]
+fn a_flood_of_keys_costs_other_tenants_none_and_restarts_change_no_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut o = opts(dir.path());
+        o.wal.durability = Durability::Async;
+        o.idempotency_max_keys = 64;
+        Engine::open(o).unwrap()
+    };
+    let quiet = TenantId::new("quiet").unwrap();
+    let write = |e: &Engine, tenant: &TenantId, i: usize| {
+        let ev = Event::new(tenant.clone(), i as i64, 0);
+        e.write_batch_idempotent(tenant, vec![ev], key(&format!("k{i}"), 1))
+            .unwrap()
+    };
+    let mut e = open();
+    let mut first = Vec::new();
+    for i in 0..10 {
+        first.push((quiet.clone(), i, write(&e, &quiet, i).commit_seq));
+    }
+    for i in 0..300 {
+        let seq = write(&e, &t(), i).commit_seq;
+        // What the quiet tenant leaves of 64 less a 64th.
+        if i >= 300 - 53 {
+            first.push((t(), i, seq));
+        }
+    }
+    assert_eq!(e.stats().idempotency_evictions, 300 - 53);
+    for stage in ["live", "from the WAL", "flushed", "from segments"] {
+        match stage {
+            "from the WAL" | "from segments" => {
+                drop(e);
+                e = open();
+            }
+            "flushed" => {
+                e.flush().unwrap();
+            }
+            _ => {}
+        }
+        for (tenant, i, seq) in &first {
+            let r = write(&e, tenant, *i);
+            assert!(r.duplicate, "{stage}: {tenant} k{i}");
+            assert_eq!(r.commit_seq, *seq, "{stage}: {tenant} k{i}");
+        }
+    }
+    assert!(!write(&e, &t(), 0).duplicate, "the oldest was lost");
+}
+
+/// A merge keeps no more keys of a tenant than are ever remembered, and the
+/// newest of them.
+#[test]
+fn a_merge_keeps_the_newest_keys_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |max_keys| {
+        let mut o = opts(dir.path());
+        o.wal.durability = Durability::Async;
+        o.idempotency_max_keys = max_keys;
+        o.compaction.small_segment_bytes = u64::MAX;
+        Engine::open(o).unwrap()
+    };
+    let write = |e: &Engine, i: usize| {
+        let k = format!("k{i}");
+        e.write_batch_idempotent(&t(), batch(&k, 1), key(&k, 1))
+            .unwrap()
+            .duplicate
+    };
+    let e = open(10);
+    for i in 0..32 {
+        assert!(!write(&e, i));
+        if i % 8 == 7 {
+            e.flush().unwrap();
+        }
+    }
+    e.compact().unwrap();
+    assert_eq!(e.snapshot(&t()).segments().len(), 1);
+    drop(e);
+    let e = open(1000);
+    assert_eq!(e.stats().idempotency_keys, 10);
+    assert!((22..32).all(|i| write(&e, i)));
+    assert!(!write(&e, 21));
+}

@@ -337,7 +337,7 @@ pub(crate) fn merge_runs<T>(
         }
         _ => {}
     }
-    let mut tree = LoserTree::new(runs, cmp);
+    let mut tree = LoserTree::new(runs.into_iter().map(Vec::into_iter).collect(), cmp);
     let mut out = Vec::with_capacity(want);
     while out.len() < want {
         match tree.pop() {
@@ -351,17 +351,17 @@ pub(crate) fn merge_runs<T>(
 /// A tree of losers over `k` sources: nodes `1..k` hold the loser of their
 /// subtree's match, `tree[0]` the overall winner; leaf `i` is node `k + i`.
 /// One pop replays a single leaf-to-root path: `log2 k` comparisons.
-struct LoserTree<T, F> {
-    heads: Vec<Option<T>>,
-    rest: Vec<std::vec::IntoIter<T>>,
+pub(crate) struct LoserTree<I: Iterator, F> {
+    heads: Vec<Option<I::Item>>,
+    rest: Vec<I>,
     tree: Vec<usize>,
     cmp: F,
 }
 
-impl<T, F: Fn(&T, &T) -> Ordering> LoserTree<T, F> {
-    fn new(runs: Vec<Vec<T>>, cmp: F) -> Self {
-        let k = runs.len();
-        let mut rest: Vec<std::vec::IntoIter<T>> = runs.into_iter().map(Vec::into_iter).collect();
+impl<I: Iterator, F: Fn(&I::Item, &I::Item) -> Ordering> LoserTree<I, F> {
+    /// `rest`: sorted sources, at least one.
+    pub(crate) fn new(mut rest: Vec<I>, cmp: F) -> Self {
+        let k = rest.len();
         let heads = rest.iter_mut().map(Iterator::next).collect();
         let mut t = LoserTree {
             heads,
@@ -405,7 +405,7 @@ impl<T, F: Fn(&T, &T) -> Ordering> LoserTree<T, F> {
         }
     }
 
-    fn pop(&mut self) -> Option<T> {
+    pub(crate) fn pop(&mut self) -> Option<I::Item> {
         let k = self.heads.len();
         let w = self.tree[0];
         let out = self.heads[w].take()?;
@@ -421,6 +421,35 @@ impl<T, F: Fn(&T, &T) -> Ordering> LoserTree<T, F> {
         self.tree[0] = winner;
         Some(out)
     }
+}
+
+/// The positions of the first `k` of `keys` in ascending (or, with `desc`,
+/// descending) order, in that order; equal keys keep their positions' order.
+/// One pass: most keys are only compared with the `k`-th best so far.
+pub(crate) fn first_k(keys: &[i64], desc: bool, k: usize) -> Vec<usize> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let most = k.saturating_mul(2);
+    let mut best: Vec<(i64, usize)> = Vec::with_capacity(most.min(keys.len()));
+    let mut limit: Option<i64> = None;
+    for (i, key) in keys.iter().enumerate() {
+        // `!x` reverses the order of integers.
+        let key = if desc { !*key } else { *key };
+        // `k` earlier positions come first, also on a tie.
+        if limit.is_some_and(|l| key >= l) {
+            continue;
+        }
+        best.push((key, i));
+        if best.len() == most {
+            best.select_nth_unstable(k - 1);
+            best.truncate(k);
+            limit = best.last().map(|b| b.0);
+        }
+    }
+    best.sort_unstable();
+    best.truncate(k);
+    best.into_iter().map(|(_, i)| i).collect()
 }
 
 #[cfg(test)]
@@ -495,6 +524,25 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 300, ..ProptestConfig::default() })]
+
+        /// [`first_k`] is a stable sort cut at `k`.
+        #[test]
+        fn first_k_equals_sorting(
+            keys in prop::collection::vec(
+                prop_oneof![8 => -4i64..4, 1 => any::<i64>(), 1 => Just(i64::MIN), 1 => Just(i64::MAX)],
+                0..80,
+            ),
+            desc in any::<bool>(),
+            k in 0usize..90,
+        ) {
+            let mut want: Vec<usize> = (0..keys.len()).collect();
+            want.sort_by(|a, b| {
+                let o = keys[*a].cmp(&keys[*b]);
+                if desc { o.reverse() } else { o }
+            });
+            want.truncate(k);
+            prop_assert_eq!(first_k(&keys, desc, k), want);
+        }
 
         /// Prefixes never contradict the full order.
         #[test]

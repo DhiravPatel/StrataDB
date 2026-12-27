@@ -501,9 +501,6 @@
           "415": {
             "$ref": "#/components/responses/OtlpError"
           },
-          "408": {
-            "$ref": "#/components/responses/OtlpError"
-          },
           "409": {
             "$ref": "#/components/responses/OtlpError"
           },
@@ -1134,7 +1131,7 @@
     },
     "/api/v1/schema": {
       "get": {
-        "summary": "Tables, columns, and the attribute/resource keys of the caller's segments with row counts, from metadata (at most 500 keys per scope)",
+        "summary": "Tables (with the permission a system table requires), columns, and the attribute/resource keys of the caller's segments with row counts, from metadata (at most 500 keys per scope)",
         "responses": {
           "200": {
             "description": "OK"

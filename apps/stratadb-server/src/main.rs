@@ -1,8 +1,9 @@
 //! `strata-server`: run the HTTP API, manage API tokens, validate configuration.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +13,11 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConnection, DigitallySignedStruct};
 use serde_json::json;
-use stratadb_common::{time, Error, Result, TenantId};
-use stratadb_server::audit::AuditLog;
+use stratadb_common::{time, Error, ErrorKind, Result, TenantId};
+use stratadb_server::audit::{self, AuditLog};
 use stratadb_server::auth::TokenStore;
 use stratadb_server::config::{resolve, FileConfig, Overrides, Resolved};
-use stratadb_server::{net, parse_permissions, router, AppState};
+use stratadb_server::{net, parse_permissions, router, tls, AppState};
 use stratadb_storage::Engine;
 
 #[derive(Parser)]
@@ -111,12 +112,41 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
-    /// Verify the audit log hash chain.
+    /// Verify the hash chain of the audit log through all its files. Exit code
+    /// 0: intact; 3: something was altered or removed; 1: it could not be read.
     AuditVerify {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Print the lines of the audit log as stored, all files, oldest first,
+    /// and verify the chain on the way (exit codes as for `audit-verify`).
+    AuditShow {
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Only records from this time on (RFC 3339, e.g. 2026-12-26T00:00:00Z).
+        #[arg(long, value_parser = parse_time)]
+        since: Option<i64>,
+        /// Only records before this time (RFC 3339).
+        #[arg(long, value_parser = parse_time)]
+        until: Option<i64>,
+        /// Only this event, e.g. `token_create`; repeat it for several.
+        #[arg(long)]
+        event: Vec<String>,
+        /// Only records of callers of this tenant.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Only the newest N of these records (at most 1000).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        last: Option<u16>,
+    },
 }
+
+fn parse_time(s: &str) -> std::result::Result<i64, String> {
+    time::parse_rfc3339(s).map_err(|e| e.to_string())
+}
+
+/// Exit code of the audit commands for a broken chain.
+const EXIT_AUDIT_BROKEN: u8 = 3;
 
 #[derive(Subcommand)]
 enum TokenCmd {
@@ -190,7 +220,7 @@ fn serve(r: Resolved) -> Result<()> {
     // Server lifecycle (spec IX.22.7): STARTING until the config is applied.
     let life = Arc::new(stratadb_server::lifecycle::Lifecycle::default());
     let tls = match &r.tls {
-        Some(t) => Some(stratadb_server::tls::load_server_config(&t.cert, &t.key)?),
+        Some(t) => Some(Arc::new(tls::Certificates::load(&t.cert, &t.key)?)),
         None => None,
     };
     let tokens = TokenStore::load(&r.data_dir)?;
@@ -363,14 +393,14 @@ fn serve(r: Resolved) -> Result<()> {
     } else {
         None
     };
-    let audit = AuditLog::open(&r.data_dir)?;
+    let audit = AuditLog::open(&r.data_dir)?.with_rotation(r.audit.clone());
     audit.record(
         "server_start",
         None,
         json!({"listen": r.listen.to_string(), "tls": tls.is_some()}),
     )?;
     let mut state = AppState::new(Arc::clone(&engine), tokens, r.server.clone())
-        .with_audit(AuditLog::open(&r.data_dir)?)
+        .with_audit(AuditLog::open(&r.data_dir)?.with_rotation(r.audit.clone()))
         .with_memory(Arc::clone(&mem))
         .with_lifecycle(Arc::clone(&life));
     if let Some(q) = &query_log {
@@ -395,6 +425,8 @@ fn serve(r: Resolved) -> Result<()> {
         }
     }
     let auditor = state.auditor();
+    let conn_stats = state.conn_stats();
+    let reload_auditor = auditor.clone();
     let app = router(state);
     let net_id = std::sync::atomic::AtomicUsize::new(0);
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -504,19 +536,26 @@ fn serve(r: Resolved) -> Result<()> {
                 l.draining();
             }
         };
+        let clients = net::ClientListener::new(listener, &conn, Arc::clone(&conn_stats));
         let closed = match tls {
-            Some(cfg) => {
-                let l = stratadb_server::tls::TlsListener::new(listener, cfg)
+            Some(certs) => {
+                let reloaded = move || {
+                    let e = audit::Entry::new("tls_certificate_reloaded", None, json!({}));
+                    if let Some(Err(e)) = reload_auditor.as_ref().map(|a| a.record(e)) {
+                        tracing::error!(component = "audit", error = %e, "audit record could not be written");
+                    }
+                };
+                tokio::spawn(tls::watch(
+                    Arc::clone(&certs),
+                    Arc::clone(&conn_stats),
+                    tls::RELOAD_INTERVAL,
+                    reloaded,
+                ));
+                let l = tls::TlsListener::over(clients, certs)
                     .map_err(|e| Error::io("starting TLS listener", e))?;
-                net::serve(l, app, &conn, on_signal()).await
+                net::serve(l, app, &conn, &conn_stats, on_signal()).await
             }
-            None => {
-                let l =
-                    axum::serve::ListenerExt::tap_io(listener, |s: &mut tokio::net::TcpStream| {
-                        net::tune(s)
-                    });
-                net::serve(l, app, &conn, on_signal()).await
-            }
+            None => net::serve(clients, app, &conn, &conn_stats, on_signal()).await,
         };
         if closed > 0 {
             tracing::warn!(
@@ -666,6 +705,53 @@ fn healthcheck(addr: SocketAddr, tls: bool, tcp_only: bool) -> Result<()> {
     }
 }
 
+fn audit_verify(data_dir: &Path) -> Result<()> {
+    let s = audit::check(data_dir)?;
+    if let Some(e) = s.broken {
+        return Err(e);
+    }
+    let (last_seq, last_hash) = s.last.unzip();
+    println!(
+        "{}",
+        json!({"result": "ok", "records": s.records, "files": s.files, "bytes": s.bytes,
+               "first_seq": s.first_seq, "last_seq": last_seq, "last_hash": last_hash,
+               "torn_tail_bytes": s.torn_bytes})
+    );
+    Ok(())
+}
+
+fn audit_show(data_dir: &Path, filter: &audit::Filter, last: Option<u16>) -> Result<()> {
+    fn print(out: &mut impl Write, raw: &[u8]) -> Result<()> {
+        out.write_all(raw)
+            .and_then(|()| out.write_all(b"\n"))
+            .map_err(|e| Error::io("writing records", e))
+    }
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut newest = VecDeque::new();
+    let shown = audit::show(data_dir, filter, |raw| match last {
+        None => print(&mut out, raw),
+        Some(n) => {
+            if newest.len() == usize::from(n) {
+                newest.pop_front();
+            }
+            newest.push_back(raw.to_vec());
+            Ok(())
+        }
+    })
+    .and_then(|s| {
+        for raw in &newest {
+            print(&mut out, raw)?;
+        }
+        out.flush().map_err(|e| Error::io("writing records", e))?;
+        Ok(s)
+    });
+    match shown {
+        // `| head` has seen enough.
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        r => r?.broken.map_or(Ok(()), Err),
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Serve(o) => {
@@ -751,23 +837,42 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}", json!({"revoked": id}));
             Ok(())
         }
-        Cmd::AuditVerify { data_dir } => {
-            let n = stratadb_server::audit::verify(&data_dir)?;
-            println!("{}", json!({"result": "ok", "records": n}));
-            Ok(())
-        }
+        Cmd::AuditVerify { data_dir } => audit_verify(&data_dir),
+        Cmd::AuditShow {
+            data_dir,
+            since,
+            until,
+            event,
+            tenant,
+            last,
+        } => audit_show(
+            &data_dir,
+            &audit::Filter {
+                since_ns: since,
+                until_ns: until,
+                events: event,
+                tenant,
+            },
+            last,
+        ),
     }
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    let reads_audit = matches!(cli.cmd, Cmd::AuditVerify { .. } | Cmd::AuditShow { .. });
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(
                 "{}",
                 json!({"error": e.kind().as_str(), "message": e.to_string()})
             );
-            ExitCode::FAILURE
+            if reads_audit && e.kind() == ErrorKind::Corruption {
+                ExitCode::from(EXIT_AUDIT_BROKEN)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

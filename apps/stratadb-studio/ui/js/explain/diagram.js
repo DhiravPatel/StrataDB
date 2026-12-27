@@ -136,7 +136,7 @@ function createDetails(onClose) {
   const body = h('tbody');
   const close = iconButton({ icon: 'close', label: 'Close', size: 'small', ghost: true, onClick: () => onClose() });
   const el = h('section', { class: 'explain-details', 'aria-label': 'Details', hidden: true },
-    h('header', {}, title, close), h('div', { class: 'explain-details-body', tabindex: 0 }, h('table', {}, body)));
+    h('header', {}, title, close), h('div', { class: 'explain-details-body', tabindex: 0, role: 'group', 'aria-label': 'Properties' }, h('table', { 'aria-label': 'Properties' }, body)));
   return {
     el,
     show(name, rows) {

@@ -3,7 +3,7 @@
 // a server's registration and the retention policy.
 
 import { server as api, studio } from '../api.js';
-import { TABLES } from '../schema.js';
+import { hasEvents, TABLES } from '../schema.js';
 import { fmt, plural } from '../util.js';
 import { confirmDialog } from '../ui/dialog.js';
 import { textInput } from '../ui/field.js';
@@ -28,8 +28,9 @@ prefs.define([{
 const ABOUT = {
   server: 'A StrataDB server, reached with the address and the API token of its registration. The token decides which tenant you see and what you may do. StrataStudio keeps the token and never shows it.',
   database: 'Each tenant has one database, named default. It cannot be created, renamed or dropped.',
-  table: 'StrataDB has two tables: logs, with the events of the tenant, and system.query_log, with one row for each query that the tenant ran. Both have the same fixed columns; everything else about an event is in the maps attributes and resource_attributes.',
-  column: "The columns are the same for every table and cannot be changed. A value may be missing: use IS MISSING to find those rows.",
+  table: 'StrataDB has a fixed set of tables: logs, with the events of the tenant, system.query_log, with one row for each query that the tenant ran, and other system tables about the server. The first two have the same columns; everything else about an event is in the maps attributes and resource_attributes.',
+  systemTable: 'The server makes the rows of this table for each query, from what it knows at that moment. They cannot be written, are not stored and are not in a backup.',
+  column: "The columns of a table are fixed and cannot be changed. In a table of events a value may be missing: use IS MISSING to find those rows.",
   attribute: 'An attribute key appears here once an event with it was written to disk. The number of rows is that of the segments that hold the key, so it can be higher than the number of events with it.',
   role: 'The API token that this server is registered with. Tokens are created and revoked on the server: strata-server token create, strata-server token revoke.',
   retention: 'The policy of the tenant. The server deletes events older than the maximum age in the background, about once a minute. While the hold is on, it deletes nothing.',
@@ -90,12 +91,13 @@ function serverPage(n) {
 function tablePage(n) {
   const t = n.data;
   const keys = t.attribute_keys || [];
+  const events = hasEvents(t);
   const inScope = attributes => fmt.num(keys.filter(k => (k.scope === 'attributes') === attributes).length);
   return objectPage({
-    node: n, about: ABOUT.table, edit: 'StrataDB tables have a fixed shape; there is nothing to edit.',
+    node: n, about: events ? ABOUT.table : ABOUT.systemTable, edit: 'StrataDB tables have a fixed shape; there is nothing to edit.',
     groups: [
-      ['General', [['Name', t.name], ['Owner', owner(n)], ['Database', 'default'], ['Comment', tableDoc(t.name)]]],
-      ['Definition', [['Columns', fmt.num((t.columns || []).length)], ['Attribute keys', `${inScope(true)}${t.attribute_keys_truncated ? ' (truncated at 500)' : ''}`], ['Resource attribute keys', inScope(false)], ['Ordering key', 'event_time'], ['System table?', isSystem(t.name)], ['Enabled?', t.enabled !== false]]],
+      ['General', [['Name', t.name], ['Owner', owner(n)], ['Database', 'default'], ['Comment', t.description || tableDoc(t.name)]]],
+      ['Definition', [['Columns', fmt.num((t.columns || []).length)], ...(events ? [['Attribute keys', `${inScope(true)}${t.attribute_keys_truncated ? ' (truncated at 500)' : ''}`], ['Resource attribute keys', inScope(false)], ['Ordering key', 'event_time']] : []), ['System table?', isSystem(t.name)], ['Permission', t.requires], ['Enabled?', t.enabled !== false]]],
       ['Storage', [['Rows (counted)', countedRows(n)], ['Retention', isSystem(t.name) ? undefined : retentionText(servers.data(n.server).retention)]]],
     ],
   });
@@ -234,7 +236,7 @@ const COLLECTIONS = {
     columns: [{ key: 'name', label: 'Database' }, { key: 'owner', label: 'Owner' }, { key: 'comment', label: 'Comment', width: 300 }],
   }),
   tables: n => gridPage({
-    label: 'Tables', groups: [dropButtons('The tables of StrataDB are fixed; they cannot be dropped.')], rows: (n.data || []).map(t => ({ ...t, owner: owner(n) || '', count: (t.columns || []).length, keys: (t.attribute_keys || []).length, comment: tableDoc(t.name) })),
+    label: 'Tables', groups: [dropButtons('The tables of StrataDB are fixed; they cannot be dropped.')], rows: (n.data || []).map(t => ({ ...t, owner: owner(n) || '', count: (t.columns || []).length, keys: (t.attribute_keys || []).length, comment: t.description || tableDoc(t.name) })),
     columns: [
       { key: 'name', label: 'Name' }, { key: 'owner', label: 'Owner' }, { key: 'enabled', label: 'Enabled?', render: t => (t.enabled === false ? 'No' : 'Yes') },
       { key: 'count', label: 'Columns' }, { key: 'keys', label: 'Attribute keys', render: keyCount }, { key: 'comment', label: 'Comment', width: 240 },

@@ -318,6 +318,25 @@ impl Keyring {
         *self = next;
         Ok(id)
     }
+
+    /// Forget the DEKs `ids`: whatever is still sealed with them can never be
+    /// read again, so the caller has checked that nothing is. The active DEK
+    /// always stays. Atomic.
+    pub fn remove_deks(&mut self, dir: &Path, ids: &[u32]) -> Result<()> {
+        if ids.contains(&self.file.active) {
+            return Err(Error::internal("the active data key cannot be removed"));
+        }
+        let mut next = Self {
+            kek: self.kek.clone(),
+            file: self.file.clone(),
+            deks: self.deks.clone(),
+        };
+        next.file.deks.retain(|d| !ids.contains(&d.id));
+        next.deks.retain(|id, _| !ids.contains(id));
+        next.persist(dir)?;
+        *self = next;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -367,6 +386,23 @@ mod tests {
         assert_eq!(k2.active().0, 2);
         assert_eq!(k2.dek(1, "t").unwrap().bytes(), first.bytes());
         assert!(k2.dek(9, "t").is_err());
+    }
+
+    #[test]
+    fn removed_data_keys_are_gone_and_their_ids_are_not_used_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut k = Keyring::create(d.path(), &prov(1)).unwrap();
+        k.rotate_dek(d.path()).unwrap();
+        k.rotate_dek(d.path()).unwrap();
+        assert!(k.remove_deks(d.path(), &[1, 3]).is_err(), "3 is active");
+        assert_eq!(k.dek_ids(), [1, 2, 3]);
+        let active = k.active().1.clone();
+        k.remove_deks(d.path(), &[1, 2]).unwrap();
+        let mut back = Keyring::load(d.path(), &prov(1)).unwrap().unwrap();
+        assert_eq!((back.dek_ids(), back.active().0), (vec![3], 3));
+        assert_eq!(back.active().1.bytes(), active.bytes());
+        assert!(back.dek(1, "t").is_err());
+        assert_eq!(back.rotate_dek(d.path()).unwrap(), 4);
     }
 
     #[test]

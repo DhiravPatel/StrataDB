@@ -135,7 +135,7 @@ function openWatcher(p) {
   const dlg = openDialog({
     title: `Process Watcher - ${p.title}`, modal: false, width: 700, height: 400,
     body: h('div', { class: 'watcher' },
-      h('div', {}, p.text), h('div', {}, 'Running command:'), h('pre', { class: 'watcher-command', tabindex: 0 }, p.command),
+      h('div', {}, p.text), h('div', {}, 'Running command:'), h('pre', { class: 'watcher-command', tabindex: 0, role: 'group', 'aria-label': 'Running command' }, p.command),
       h('div', { class: 'watcher-row' }, icon('retention', { size: 24 }), h('span', { class: 'grow' }, `Start time: ${new Date(p.startedAt)}`), end),
       lines, h('div', { class: 'watcher-row' }, status, time)),
     onClosed() { off(); clearInterval(timer); watchers.delete(p.id); },

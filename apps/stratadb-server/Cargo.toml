@@ -45,6 +45,8 @@ http-body = "1"
 bytes = "1"
 
 [dev-dependencies]
+# Crash and power-loss tests of the audit log.
+stratadb-common = { workspace = true, features = ["failpoints", "simfs"] }
 tempfile.workspace = true
 proptest.workspace = true
 tokio = { version = "1", features = ["io-util"] }

@@ -1,6 +1,134 @@
 # Changelog
 
 ## Unreleased (0.0.1)
+### 2026-12-27: more of StrataQL, limits per client, bounded background work
+**Read before upgrading** (behaviour that changes)
+- **`GROUP BY 1` groups by the first select item,** no longer by the constant 1, so
+  `SELECT count(*) FROM logs GROUP BY 1` is now an error. `GROUP BY (1)` keeps the
+  old meaning. `DISTINCT`, `HAVING` and `BETWEEN` are reserved words: as aliases
+  they need quotes in `GROUP BY` and `HAVING`. The texts of syntax errors changed,
+  `syntax error at offset N` did not (ADR-0074).
+- **One client address gets at most a quarter of `max_connections`** (2500 by
+  default); further connections are closed without an answer. Raise `[limits]
+  max_connections_per_client` for a fleet behind one NAT address, and list reverse
+  proxies in `[security] trusted_proxies`. Loopback is exempt (ADR-0068).
+- **Failed logins get `429` from the 11th in a second** of one client on. Before,
+  it was the 51st of all clients together.
+- **Audit records of failed logins and denials contain the client's address,** which
+  is personal data in some jurisdictions.
+- **The audit log rotates** at 64 MiB. All files are kept unless you set a limit. Do
+  not use logrotate on it. After a rotation an older version reports the chain as
+  broken. `audit-verify` exits with 3, no longer 1, for an altered log (ADR-0069).
+- **Ingest answers:** a request that needs more memory than the ingest region gets
+  `413`, no longer a `429` that is not retryable. A slow OTLP body gets `503`, no
+  longer `408`. With a small region, large requests that used to pass can wait or be
+  refused (ADR-0073, docs/api/ingestion.md).
+- **A backup directory inside the data directory is refused,** over HTTP too. Move it
+  first; `strata doctor --config` warns about one (ADR-0070).
+- **`LIKE` between two constants** is refused when the product of their lengths is
+  over 1,048,576 bytes. `LIKE` on columns is not affected.
+- **Rust API:** `Engine::enforce_retention` returns `Ok` with `failed` and
+  `first_error` where it returned `Err`.
+
+**Added**
+- **StrataQL (ADR-0074):** `GROUP BY` by alias or position, `HAVING`, `SELECT
+  DISTINCT`, `[NOT] BETWEEN`, and error messages with line, column, what was expected
+  and a suggestion.
+- **`count(DISTINCT x)`,** exact, within the memory limit of the query (ADR-0064), and
+  **`approx_top_k(x, k)`,** the most frequent values with count and error, exact up to
+  1024 different values per group, or 4k if that is more (ADR-0065).
+- **Queries over their memory limit can continue on disk** (`GROUP BY` and `ORDER BY`;
+  ADR-0066). **Off by default,** because its speed has not been measured: set `[limits]
+  spill_max_bytes_per_query`. Results are those of the query in memory.
+- **System tables (ADR-0067):** `system.build_info`, `system.parts`, `system.columns`,
+  and with `cluster.read` also `system.snapshots`, `system.workload_stats` and
+  `system.metrics`. The first three also work in `strata query` and `strata shell`.
+- **Time limits as settings** (`[limits] head_timeout_ms`, `keep_alive_timeout_ms`,
+  `body_timeout_ms`, `write_stall_timeout_ms`) and metrics `strata_net_*`,
+  `strata_auth_failures_total`, `strata_tls_reloads_total` (ADR-0068).
+- **A new TLS certificate is loaded without a restart,** within 10 s or on SIGHUP. A
+  broken one leaves the old one in use. With TLS, SIGHUP no longer ends the server.
+- **`strata keys rewrite`** moves every file to the newest data key and can remove
+  older keys that nothing needs. `keys status` shows files and bytes per key.
+  `strata backup verify --without-key` (ADR-0070).
+- **`strata-server audit-show`** and the `[audit]` settings (ADR-0069).
+- **`[storage]`** `idempotency_window_s`, `idempotency_max_keys`,
+  `merge_max_read_bytes_per_sec` and `merge_max_cpu_percent` (the last two are off by
+  default), with metrics for postponed, split and paused background work.
+- **`rows_materialized`,** the counts of the new aggregates and those of spilling in
+  the query stats and in `system.query_log`.
+- **StrataStudio:** tests of the interface in a headless browser, and a systemd unit,
+  an image and a compose service, which have not been run yet (ADR-0075).
+- `strata-bench startup` measures how long a database takes to open.
+
+**Changed**
+- **Queries need fewer CPU instructions,** with the same results: filters, group keys
+  and aggregates run over chunks of rows. Instructions per row on 100,000 generated
+  rows in segments, `f817f26` against the merged query changes: count over a time
+  range −71.1%, `GROUP BY severity` −57.9%, average of an attribute −54.5%. Clock times
+  were not judged (updates in ADRs 0037, 0038, 0052 and 0063).
+- **A start after a clean shutdown** skips the fsyncs that only a killed process makes
+  necessary. Segments and WAL records are opened by several threads, and a shutdown
+  can retire a large flushed WAL file (ADR-0072).
+- **Retention and compaction work in bounded steps** and pause for flushes. `POST
+  /admin/compaction` reports `paused`. `strata retention enforce` exits with an error
+  when a segment could not be rewritten. The memory of index builders counts in the
+  background region (ADR-0071).
+- **Token and permission are checked before the body is read,** and the token again
+  afterwards. A refusal of an unread body comes with `Connection: close`.
+- `Retry-After` of the event rate quota is the real wait.
+- `strata` remembers `--import-id` batches for 7 days and up to 5,000,000 keys.
+- **Plan cache:** queries that differ only in white space, comments or the case of
+  keywords share a plan. A repeated `ORDER BY` key is ignored; a cursor issued before
+  the upgrade for such a query is refused once (ADR-0040).
+- `GET /api/v1/schema` lists all tables, with `description` and `requires`.
+- **Parquet import** maps JSON columns without `serde_json::Value`: 64,600 to 30,700
+  instructions per row, 57,400 with `--import-id`.
+- CI: actions v7, a job for the studio's interface, and tests of group commit and of
+  the load generator that do not depend on the speed of the machine.
+
+**Fixed**
+- **Power loss after a killed process** could take a whole data directory, backup or
+  restored database, because nobody had made its name durable. Opening, backup and
+  restore do that first now; so do the audit log and the token file.
+- **Retention could be stuck for good:** a backlog larger than the background memory
+  region, or one damaged segment, stopped it for that tenant and all after it. Expired
+  segments are now dropped without being read. A merge group larger than the region
+  was postponed forever; it is made smaller.
+- **A busy tenant could push out the idempotency keys of others,** whose retries were
+  then stored twice. Every tenant keeps a fair share.
+- **A crash in the middle of an audit record** blocked the start and all admin actions
+  until somebody repaired the file. The torn end is moved aside and recorded.
+- **`keys rotate-dek` and `keys status`** cover the query log, and an interrupted
+  rotation is finished by running it again. Until then the server does not start.
+- **Backups:** a destination that is a link, ends in `/.` or lies in what is copied is
+  refused before copying. A failed run removes its `<name>.tmp`, and one that is not
+  an unfinished backup is no longer deleted.
+- **A hit in the result cache** says which values are estimates; it said 0, which means
+  exact.
+- **Estimates and q-errors** of queries answered from metadata or caches, and of
+  `EXPLAIN`.
+- **Slow but steady readers** of a response could be taken for stalled ones. Seen in a
+  test with a short limit, not with the default one.
+- A page cursor made by hand could overflow the count of returned rows (a panic only in
+  builds with overflow checks; found by libFuzzer in CI).
+- A data directory is unlocked as soon as its engine closes, even while the process
+  starts another program.
+- **StrataStudio:** the Errors line of the dashboard counts invalid queries and
+  timeouts, and cancelled queries have their own. Menus act on the server selected in
+  the tree. Enter saves dialogs. Rows stay visible at a zoom of 200 %.
+
+**Security**
+- **Small ingest requests could take far more memory than the server was given.** Body
+  and events are reserved in the ingest region before they are allocated (ADR-0073).
+- **One address could hold every connection or TLS handshake,** and one client's failed
+  logins changed what others were answered (ADR-0068).
+- **Planning took quadratic time** for queries with thousands of conditions, outputs or
+  sort keys, before admission and without a time limit.
+- **`audit-verify` accepted** repeated keys, extra fields and spaces that the hash does
+  not cover. A line must now be byte for byte what was written.
+- Errors of `POST /admin/backup` no longer show paths of the server.
+
 ### 2026-12-26: correctness, security and execution
 **Fixed**
 - **Acknowledged writes could be lost on a crash of an encrypted database.** When

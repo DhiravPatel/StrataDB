@@ -13,10 +13,20 @@ max_body_bytes = 8388608
 max_concurrent_ingest = 32
 max_concurrent_queries = 16
 max_query_timeout_ms = 60000
+# max_connections_per_client = 2500          # default: a quarter of max_connections
+# spill_max_bytes_per_query = 10737418240    # let large GROUP BY and ORDER BY continue on disk (default: 0, off)
+# spill_max_bytes_total = 42949672960        # all queries together (default: 4 x the above)
 
 [storage]
 disk_reserve_bytes = 1073741824
 default_retention_days = 30
+
+# [security]
+# trusted_proxies = ["10.0.0.5"]             # their X-Forwarded-For is believed
+
+# [audit]
+# rotate_bytes = 67108864                    # start a new audit file at this size
+# keep_days = 365                            # default: keep finished files forever
 
 [backup]
 dir = "/var/backups/stratadb"

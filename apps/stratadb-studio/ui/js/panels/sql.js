@@ -9,6 +9,7 @@
 
 import { h, replace } from '../dom.js';
 import { highlight } from '../sql.js';
+import { hasEvents } from '../schema.js';
 import { fmt, IS_MAC } from '../util.js';
 import { openMenu } from '../ui/menu.js';
 import { copyText } from '../ui/toast.js';
@@ -29,13 +30,16 @@ export function keyExpression(data) {
 }
 
 export function selectFor(n) {
+  // The columns of system tables without event_time have names of their own.
+  const latest = columns => (hasEvents({ columns }) ? '\nORDER BY event_time DESC' : '');
   switch (n && n.kind) {
-    case 'table': return `SELECT *\nFROM ${n.table}\nORDER BY event_time DESC\nLIMIT 100;`;
-    case 'columns': return `SELECT ${n.data.map(c => c.name).join(',\n       ')}\nFROM ${n.table}\nORDER BY event_time DESC\nLIMIT 100;`;
+    case 'table': return `SELECT *\nFROM ${n.table}${latest(n.data.columns)}\nLIMIT 100;`;
+    case 'columns': return `SELECT ${n.data.map(c => c.name).join(',\n       ')}\nFROM ${n.table}${latest(n.data)}\nLIMIT 100;`;
     case 'attributes': return `SELECT event_time, ${n.data.scope}\nFROM ${n.table}\nORDER BY event_time DESC\nLIMIT 100;`;
     case 'column': return n.data.type === 'map'
       ? `SELECT event_time, ${n.data.name}\nFROM ${n.table}\nORDER BY event_time DESC\nLIMIT 100;`
-      : `SELECT ${n.data.name}, count(*) AS rows\nFROM ${n.table}\nGROUP BY ${n.data.name}\nORDER BY rows DESC\nLIMIT 100;`;
+      // By position: system.parts has a column named rows, which a name would mean.
+      : `SELECT ${n.data.name}, count(*) AS rows\nFROM ${n.table}\nGROUP BY ${n.data.name}\nORDER BY 2 DESC\nLIMIT 100;`;
     case 'attribute': {
       const e = keyExpression(n.data);
       return `SELECT ${e} AS value, count(*) AS rows\nFROM ${n.table}\nWHERE ${e} IS NOT MISSING\nGROUP BY ${e}\nORDER BY rows DESC\nLIMIT 100;`;

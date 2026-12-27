@@ -33,4 +33,7 @@ the PEM.
 Each conformance suite checks the same scenarios against a real server:
 partial-batch receipts, duplicate detection on retry with the same key, the
 gzip path, query results, a non-retryable `invalid_input`, `401` for a bad
-token, and bounded retries.
+token, and bounded retries. The `refused` tests (`cargo test -p stratadb-client --test
+refused`, and `cargo test -p stratadb-server --test clients` for Python and Go) check
+that a bad token with a large batch surfaces as `401` after one attempt, and that a
+connection closed by the server's limit per client is retried.

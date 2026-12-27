@@ -99,6 +99,30 @@ alternating, 9 rounds):
 - **Not affected:** `min/max(event_time)` is answered from segment
   metadata (0.01 ms) either way.
 
+## Update 2026-12-27: loops per argument source
+`exec/fold.rs` picks the loop of an aggregate once per chunk, by where the
+argument comes from, instead of matching on it for every row.
+- **`count(x)`** tests the dictionary code, the span or the value directly.
+- **`sum`, `avg`, `min`, `max`** of a number update the state without going
+  through `update_ref` when that takes only arithmetic
+  (`AggState::fold_number`). Every other case (a type's first value, NaN, other
+  types) still goes to `update_ref`, which stays the only definition.
+- **`min` and `max` of strings** compare with the current value first and copy
+  only a better one.
+- **`min`, `max` and `approx_count_distinct`** of a dictionary column remember
+  the last 256 (group, code) pairs and skip repeats: folding the same value in
+  again changes nothing.
+- **`approx_quantile`** counts a value whose bin exists without the checks for
+  growth and folding.
+
+The property test `shortcuts_equal_the_definition` compares states bit for bit;
+`query/tests/chunk_loops.rs` compares random queries with the reference path.
+
+Measured as in ADR-0037's update of this date, instructions per row on segments:
+`avg` + `max` + `count` by service 597 to 273, `min(service)` +
+`max(trace_id)` by severity 506 to 158, `approx_count_distinct(service)` 243 to
+76, `approx_quantile` 517 to 372.
+
 ## Alternatives rejected
 - **A typed numeric column per attribute (f64/i64 arrays):** shredded
   attributes are `Datum` vectors with mixed types per key, and sum keeps

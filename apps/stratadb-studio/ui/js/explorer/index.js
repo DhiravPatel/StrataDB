@@ -1,5 +1,6 @@
 // Object Explorer: the panel, its toolbar and the Object menu.
 
+import { hasEvents, whyClosed } from '../schema.js';
 import { commands } from '../shell/commands.js';
 import { on } from '../shell/events.js';
 import { servers } from '../shell/servers.js';
@@ -23,7 +24,7 @@ function needs(kinds, text) {
 
 function readable(ctx) {
   if (!ctx.node || ctx.node.kind !== 'table') return 'Select a table in the Object Explorer first.';
-  return ctx.node.data.enabled !== false || 'This table is disabled on the server.';
+  return ctx.node.data.enabled !== false || whyClosed(ctx.node.data);
 }
 
 /** Connect or Disconnect: the Object menu always shows both. */
@@ -76,7 +77,7 @@ function registerViewData() {
   commands.register(
     view('all', 'All Rows', 70, { shortcut: 'Alt+Shift+V', scope: 'explorer', toolbar: { in: 'explorer', order: 20 } }),
     view('first', 'First 100 Rows', 71),
-    view('last', 'Last 100 Rows', 72),
+    view('last', 'Last 100 Rows', 72, { enabled: ctx => { const ok = readable(ctx); return ok !== true || hasEvents(ctx.node.data) || 'The rows of this table have no order in time.'; } }),
     view('filtered', 'Filtered Rows...', 73, { icon: 'view-filtered', toolbar: { in: 'explorer', order: 30 }, run: ctx => openDataFilter(ctx.node) }),
   );
 }

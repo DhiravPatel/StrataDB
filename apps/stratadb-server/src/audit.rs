@@ -1,12 +1,15 @@
-//! Tamper-evident audit log (spec §18.7, ticket H-004).
+//! Tamper-evident audit log (spec §18.7, ticket H-004, ADR-0022, ADR-0069).
 //!
-//! File: `<data_dir>/audit/audit.log` (0600), one JSON object per line:
-//! `{"hash": "<sha256 hex>", "record": {...}}` where `record.prev` is the
-//! previous line's hash (`"genesis"` for the first) and `hash =
-//! SHA-256(serialized record)`. Editing, reordering, or deleting a line
-//! breaks the chain, which [`verify`] detects. This is tamper-*evident*, not
-//! tamper-proof: an attacker with write access could rewrite the whole file;
-//! ship the log to a separate system for stronger guarantees.
+//! Files (0600) in `<data_dir>/audit`: `audit.log`, which is written to, and
+//! the finished `audit-<first seq>.log` files a rotation leaves. One JSON
+//! object per line: `{"hash": "<sha256 hex>", "record": {...}}` where
+//! `record.prev` is the previous line's hash (`"genesis"` for the first) and
+//! `hash = SHA-256(serialized record)`; the chain runs on from file to file
+//! (docs/storage-format/audit-log-v2.md). Editing, reordering, or deleting a
+//! line or a file breaks the chain, which [`verify`] detects. This is
+//! tamper-*evident*, not tamper-proof: an attacker with write access could
+//! rewrite the whole log; ship it to a separate system for stronger
+//! guarantees.
 //!
 //! Records never contain secrets (tokens) or log payloads. Appends from
 //! several processes (server + token CLI) are serialized with an exclusive
@@ -15,21 +18,23 @@
 //! The server writes through an [`Auditor`], which keeps the fsync off the
 //! async threads and bounds what unauthenticated clients can make it write.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+mod active;
+mod chain;
+mod files;
+mod read;
+mod scan;
+
+use std::collections::{btree_map, BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use stratadb_common::{fsutil, time, Error, IoResultExt, Result};
+use stratadb_common::{fsutil, time, Result};
 
+pub use self::active::Rotation;
+pub use self::read::{check, show, verify, Filter, Summary};
 use crate::blocking::BlockingPool;
-
-const GENESIS: &str = "genesis";
 
 /// One record before it gets its place in the chain.
 #[derive(Debug, Clone)]
@@ -38,6 +43,8 @@ pub struct Entry {
     event: String,
     /// `(token_id, tenant)` of the caller.
     actor: Option<(String, String)>,
+    /// The client a failed login is counted for ([`Counter::clients`]).
+    client: Option<String>,
     details: Value,
 }
 
@@ -48,55 +55,63 @@ impl Entry {
             at_ns: time::now_unix_nanos(),
             event: event.to_owned(),
             actor: actor.map(|(id, tenant)| (id.to_owned(), tenant.to_owned())),
+            client: None,
             details,
         }
     }
+
+    /// Name the client that a summary counts this event for.
+    pub fn counted_for(mut self, client: Option<String>) -> Self {
+        self.client = client;
+        self
+    }
 }
+
+/// Rotated files are checked against the limits after each rotation, and with
+/// the first record after this long.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug)]
 pub struct AuditLog {
     path: PathBuf,
+    /// `None`: only append.
+    rotation: Option<Rotation>,
+    state: Mutex<LogState>,
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn hash_record(record: &Value) -> Result<String> {
-    let bytes = serde_json::to_vec(record).map_err(|e| Error::internal(e.to_string()))?;
-    Ok(hex(&Sha256::digest(&bytes)))
-}
-
-/// Read the last line of `f` (records are small; scan back at most 1 MiB).
-fn last_line(f: &mut File) -> Result<Option<String>> {
-    let len = f.metadata().ctx(|| "stat audit log".to_owned())?.len();
-    if len == 0 {
-        return Ok(None);
-    }
-    let start = len.saturating_sub(1 << 20);
-    f.seek(SeekFrom::Start(start))
-        .ctx(|| "seek audit log".to_owned())?;
-    let mut buf = String::new();
-    f.read_to_string(&mut buf)
-        .ctx(|| "read audit log".to_owned())?;
-    Ok(buf
-        .trim_end_matches('\n')
-        .rsplit('\n')
-        .next()
-        .map(str::to_owned))
+#[derive(Debug, Default)]
+struct LogState {
+    /// Hash of the last record written here.
+    last_hash: Option<String>,
+    /// When the rotated files were last checked.
+    pruned: Option<Instant>,
 }
 
 impl AuditLog {
+    /// The file written to.
     pub fn path_for(data_dir: &Path) -> PathBuf {
         data_dir.join("audit").join("audit.log")
     }
 
+    /// A log that is only appended to, whatever its size.
     pub fn open(data_dir: &Path) -> Result<Self> {
         let path = Self::path_for(data_dir);
-        if let Some(p) = path.parent() {
-            fsutil::create_dir_durable(p)?;
+        // Until there is a log, the directories may be what a process left that
+        // was killed between creating and fsyncing them.
+        if let (false, Some(p)) = (path.exists(), path.parent()) {
+            fsutil::adopt_dir_durable(p)?;
         }
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            rotation: None,
+            state: Mutex::default(),
+        })
+    }
+
+    /// Also rotate the log and remove old files, before a record is written.
+    pub fn with_rotation(mut self, r: Rotation) -> Self {
+        self.rotation = Some(r);
+        self
     }
 
     /// Append a record and fsync it. `details` must not contain secrets.
@@ -106,67 +121,44 @@ impl AuditLog {
 
     /// Append records in order with one fsync.
     fn append(&self, entries: &[Entry]) -> Result<()> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .mode(fsutil::FILE_MODE)
-            .open(&self.path)
-            .ctx(|| format!("opening {}", self.path.display()))?;
-        f.lock().ctx(|| "locking audit log".to_owned())?;
-        let (mut prev, mut seq) = match last_line(&mut f)? {
-            None => (GENESIS.to_owned(), 0u64),
-            Some(line) => {
-                let v: Value = serde_json::from_str(&line).map_err(|e| {
-                    Error::corruption(
-                        self.path.display().to_string(),
-                        format!("last audit line: {e}"),
-                    )
-                })?;
-                let h = v["hash"].as_str().unwrap_or_default().to_owned();
-                (h, v["record"]["seq"].as_u64().unwrap_or(0) + 1)
-            }
-        };
-        let mut bytes = Vec::new();
-        for e in entries {
-            let record = json!({
-                "seq": seq,
-                "ts": time::format_rfc3339(e.at_ns),
-                "event": e.event,
-                "token_id": e.actor.as_ref().map(|a| &a.0),
-                "tenant": e.actor.as_ref().map(|a| &a.1),
-                "details": e.details,
-                "prev": prev,
-            });
-            let hash = hash_record(&record)?;
-            let line = json!({"hash": hash, "record": record});
-            serde_json::to_writer(&mut bytes, &line).map_err(|e| Error::internal(e.to_string()))?;
-            bytes.push(b'\n');
-            (prev, seq) = (hash, seq + 1);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut log = active::Active::open(&self.path, state.last_hash.as_deref())?;
+        if let Some(r) = &self.rotation {
+            log = self.maintain(log, r, &mut state)?;
         }
-        append_or_undo(&mut f, &bytes, File::sync_data)
+        log.write(entries)?;
+        state.last_hash = Some(log.last_hash().to_owned());
+        Ok(())
     }
-}
 
-/// Append `bytes` and `sync`. On failure the file gets its old length back:
-/// half a line would block every later record, and a retry would repeat the
-/// lines already in the file.
-fn append_or_undo(
-    f: &mut File,
-    bytes: &[u8],
-    sync: impl FnOnce(&File) -> std::io::Result<()>,
-) -> Result<()> {
-    let len = f.metadata().ctx(|| "stat audit log".to_owned())?.len();
-    let written = f
-        .write_all(bytes)
-        .ctx(|| "appending audit record".to_owned())
-        .and_then(|()| sync(f).ctx(|| "fsyncing audit log".to_owned()));
-    if written.is_err() {
-        if let Err(e) = f.set_len(len) {
-            tracing::error!(component = "audit", error = %e, "a failed append could not be undone");
+    /// Rotate and remove old files if due. A failure is reported and tried
+    /// again with the next record; it does not keep this one from being
+    /// written.
+    fn maintain(
+        &self,
+        mut log: active::Active,
+        r: &Rotation,
+        state: &mut LogState,
+    ) -> Result<active::Active> {
+        let now = time::now_unix_nanos();
+        let rotate = log.is_due(r, now)?;
+        if rotate {
+            if let Err(e) = log.rotate() {
+                tracing::error!(component = "audit", error = %e, "the audit log could not be rotated");
+            }
+            // Whatever `audit.log` is now, maybe written to by others.
+            log = active::Active::open(&self.path, None)?;
         }
+        if rotate || state.pruned.is_none_or(|t| t.elapsed() >= PRUNE_INTERVAL) {
+            state.pruned = Some(Instant::now());
+            if let Err(e) = log.prune(r, now) {
+                tracing::error!(component = "audit", error = %e, "old audit files could not be removed");
+                drop(log);
+                log = active::Active::open(&self.path, None)?;
+            }
+        }
+        Ok(log)
     }
-    written
 }
 
 /// Security events held while earlier ones are being written. At the limit,
@@ -175,21 +167,29 @@ const MAX_PENDING: usize = 1024;
 /// Distinct (event, token, permission) counters; beyond that, events are
 /// counted per event name only.
 const MAX_COUNTERS: usize = 1024;
+/// Clients counted one by one within one counter; further ones only add to
+/// its total.
+const MAX_CLIENTS: usize = 1024;
+/// Clients named in one summary record, those with the most events first.
+const CLIENTS_LISTED: usize = 32;
 /// Events over the limit are counted this long before the count is written.
 const SUMMARY_WINDOW: Duration = Duration::from_secs(1);
 /// Pause after a failed write.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// Event name, caller, and the permission a known caller lacked. Failed
-/// logins have no caller, so they share one counter.
+/// logins have no caller, so they share one counter, which tells their
+/// clients apart: one record per second, however many clients there are.
 type CounterKey = (String, Option<(String, String)>, Option<String>);
 
 /// Events that did not get a record of their own.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Counter {
     count: u64,
     from_ns: i64,
     to_ns: i64,
+    /// Part of `count` by client, at most [`MAX_CLIENTS`].
+    clients: BTreeMap<String, u64>,
 }
 
 impl Counter {
@@ -202,10 +202,22 @@ impl Counter {
         if let Some(p) = permission {
             details["permission"] = json!(p);
         }
+        if !self.clients.is_empty() {
+            let mut clients: Vec<_> = self.clients.iter().collect();
+            clients.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            clients.truncate(CLIENTS_LISTED);
+            let listed: u64 = clients.iter().map(|c| c.1).sum();
+            details["clients"] = clients
+                .iter()
+                .map(|(client, n)| json!({"client": client, "count": n}))
+                .collect();
+            details["other_clients_count"] = json!(self.count - listed);
+        }
         Entry {
             at_ns: time::now_unix_nanos(),
             event: format!("{event}_suppressed"),
             actor: actor.clone(),
+            client: None,
             details,
         }
     }
@@ -231,6 +243,7 @@ impl Pending {
             count: 1,
             from_ns: e.at_ns,
             to_ns: e.at_ns,
+            clients: e.client.into_iter().map(|c| (c, 1)).collect(),
         };
         self.count((e.event, e.actor, permission), c);
     }
@@ -239,14 +252,22 @@ impl Pending {
         if self.counters.len() >= MAX_COUNTERS && !self.counters.contains_key(&key) {
             key = (key.0, None, None);
         }
-        self.counters
-            .entry(key)
-            .and_modify(|s| {
+        match self.counters.entry(key) {
+            btree_map::Entry::Vacant(e) => {
+                e.insert(c);
+            }
+            btree_map::Entry::Occupied(mut e) => {
+                let s = e.get_mut();
                 s.count += c.count;
                 s.from_ns = s.from_ns.min(c.from_ns);
                 s.to_ns = s.to_ns.max(c.to_ns);
-            })
-            .or_insert(c);
+                for (client, n) in c.clients {
+                    if s.clients.len() < MAX_CLIENTS || s.clients.contains_key(&client) {
+                        *s.clients.entry(client).or_insert(0) += n;
+                    }
+                }
+            }
+        }
         self.set_due();
     }
 
@@ -377,37 +398,6 @@ impl Auditor {
     }
 }
 
-/// Verify the hash chain; returns the number of records.
-pub fn verify(data_dir: &Path) -> Result<u64> {
-    let path = AuditLog::path_for(data_dir);
-    let loc = path.display().to_string();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(Error::io(format!("reading {loc}"), e)),
-    };
-    let mut prev = GENESIS.to_owned();
-    let mut n = 0u64;
-    for (i, line) in text.lines().enumerate() {
-        let bad = |why: &str| Error::corruption(&loc, format!("audit line {}: {why}", i + 1));
-        let v: Value = serde_json::from_str(line).map_err(|_| bad("not JSON"))?;
-        let rec = &v["record"];
-        if rec["prev"].as_str() != Some(prev.as_str()) {
-            return Err(bad("chain broken (previous record missing or altered)"));
-        }
-        if rec["seq"].as_u64() != Some(n) {
-            return Err(bad("sequence gap"));
-        }
-        let h = hash_record(rec)?;
-        if v["hash"].as_str() != Some(h.as_str()) {
-            return Err(bad("record hash mismatch (record altered)"));
-        }
-        prev = h;
-        n += 1;
-    }
-    Ok(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,10 +444,13 @@ mod tests {
         let path = AuditLog::path_for(dir.path());
         let before = std::fs::read(&path).unwrap();
         for _ in 0..3 {
-            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-            let failed = append_or_undo(&mut f, b"{\"hash\": \"half a li", |f| {
-                assert!(f.metadata()?.len() > before.len() as u64);
-                Err(std::io::Error::other("injected failure"))
+            let f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            let failed = active::append_or_undo(&f, &path, b"{\"hash\": \"half a li", |f| {
+                assert!(f.metadata().unwrap().len() > before.len() as u64);
+                Err(stratadb_common::Error::internal("injected failure"))
             });
             assert!(failed.is_err());
             assert_eq!(std::fs::read(&path).unwrap(), before);

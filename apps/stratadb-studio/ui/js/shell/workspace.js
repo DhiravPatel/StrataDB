@@ -56,7 +56,11 @@ function layoutOf(space) {
 
 /** What stands at the right end of a tab strip. */
 function stripExtra(stack) {
-  if (stack.group === 'side') return createToolbar({ label: 'Object Explorer', small: true, groups: [commands.toolbar('explorer')] }).el;
+  if (stack.group === 'side') {
+    const bar = createToolbar({ label: 'Object Explorer', small: true, groups: [commands.toolbar('explorer')] }).el;
+    bar.dataset.scope = 'explorer'; // its buttons act on the selected object, whatever tab is active
+    return bar;
+  }
   const kebab = iconButton({ icon: 'kebab', label: 'Panels', size: 'small', ghost: true, onClick: () => openMenu(stack.menu, { anchor: kebab }) });
   return kebab;
 }

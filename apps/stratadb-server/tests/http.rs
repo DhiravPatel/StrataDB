@@ -732,6 +732,24 @@ async fn admin_endpoints_require_privileges_and_are_safe() {
     )
     .await;
     assert_eq!(st, 409);
+    // Nor can a link there send a backup elsewhere.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), root.path().join("nightly-2")).unwrap();
+    let (st, b) = req(
+        &s,
+        "POST",
+        "/api/v1/admin/backup",
+        Some(&s.admin),
+        "application/json",
+        r#"{"name":"nightly-2"}"#,
+    )
+    .await;
+    assert_eq!(st, 400, "{b}");
+    assert!(b.contains("symbolic link"), "{b}");
+    assert!(b.contains("<backup directory>/nightly-2"), "{b}");
+    assert!(!b.contains(root.path().to_str().unwrap()), "{b}");
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    assert!(!root.path().join("nightly-2.tmp").exists());
 }
 
 fn rand_suffix() -> u64 {

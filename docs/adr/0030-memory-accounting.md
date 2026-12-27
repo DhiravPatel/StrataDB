@@ -91,8 +91,10 @@ error, and resident memory must be compared with tracked memory.
   used and released with their segment. They cannot be evicted yet, so the
   cache share is a reported target, not a limit.
 - **Background:** compaction, retention and upgrade rewrites reserve their
-  input rows before reading them. Compaction is postponed when the region is
-  full (`CompactionReport::deferred_for_memory`).
+  input rows before reading them, and since ADR-0071 their index builders.
+  Compaction is postponed when the region is full
+  (`CompactionReport::deferred_for_memory`). The index builders of a flush are
+  force-tracked here.
 - **Query log engine:** accounted as `query_log` children of the same
   regions.
 
@@ -126,7 +128,8 @@ error, and resident memory must be compared with tracked memory.
   - accounting for the control region;
   - allocator-exact accounting: sizes are estimates, and the untracked gap is
     measured to keep them honest;
-  - reserving segment-encoding buffers during flush;
+  - reserving segment-encoding buffers during flush (index builders are
+    tracked, ADR-0071);
   - NUMA (SYS-05-010..014).
 
 ## Alternatives rejected

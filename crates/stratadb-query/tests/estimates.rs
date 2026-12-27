@@ -477,3 +477,93 @@ fn estimates_ab() {
         println!("{c:55} q-error with {w:6.3} without {wo:8.3}  estimate {us:.0} us");
     }
 }
+
+/// With metadata aggregates on (the default), a segment or memtable window
+/// that metadata answers is not scanned, but its rows are in the count: the
+/// estimates know both.
+#[test]
+fn estimates_cover_what_metadata_answers() {
+    let d = tempfile::tempdir().unwrap();
+    let e = open(d.path(), true);
+    load(&e, 4, 600);
+    let snap = e.snapshot(&tenant());
+    let at = |n: i64| {
+        let t = stratadb_common::time::format_rfc3339(BASE + n * 1_000_000);
+        format!("TIMESTAMP '{t}'")
+    };
+    let o = QueryOptions::default();
+    let run = |sql: &str| {
+        let p = stratadb_query::parse(sql, &o).unwrap().plan().unwrap();
+        let est = p.estimate(&snap).unwrap();
+        let out = stratadb_query::execute_prepared(&snap, &p, &o).unwrap();
+        (est, out)
+    };
+    // (condition, rows left to scan)
+    let cases = [
+        (String::new(), 0),
+        (format!("WHERE event_time >= {}", at(0)), 0),
+        // Whole segments, and all of the memtable or none of it.
+        (format!("WHERE event_time >= {}", at(2 * ROWS)), 0),
+        (format!("WHERE event_time < {}", at(4 * ROWS)), 0),
+        // One segment is cut in half.
+        (
+            format!("WHERE event_time < {}", at(ROWS + ROWS / 2)),
+            ROWS as u64,
+        ),
+        // Severities are counted per segment, not per memtable window.
+        ("WHERE severity = 'WARN'".into(), 600),
+        // Nothing is left after pruning.
+        (format!("WHERE event_time < {}", at(-5)), 0),
+        (
+            format!("WHERE event_time > {} AND severity = 'WARN'", at(1 << 30)),
+            0,
+        ),
+    ];
+    for (cond, scan) in cases {
+        let sql = format!("SELECT count(*) FROM logs {cond}");
+        let (est, out) = run(&sql);
+        let s = &out.stats;
+        let scanned = execute(&snap, &sql, &opts()).unwrap();
+        assert_eq!(out.rows, scanned.rows, "{cond}");
+        assert_eq!(s.rows_matched, scanned.stats.rows_matched, "{cond}");
+        // The plan-time estimate is the rows that are scanned, exactly.
+        assert_eq!(
+            (est.rows + est.memory_rows, s.rows_scanned),
+            (scan, scan),
+            "{cond}"
+        );
+        assert_eq!(s.scan_q_error(scan), Some(1.0), "{cond}");
+        assert_eq!(est.est_cpu_ms > 0.0, scan > 0, "{cond}");
+        let (q, groups) = s.estimate_q_errors();
+        let most = if scan > 0 { 1.25 } else { 1.0 };
+        assert!(q.unwrap() <= most, "{cond}: q-error {q:?}, {s:?}");
+        assert_eq!(groups, Some(1.0), "{cond}");
+        let known = if scan > 0 { 0.9 } else { 1.0 };
+        assert!(s.est_coverage >= known, "{cond}: {}", s.est_coverage);
+        let plan = run(&format!("EXPLAIN SELECT count(*) FROM logs {cond}")).1;
+        let line = format!(
+            "Estimate: rows matched {}, groups 1",
+            s.est_rows_matched.unwrap()
+        );
+        assert!(plan.explain.unwrap().contains(&line), "{cond}: {line}");
+        // Never run: there is nothing to compare with.
+        assert_eq!(plan.stats.estimate_q_errors(), (None, None), "{cond}");
+        assert_eq!(plan.stats.scan_q_error(scan), None, "{cond}");
+    }
+    // Grouped and row queries of which every source is pruned.
+    for q in [
+        "SELECT service, count(*) FROM logs WHERE event_time < TIMESTAMP '1970-01-02T00:00:00Z' GROUP BY service",
+        "SELECT body, max(event_time) FROM logs WHERE event_time < TIMESTAMP '1970-01-02T00:00:00Z' GROUP BY body",
+        "SELECT body FROM logs WHERE event_time < TIMESTAMP '1970-01-02T00:00:00Z'",
+    ] {
+        let (est, out) = run(q);
+        assert_eq!((est.rows, est.memory_rows, est.est_cpu_ms), (0, 0, 0.0), "{q}");
+        assert_eq!(est.segments_pruned, 4, "{q}");
+        let s = &out.stats;
+        assert_eq!(s.scan_q_error(0), Some(1.0), "{q}");
+        assert_eq!(s.est_rows_matched, Some(0), "{q}");
+        let grouped = q.contains("GROUP BY");
+        assert_eq!(s.est_groups, grouped.then_some(0), "{q}");
+        assert_eq!(s.estimate_q_errors(), (Some(1.0), grouped.then_some(1.0)), "{q}");
+    }
+}

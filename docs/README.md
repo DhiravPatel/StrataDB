@@ -6,7 +6,7 @@
 | Architecture & development | [ARCHITECTURE.md](ARCHITECTURE.md) · [DEVELOPMENT.md](DEVELOPMENT.md) |
 | Decisions & proposals | [adr/](adr/README.md) · [rfcs/](rfcs/README.md) |
 | Persistent formats & durability | [storage-format/](storage-format/README.md) |
-| Query language | [query-language/grammar.md](query-language/grammar.md) · [semantics](query-language/semantics.md) |
+| Query language | [query-language/grammar.md](query-language/grammar.md) · [semantics](query-language/semantics.md) · [system tables](query-language/system-tables.md) |
 | HTTP / OTLP API | [api/http.md](api/http.md) · [api/otlp.md](api/otlp.md) · [api/openapi.json](api/openapi.json) · [ingestion](api/ingestion.md) |
 | Operations | [configuration](operations/configuration.md) · [deployment](operations/deployment.md) · [export, import & shell](operations/export-import.md) · [metrics](operations/metrics.md) · [runbooks/](runbooks/recovery.md) |
 | Security | [SECURITY.md](SECURITY.md) · [threat model](security/THREAT_MODEL.md) |

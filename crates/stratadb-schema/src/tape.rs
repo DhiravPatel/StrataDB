@@ -17,9 +17,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::rc::Rc;
 
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
+use crate::budget::{Meter, Refused};
 use crate::value::Value;
 
 #[derive(Debug, PartialEq)]
@@ -45,11 +47,46 @@ impl Node<'_> {
     }
 }
 
+/// What a node takes, with its place in a list of positions.
+const NODE: usize = std::mem::size_of::<Node<'_>>() + std::mem::size_of::<usize>();
+
 /// Values are addressed by the position of their first node.
-#[derive(Debug, Default)]
-pub(crate) struct Tape<'a>(Vec<Node<'a>>);
+#[derive(Debug)]
+pub(crate) struct Tape<'a> {
+    nodes: Vec<Node<'a>>,
+    /// Counts the nodes here, and what is made of them in the mappings.
+    pub(crate) meter: Rc<Meter<'a>>,
+}
+
+impl Default for Tape<'_> {
+    fn default() -> Self {
+        Self::new(&Rc::new(Meter::unlimited()))
+    }
+}
+
+impl Drop for Tape<'_> {
+    fn drop(&mut self) {
+        self.meter.sub(self.nodes.capacity() * NODE);
+    }
+}
 
 impl<'a> Tape<'a> {
+    pub(crate) fn new(meter: &Rc<Meter<'a>>) -> Self {
+        Self {
+            nodes: Vec::new(),
+            meter: Rc::clone(meter),
+        }
+    }
+
+    /// Room for at least `more` nodes, counted before it is allocated.
+    #[cold]
+    fn grow(&mut self, more: usize) -> Result<(), Refused> {
+        let more = more.max(self.nodes.capacity()).max(64);
+        self.meter.add(more * NODE)?;
+        self.nodes.reserve_exact(more);
+        Ok(())
+    }
+
     /// Replace the contents by the document in `json`.
     pub(crate) fn read_str(&mut self, json: &'a str) -> serde_json::Result<()> {
         self.read(&mut serde_json::Deserializer::from_str(json))
@@ -64,13 +101,25 @@ impl<'a> Tape<'a> {
         &mut self,
         de: &mut serde_json::Deserializer<R>,
     ) -> serde_json::Result<()> {
-        self.0.clear();
+        self.nodes.clear();
+        self.append_from(de)
+    }
+
+    /// Append the document in `json`.
+    pub(crate) fn append_str(&mut self, json: &'a str) -> serde_json::Result<()> {
+        self.append_from(&mut serde_json::Deserializer::from_str(json))
+    }
+
+    fn append_from<R: serde_json::de::Read<'a>>(
+        &mut self,
+        de: &mut serde_json::Deserializer<R>,
+    ) -> serde_json::Result<()> {
         Append(self).deserialize(&mut *de)?;
         de.end()
     }
 
     /// Append an already parsed value.
-    pub(crate) fn push_json(&mut self, v: &'a serde_json::Value) {
+    pub(crate) fn push_json(&mut self, v: &'a serde_json::Value) -> Result<(), Refused> {
         use serde_json::Value as J;
         match v {
             J::Null => self.push(Node::Null),
@@ -82,68 +131,90 @@ impl<'a> Tape<'a> {
             }),
             J::String(s) => self.push(Node::Str(Cow::Borrowed(s))),
             J::Array(a) => {
-                let at = self.open();
-                a.iter().for_each(|x| self.push_json(x));
+                let at = self.open()?;
+                a.iter().try_for_each(|x| self.push_json(x))?;
                 self.close_array(at);
+                Ok(())
             }
             J::Object(o) => {
-                let at = self.open();
+                let at = self.open()?;
                 for (k, x) in o {
-                    self.push(Node::Str(Cow::Borrowed(k)));
-                    self.push_json(x);
+                    self.push(Node::Str(Cow::Borrowed(k)))?;
+                    self.push_json(x)?;
                 }
                 self.close_object(at);
+                Ok(())
             }
         }
     }
 
-    pub(crate) fn push(&mut self, n: Node<'a>) {
-        self.0.push(n);
+    #[inline]
+    pub(crate) fn push(&mut self, n: Node<'a>) -> Result<(), Refused> {
+        if self.nodes.len() == self.nodes.capacity() {
+            self.grow(1)?;
+        }
+        self.nodes.push(n);
+        Ok(())
     }
 
-    pub(crate) fn push_str(&mut self, s: &'a str) {
-        self.push(Node::Str(Cow::Borrowed(s)));
+    #[inline]
+    pub(crate) fn push_str(&mut self, s: &'a str) -> Result<(), Refused> {
+        self.push(Node::Str(Cow::Borrowed(s)))
     }
 
     /// Start a container; what is pushed until `close_*` belongs to it.
-    pub(crate) fn open(&mut self) -> usize {
-        self.push(Node::Null);
-        self.0.len() - 1
+    pub(crate) fn open(&mut self) -> Result<usize, Refused> {
+        self.push(Node::Null)?;
+        Ok(self.nodes.len() - 1)
     }
 
     pub(crate) fn close_array(&mut self, at: usize) {
-        self.0[at] = Node::Array(self.0.len() - at - 1);
+        self.nodes[at] = Node::Array(self.nodes.len() - at - 1);
     }
 
     pub(crate) fn close_object(&mut self, at: usize) {
-        self.0[at] = Node::Object(self.0.len() - at - 1);
+        self.nodes[at] = Node::Object(self.nodes.len() - at - 1);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Drop all but the first `len` nodes.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.nodes.truncate(len);
     }
 
     /// Drop what was pushed since the container at `at` was opened.
     pub(crate) fn clear_open(&mut self, at: usize) {
-        self.0.truncate(at + 1);
+        self.nodes.truncate(at + 1);
     }
 
     /// Move all nodes of `other` to the end of this tape.
-    pub(crate) fn append(&mut self, other: &mut Self) {
-        self.0.append(&mut other.0);
+    pub(crate) fn append(&mut self, other: &mut Self) -> Result<(), Refused> {
+        let more = other.nodes.len();
+        if self.nodes.capacity() - self.nodes.len() < more {
+            self.grow(more)?;
+        }
+        self.nodes.append(&mut other.nodes);
+        Ok(())
     }
 
     pub(crate) fn node(&self, at: usize) -> &Node<'a> {
-        &self.0[at]
+        &self.nodes[at]
     }
 
     /// Position after the value at `at`.
     pub(crate) fn after(&self, at: usize) -> usize {
-        match self.0[at] {
+        match self.nodes[at] {
             Node::Array(n) | Node::Object(n) => at + 1 + n,
             _ => at + 1,
         }
     }
 
     /// Items of the array at `at`; nothing for any other node.
-    pub(crate) fn items(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
-        let end = match self.0[at] {
+    pub(crate) fn items(&self, at: usize) -> impl Iterator<Item = usize> + use<'_, 'a> {
+        let end = match self.nodes[at] {
             Node::Array(n) => at + 1 + n,
             _ => at + 1,
         };
@@ -159,8 +230,8 @@ impl<'a> Tape<'a> {
 
     /// Entries of the object at `at` as key and position of the value;
     /// nothing for any other node. The key is at the position before.
-    pub(crate) fn entries(&self, at: usize) -> impl Iterator<Item = (&str, usize)> + '_ {
-        let end = match self.0[at] {
+    pub(crate) fn entries(&self, at: usize) -> impl Iterator<Item = (&str, usize)> + use<'_, 'a> {
+        let end = match self.nodes[at] {
             Node::Object(n) => at + 1 + n,
             _ => at + 1,
         };
@@ -184,15 +255,57 @@ impl<'a> Tape<'a> {
     }
 
     pub(crate) fn str(&self, at: usize) -> Option<&str> {
-        match &self.0[at] {
+        match &self.nodes[at] {
             Node::Str(s) => Some(s),
             _ => None,
         }
     }
 
+    /// Append the value at `at` as `serde_json::Value` prints it: without
+    /// spaces, the keys of an object sorted, a repeated key once with its last
+    /// value.
+    pub(crate) fn write_json(&self, at: usize, out: &mut Vec<u8>) {
+        // Writing into a vector does not fail.
+        fn scalar(out: &mut Vec<u8>, v: &(impl serde::Serialize + ?Sized)) {
+            let _ = serde_json::to_writer(out, v);
+        }
+        match self.node(at) {
+            Node::Null => scalar(out, &()),
+            Node::Bool(b) => scalar(out, b),
+            Node::Int(i) => scalar(out, i),
+            Node::UInt(u) => scalar(out, u),
+            Node::Float(f) => scalar(out, f),
+            Node::Str(s) => scalar(out, &**s),
+            Node::Bytes(b) => scalar(out, b),
+            Node::Array(_) => {
+                out.push(b'[');
+                for (i, item) in self.items(at).enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    self.write_json(item, out);
+                }
+                out.push(b']');
+            }
+            Node::Object(_) => {
+                out.push(b'{');
+                let entries: BTreeMap<&str, usize> = self.entries(at).collect();
+                for (i, (k, v)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    scalar(out, k);
+                    out.push(b':');
+                    self.write_json(v, out);
+                }
+                out.push(b'}');
+            }
+        }
+    }
+
     /// Move the string at `at` out, leaving an empty one.
     pub(crate) fn take_str(&mut self, at: usize) -> Option<String> {
-        match &mut self.0[at] {
+        match &mut self.nodes[at] {
             Node::Str(s) => Some(std::mem::take(s).into_owned()),
             _ => None,
         }
@@ -239,6 +352,11 @@ impl MapBuilder {
 /// Appends the next value of a deserializer to a tape.
 struct Append<'t, 'a>(&'t mut Tape<'a>);
 
+/// Ends the parse; the caller takes the reason from the meter.
+fn no_memory<E: serde::de::Error>(_: Refused) -> E {
+    E::custom("no memory for mapping the payload")
+}
+
 impl<'de> DeserializeSeed<'de> for Append<'_, 'de> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
@@ -252,42 +370,37 @@ impl<'de> Visitor<'de> for Append<'_, 'de> {
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("any valid JSON value")
     }
-    fn visit_unit<E>(self) -> Result<(), E> {
-        self.0.push(Node::Null);
-        Ok(())
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        self.0.push(Node::Null).map_err(no_memory)
     }
-    fn visit_bool<E>(self, v: bool) -> Result<(), E> {
-        self.0.push(Node::Bool(v));
-        Ok(())
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<(), E> {
+        self.0.push(Node::Bool(v)).map_err(no_memory)
     }
-    fn visit_i64<E>(self, v: i64) -> Result<(), E> {
-        self.0.push(Node::Int(v));
-        Ok(())
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<(), E> {
+        self.0.push(Node::Int(v)).map_err(no_memory)
     }
-    fn visit_u64<E>(self, v: u64) -> Result<(), E> {
-        self.0.push(Node::uint(v));
-        Ok(())
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<(), E> {
+        self.0.push(Node::uint(v)).map_err(no_memory)
     }
-    fn visit_f64<E>(self, v: f64) -> Result<(), E> {
-        self.0.push(Node::Float(v));
-        Ok(())
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<(), E> {
+        self.0.push(Node::Float(v)).map_err(no_memory)
     }
-    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<(), E> {
-        self.0.push_str(v);
-        Ok(())
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<(), E> {
+        self.0.push_str(v).map_err(no_memory)
     }
-    fn visit_str<E>(self, v: &str) -> Result<(), E> {
-        self.0.push(Node::Str(Cow::Owned(v.to_owned())));
-        Ok(())
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<(), E> {
+        self.0
+            .push(Node::Str(Cow::Owned(v.to_owned())))
+            .map_err(no_memory)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
-        let at = self.0.open();
+        let at = self.0.open().map_err(no_memory)?;
         while a.next_element_seed(Append(self.0))?.is_some() {}
         self.0.close_array(at);
         Ok(())
     }
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<(), A::Error> {
-        let at = self.0.open();
+        let at = self.0.open().map_err(no_memory)?;
         while a.next_key_seed(Append(self.0))?.is_some() {
             a.next_value_seed(Append(self.0))?;
         }

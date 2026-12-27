@@ -5,15 +5,14 @@
 //! plaintext directory. That cannot be undone, so dry runs and checks use this
 //! module, which only reads.
 
-use stratadb_common::io::{IoFile, RandomRead};
-
 use super::maintenance::{rebuild_plan, upgrade_plan};
 use super::*;
-use crate::manifest::MANIFEST_FILE;
 
 /// In the name of a discarded WAL tail saved in `quarantine/` when its records
-/// are encrypted; other tails have `.from-` (`strata wal truncate-damaged`).
+/// are encrypted (`strata wal truncate-damaged`); see [`PLAINTEXT_TAIL`].
 pub const ENCRYPTED_TAIL: &str = ".encrypted-from-";
+/// In the name of a discarded WAL tail whose records are in the clear.
+pub const PLAINTEXT_TAIL: &str = ".from-";
 
 /// The committed segments of a data directory, opened without an engine:
 /// nothing is created, changed or deleted. Rows that only the WAL holds are
@@ -24,8 +23,10 @@ pub struct OfflineSegments {
     segments: Vec<Arc<SegmentHandle>>,
     /// The directory is encrypted, or opening an engine would encrypt it.
     encrypt: bool,
+    /// The data key of new files, in an encrypted directory.
+    active_key: Option<u32>,
     /// Keeps engines out. `None`: no engine ever opened the directory.
-    _lock: Option<File>,
+    _lock: Option<DirLock>,
 }
 
 impl OfflineSegments {
@@ -42,14 +43,13 @@ impl OfflineSegments {
         let io = opts.io_engine();
         let man = Manifest::load_with(dir, keys.as_ref(), &*io)?
             .ok_or_else(|| Error::not_found("no MANIFEST in data directory"))?;
-        let segments = man
-            .segments
-            .iter()
-            .map(|e| open_segment(dir, e, false, keys.as_ref(), &io).map(Arc::new))
-            .collect::<Result<_>>()?;
+        let segments = startup::open_all(&man.segments, |e| {
+            open_segment(dir, e, false, keys.as_ref(), &io).map(Arc::new)
+        })?;
         Ok(Self {
             segments,
             encrypt: opts.encryption.is_some(),
+            active_key: keys.as_ref().map(|k| k.active().0),
             _lock: lock,
             opts,
         })
@@ -78,6 +78,19 @@ impl OfflineSegments {
     pub fn upgrade_plan(&self) -> UpgradeReport {
         upgrade_plan(&self.segments, self.encrypt).0
     }
+
+    /// What [`Engine::rewrite_to_active_key`] would do, not counting rows that
+    /// only the WAL holds.
+    pub fn key_rewrite_plan(&self) -> Result<KeyRewriteReport> {
+        let active = self
+            .active_key
+            .ok_or_else(|| Error::invalid_input("the data directory is not encrypted"))?;
+        let dir = &self.opts.data_dir;
+        let space = fs4::available_space(dir)
+            .and_then(|free| Ok((free, fs4::total_space(dir)?)))
+            .ctx(|| format!("measuring free space at {}", dir.display()))?;
+        Ok(self.opts.key_rewrite_plan(&self.segments, active, space))
+    }
 }
 
 /// Files of the data directory `dir` that are in the clear: `MANIFEST`, WAL
@@ -85,37 +98,9 @@ impl OfflineSegments {
 /// their headers, so no key is needed; a file not recognised as encrypted
 /// counts as plaintext.
 pub fn plaintext_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let segments = dir.join(SEGMENTS_DIR);
-    let mut dirs = vec![dir.join(WAL_DIR), dir.join(QUARANTINE_DIR)];
-    if segments.is_dir() {
-        dirs.extend(fsutil::list_dirs(&segments)?);
-    }
-    let mut files = vec![dir.join(MANIFEST_FILE)];
-    for d in dirs.iter().filter(|d| d.is_dir()) {
-        files.extend(fsutil::list_files(d)?);
-    }
-    let io = stratadb_common::io::default_io();
-    let mut out = Vec::new();
-    for f in files {
-        match is_plaintext(&io, &f) {
-            Ok(true) => out.push(f),
-            Ok(false) => {}
-            // Deleted meanwhile by a running engine.
-            Err(e) if stratadb_common::io::is_not_found(&e) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(out)
-}
-
-fn is_plaintext(io: &Arc<dyn stratadb_common::io::IoEngine>, path: &Path) -> Result<bool> {
-    use stratadb_wal::format::{decode_header, ENC_EXT_LEN, HEADER_LEN};
-    let f = IoFile::open(Arc::clone(io), path)?;
-    let head = f.read_vec(0, f.len().min((HEADER_LEN + ENC_EXT_LEN) as u64) as usize)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let encrypted = head.is_empty()
-        || stratadb_crypto::container::is_sealed(&head)
-        || decode_header(&head, &name).is_ok_and(|h| h.encryption.is_some())
-        || name.contains(ENCRYPTED_TAIL);
-    Ok(!encrypted)
+    Ok(files_by_key(dir)?
+        .into_iter()
+        .filter(|f| matches!(f.key, FileKey::Plaintext | FileKey::Unrecognized))
+        .map(|f| f.path)
+        .collect())
 }

@@ -27,17 +27,18 @@ prefs.define([
 const MAX_SHOWN = 200;
 const SEVERITIES = ['UNSPECIFIED', 'TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'];
 const INTERVALS = ['1 second', '10 seconds', '1 minute', '5 minutes', '15 minutes', '1 hour', '1 day'];
-const PHRASES = ['GROUP BY', 'ORDER BY', 'IS NULL', 'IS NOT NULL', 'IS MISSING', 'IS NOT MISSING', 'NOT IN', 'NOT LIKE'];
+const PHRASES = ['GROUP BY', 'ORDER BY', 'IS NULL', 'IS NOT NULL', 'IS MISSING', 'IS NOT MISSING', 'NOT IN', 'NOT LIKE', 'NOT BETWEEN'];
 
 /** name, arguments, text put between the brackets, what it does. */
 const FUNCTIONS = [
-  ['count', '* | expr', '', 'Rows, or values that are neither null nor missing'],
+  ['count', '* | [DISTINCT] expr', '', 'Rows, or values that are neither null nor missing; with DISTINCT, the different ones, exactly'],
   ['min', 'expr', '', 'Smallest value'],
   ['max', 'expr', '', 'Largest value'],
   ['sum', 'expr', '', 'Sum of numbers; exact for integers'],
   ['avg', 'expr', '', 'Mean of numbers'],
   ['approx_count_distinct', 'expr', '', 'Distinct values: exact up to 256, then within about 1.6%'],
   ['approx_quantile', 'expr, 0..1', '', 'Quantile of numbers: exact up to 256 values, then within 1%'],
+  ['approx_top_k', 'expr, 1..1000', '', 'Most frequent values with their counts: exact up to 1024 different values, then within 0.2%'],
   ['time_bucket', "INTERVAL '…', time", "INTERVAL '1 minute', event_time", 'Rounds a time down to a multiple of the interval'],
 ];
 
@@ -209,16 +210,18 @@ export function createCompletion(editor, { tables }) {
 // The help of the Query Tool
 
 const SYNTAX = `[EXPLAIN [ANALYZE]]
-SELECT * | expression [AS name], …
-FROM logs | system.query_log
+SELECT [DISTINCT] * | expression [AS name], …
+FROM logs | system.query_log | system.…
 [WHERE condition]
-[GROUP BY expression, …]
+[GROUP BY expression | position | name, …]
+[HAVING condition on groups]
 [ORDER BY expression | position | name [ASC | DESC], …]
 [LIMIT number]`;
 
 const OPERATORS = [
   ['=  !=  <>  <  <=  >  >=', 'Comparison. A null or missing value is never equal to anything.'],
   ['IS [NOT] NULL, IS [NOT] MISSING', 'A null that is there, or a field that is not there'],
+  ['[NOT] BETWEEN a AND b', 'From a to b, both included'],
   ['[NOT] IN (…)', 'One of up to 10,000 literals'],
   ['[NOT] LIKE, ILIKE', '% is any text, _ is one character, \\ escapes; ILIKE ignores the case'],
   ['AND, OR, NOT', 'Conditions'],

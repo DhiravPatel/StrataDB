@@ -93,7 +93,9 @@ type QueryResult struct {
 	Columns []string                 `json:"columns"`
 	Rows    []map[string]interface{} `json:"rows"`
 	Explain *string                  `json:"explain"`
-	Stats   map[string]interface{}   `json:"stats"`
+	// Stats is what the query cost, as the server reports it (rows_scanned,
+	// rows_materialized, q_error, ...): docs/api/http.md.
+	Stats map[string]interface{} `json:"stats"`
 	// NextCursor is set while more pages of a paginated query remain.
 	NextCursor *string `json:"next_cursor"`
 }

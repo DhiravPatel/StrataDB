@@ -23,11 +23,11 @@ A self-hostable, log-native analytical database for structured logs, written in 
   attributes in their own columns, every byte checksummed), compaction with a write
   throttle, per-tenant retention with legal hold, verified full backups and
   restore, a free-space reserve, optional **encryption at rest** (AES-256-GCM).
-- **StrataQL**: `SELECT … WHERE … GROUP BY … ORDER BY … LIMIT`, aggregates
-  including `approx_count_distinct` and `approx_quantile`, `time_bucket`,
-  `LIKE/ILIKE`, `IN`, `IS [NOT] NULL|MISSING`, stable pagination,
-  `EXPLAIN [ANALYZE]`, and a `system.query_log` table. There are no joins,
-  subqueries, `HAVING`, `DISTINCT` or arithmetic.
+- **StrataQL**: `SELECT [DISTINCT] … WHERE … GROUP BY … HAVING … ORDER BY … LIMIT`,
+  aggregates including `count(DISTINCT x)`, `approx_count_distinct`,
+  `approx_quantile` and `approx_top_k`, `time_bucket`, `LIKE/ILIKE`, `IN`,
+  `BETWEEN`, `IS [NOT] NULL|MISSING`, stable pagination, `EXPLAIN [ANALYZE]`,
+  and a `system.query_log` table. There are no joins, subqueries or arithmetic.
 - **Query engine**: segments skipped by time, severity, key, column statistics,
   Bloom filters (ids) and trigram filters (`LIKE`); vectorized filters; parallel
   scans on a shared pool with workload classes; limits on time, memory and rows,
@@ -37,8 +37,8 @@ A self-hostable, log-native analytical database for structured logs, written in 
   API tokens with permissions, tenant isolation end to end, hash-chained audit log,
   per-tenant quotas, Prometheus metrics, TOML config, OpenAPI document.
 - **StrataStudio**: a web UI for browsing, querying and monitoring, in the layout
-  of pgAdmin 4 ([docs/studio/README.md](docs/studio/README.md)). It has no automated
-  browser tests, and only Chromium was tried.
+  of pgAdmin 4 ([docs/studio/README.md](docs/studio/README.md)). Its browser
+  tests run in Chromium only.
 - **Tools**: export (NDJSON, CSV, Parquet) and import (NDJSON, Parquet),
   `strata doctor`, an SQL shell.
 - **Clients**: Rust, Python and Go SDKs, conformance-tested against a real server.

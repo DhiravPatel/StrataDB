@@ -86,8 +86,10 @@ strata ingest --data-dir D --tenant acme --file acme.ndjson \
   lines. Re-running an interrupted import of the *same file* skips every batch
   that already committed (`duplicate_batches`) and writes the rest. Reusing an
   ID with different file content is refused (`already_exists`) instead of
-  merging. Bounded by the dedup window (default 24 h / 100 000 keys,
-  ADR-0019): resume within that window, and keep `--batch-size` unchanged.
+  merging. `strata` remembers a batch for 7 days (the newest 5 000 000 of all
+  tenants, ADR-0073), but a server that merges the segments in between keeps
+  only the keys within its own bounds (`[storage] idempotency_window_s`, 24 h):
+  resume within those, and keep `--batch-size` unchanged.
 
 ## `strata shell` (spec §22.1)
 ```text
@@ -100,5 +102,8 @@ Statements end with `;`. Meta commands: `\q`, `\help`, `\format table|json|csv`,
 queries, default 1 000 — read with pagination, so a huge result is never
 loaded; the footer says when more rows exist). Errors are printed and the
 shell continues; the exit code is 3 if any statement failed. With piped input
-no prompt is printed, so scripts work: `strata shell ... < queries.sql`. There
+no prompt is printed, so scripts work: `strata shell ... < queries.sql`. Besides
+`logs`, `strata shell` and `strata query` read `system.parts`,
+`system.build_info` and `system.columns`; the other
+[system tables](../query-language/system-tables.md) need a running server. There
 is no line editing or history (no readline dependency).

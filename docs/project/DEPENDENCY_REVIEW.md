@@ -61,7 +61,8 @@ evidence). Parquet is a CLI import/export format only.
 CI runs `cargo audit` (RustSec). `scripts/check.sh` runs it only where it is
 installed. `cargo deny` is not used. The lockfile fixes every advisory known on
 2026-12-26 except one notice, `chrono` being unmaintained
-(RUSTSEC-2026-0543); no CI run has confirmed that yet. Commit `29ceb2e` has four:
+(RUSTSEC-2026-0543); the audit job of CI run 51984137015 passed. It covers the
+workspace lockfile, not `fuzz/Cargo.lock`. Commit `29ceb2e` has four:
 - **RUSTSEC-2026-0435** in `thrift` 0.17.0, which `parquet` 54 brought into the CLI
   (not the server, the studio or the SDKs). `parquet` 59 does not use `thrift`
   (ADR-0025).

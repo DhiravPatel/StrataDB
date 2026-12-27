@@ -16,11 +16,13 @@ unexpired keys.
   exist, merge the oldest (by min_seq) up to 32 inputs / 64 MiB. One group per
   tenant per pass; the background thread runs a pass after each flush check,
   and a pass ends after the merge in progress when a flush is due, so
-  flushes keep priority (ADR-0059).
+  flushes keep priority (ADR-0059). Groups are also limited by the background
+  memory region (ADR-0071).
 - **Retention:** per-tenant policy `{max_age_ms, hold}` in the manifest (plus an
   optional server-wide default). Every `retention_interval` (60 s): segments
-  entirely older than the cutoff are dropped; straddling segments are
-  rewritten without expired rows. `hold` suspends deletion (legal hold).
+  entirely older than the cutoff are dropped, by a manifest commit alone since
+  ADR-0071; straddling segments are rewritten without expired rows, one at a
+  time. `hold` suspends deletion (legal hold).
   Semantics: rows older than the cutoff become *eligible*; they disappear from
   queries and active files at the next enforcement run; rows still in the
   memtable are handled after their flush; backups made earlier still contain

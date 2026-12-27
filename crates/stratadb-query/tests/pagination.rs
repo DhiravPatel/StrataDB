@@ -9,8 +9,10 @@
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;
+use stratadb_common::codec::Encoder;
 use stratadb_common::time::NANOS_PER_SEC;
 use stratadb_common::{ErrorKind, TenantId};
+use stratadb_query::page::fuzz_hooks;
 use stratadb_query::{execute, execute_page, PageRequest, QueryOptions, QueryStats};
 use stratadb_schema::{Event, Value};
 use stratadb_storage::{CompactionOptions, Durability, Engine, EngineOptions};
@@ -337,6 +339,48 @@ fn invalid_requests_are_rejected() {
             ErrorKind::InvalidInput,
             "{q}"
         );
+    }
+}
+
+/// A cursor is checksummed, not signed, so a client can claim any position
+/// and any count. libFuzzer found the overflow of `returned`.
+#[test]
+fn forged_cursor_positions_are_harmless() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path());
+    let t = tenant("a");
+    load(&e, &t, 0, 30, 10, 2, 30); // sequence numbers 1 to 3
+    const MAX: u64 = u64::MAX;
+    let (all, limited) = (
+        "SELECT event_id FROM logs",
+        "SELECT event_id FROM logs LIMIT 7",
+    );
+    // (query, as_of_seq, returned, seq, rows on all further pages)
+    for (sql, as_of, returned, seq, rows) in [
+        (all, 3, MAX, 0, 30),
+        (all, MAX, MAX - 1, 0, 30),
+        (all, MAX, 0, MAX, 0),
+        (all, 0, 0, 0, 0),
+        (limited, MAX, 5, 0, 2),
+        (limited, MAX, MAX, 0, 0),
+    ] {
+        let mut body = Encoder::new();
+        for n in [as_of, returned, 0, seq] {
+            body.put_uvarint(n);
+        }
+        body.put_u32(u32::MAX);
+        let forged = fuzz_hooks::cursor_text(&t, sql, body.as_slice());
+        let (mut cursor, mut seen) = (Some(forged), 0);
+        while cursor.is_some() {
+            let req = PageRequest {
+                page_size: 4,
+                cursor,
+            };
+            let p = execute_page(&e.snapshot(&t), sql, &opts(), &req).unwrap();
+            seen += p.output.rows.len();
+            cursor = p.next_cursor;
+        }
+        assert_eq!(seen, rows, "{sql}: {as_of} {returned} {seq}");
     }
 }
 

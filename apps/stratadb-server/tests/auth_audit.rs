@@ -14,6 +14,7 @@ use serde_json::Value;
 use stratadb_common::TenantId;
 use stratadb_server::audit::{verify, AuditLog};
 use stratadb_server::auth::{Permission, TokenStore};
+use stratadb_server::net::{self, ClientListener};
 use stratadb_server::{router, AppState, ServerConfig};
 use stratadb_storage::{Engine, EngineOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,7 +43,7 @@ fn token(dir: &Path, perms: &[Permission]) -> String {
         .1
 }
 
-async fn start(auth_failures_per_sec: u32) -> Srv {
+async fn start(auth_failures_per_client_per_sec: u32) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let reader = token(dir.path(), &[Permission::Query]);
     let admin = token(
@@ -57,21 +58,25 @@ async fn start(auth_failures_per_sec: u32) -> Srv {
     let mut o = EngineOptions::new(dir.path().join("data"));
     o.background = false;
     let cfg = ServerConfig {
-        auth_failures_per_sec,
+        auth_failures_per_client_per_sec,
         backup_root: Some(dir.path().join("backups")),
         ..ServerConfig::default()
     };
-    let app = router(
-        AppState::new(
-            Arc::new(Engine::open(o).unwrap()),
-            TokenStore::load(dir.path()).unwrap(),
-            cfg,
-        )
-        .with_audit(AuditLog::open(dir.path()).unwrap()),
-    );
+    let limits = cfg.conn.clone();
+    let state = AppState::new(
+        Arc::new(Engine::open(o).unwrap()),
+        TokenStore::load(dir.path()).unwrap(),
+        cfg,
+    )
+    .with_audit(AuditLog::open(dir.path()).unwrap());
+    let stats = state.conn_stats();
+    let app = router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move {
+        let clients = ClientListener::new(listener, &limits, Arc::clone(&stats));
+        net::serve(clients, app, &limits, &stats, std::future::pending()).await
+    });
     Srv {
         addr,
         reader,
@@ -190,6 +195,12 @@ async fn failed_logins_over_the_limit_are_counted_in_one_record() {
     for x in ["from", "to"] {
         assert!(summaries[0]["details"][x].is_string(), "{}", summaries[0]);
     }
+    for s in &summaries {
+        assert_eq!(s["details"]["clients"][0]["client"], "127.0.0.1");
+        assert_eq!(s["details"]["clients"][0]["count"], s["details"]["count"]);
+        assert_eq!(s["details"]["other_clients_count"], 0);
+    }
+    assert_eq!(r[0]["details"]["client"], "127.0.0.1");
     assert_eq!(verify(dir).unwrap(), r.len() as u64);
     let log = std::fs::read_to_string(AuditLog::path_for(dir)).unwrap();
     assert!(!log.contains("bogus"), "a presented credential was logged");

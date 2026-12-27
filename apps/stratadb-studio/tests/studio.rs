@@ -1048,8 +1048,9 @@ async fn proxied_queries_paginate_explain_and_report_errors() {
             json!("bad1")
         )
     );
+    // The editor marks the byte after "at offset".
     assert!(
-        e["message"].as_str().unwrap().contains("syntax error"),
+        (e["message"].as_str().unwrap()).contains("syntax error at offset 0 (line 1, column 1): "),
         "{e}"
     );
     let r = send(
@@ -1457,7 +1458,27 @@ async fn admin_views_and_actions_are_proxied() {
         get(s, "/api/servers/limited/admin/throttle").await.status,
         403
     );
-    assert_eq!(get(s, "/api/servers/limited/schema").await.status, 200);
+    let limited = get(s, "/api/servers/limited/schema").await;
+    assert_eq!(limited.status, 200);
+    // System tables (ADR-0067): what the tree needs to show a table without
+    // event_time, and one that the token may not read.
+    let limited = limited.json()["tables"].as_array().unwrap().clone();
+    let find = |list: &[Value], name: &str| {
+        let t = list.iter().find(|t| t["name"] == name);
+        t.unwrap_or_else(|| panic!("{name}")).clone()
+    };
+    assert_eq!(find(&tables, "system.metrics")["enabled"], true);
+    let closed = find(&limited, "system.metrics");
+    assert_eq!(
+        (&closed["enabled"], &closed["requires"]),
+        (&json!(false), &json!("cluster.read"))
+    );
+    let parts = find(&limited, "system.parts");
+    assert_eq!(parts["enabled"], true);
+    assert!(parts["description"].is_string());
+    let columns = parts["columns"].as_array().unwrap();
+    assert!(columns.iter().all(|c| c["name"] != "event_time"));
+    assert!(columns.iter().all(|c| c["description"].is_string()));
     let w = get(s, "/api/servers/local/admin/workload").await.json();
     assert_eq!(w["classes"].as_array().unwrap().len(), 3);
 

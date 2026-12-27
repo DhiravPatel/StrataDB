@@ -404,6 +404,59 @@ fn power_loss_while_encrypting() {
     }
 }
 
+/// `strata keys rewrite --remove-old-keys`: every file that holds data is
+/// replaced by one under the new data key, and then the old key is removed.
+/// Power lost anywhere in it loses nothing; above all, no file comes back that
+/// needs the key that is gone.
+#[test]
+fn power_loss_while_rewriting_to_a_new_data_key() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = Durability::Sync;
+    let work = tempfile::tempdir().unwrap();
+    let live = work.path().join("live");
+    ENCRYPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = Engine::open(opts(&live, d)).unwrap();
+    for b in 0..BATCHES {
+        e.write_batch_idempotent(&tenant(), batch(b), Some(key(b)))
+            .unwrap();
+        // More segments than are rewritten at a time.
+        if b < 18 {
+            e.flush().unwrap();
+        }
+    }
+    drop(e);
+    let provider = opts(&live, d).encryption.unwrap();
+    stratadb_storage::rotate_data_keys(&[live.as_path()], provider.as_ref()).unwrap();
+
+    simfs::enable(&live, 5000);
+    simfs::set_tag(BATCHES);
+    let e = Engine::open(opts(&live, d)).unwrap();
+    let done = e.rewrite_to_active_key(&mut |_| {}).unwrap();
+    assert_eq!(done.segments_rewritten, 18);
+    drop(e);
+    simfs::crash_point("before the key is removed");
+    let r = stratadb_storage::remove_unused_data_keys(&live, provider.as_ref()).unwrap();
+    assert_eq!((r.removed, r.kept), (vec![1], vec![]));
+    simfs::crash_point("done");
+    let images = simfs::disable();
+    assert!(images.len() > 50, "too few crash points: {}", images.len());
+    check_images("rewriting to a new data key", &images, d, 4);
+
+    let last = images.last().unwrap();
+    for v in [Variant::Durable, Variant::Current]
+        .into_iter()
+        .chain((0..32).map(Variant::Random))
+    {
+        let dir = work.path().join("img");
+        last.materialize(v, &dir).unwrap();
+        let files = stratadb_storage::files_by_key(&dir).unwrap();
+        let new = stratadb_storage::FileKey::DataKey(2);
+        let left: Vec<_> = files.iter().filter(|f| f.key != new).collect();
+        assert!(left.is_empty(), "{v:?}: {left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// The flush in the upgrade only logs that it could not sync `wal/` after
 /// deleting files there. The upgrade may not return as if it had: power loss
 /// would bring the plaintext back.

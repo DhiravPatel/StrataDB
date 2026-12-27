@@ -39,14 +39,14 @@ use stratadb_common::cache::{CacheStats, ShardedLru};
 use stratadb_common::memory::MemoryTracker;
 
 use crate::exec::AggState;
-use crate::groups::FrozenGroups;
+use crate::groups::{FrozenGroups, GroupTable};
 
 /// Average entry size assumed for the entry-count bound (bytes are the real
 /// bound).
 const ASSUMED_ENTRY_BYTES: usize = 8 * 1024;
 
 /// Bytes accounted per cached aggregate state: its inline size, a min/max
-/// value's typical heap, and a distinct sketch's actual heap.
+/// value's typical heap, and the actual heap of a sketch or of held values.
 fn state_bytes(s: &AggState) -> usize {
     std::mem::size_of::<AggState>() + 16 + s.heap_bytes()
 }
@@ -103,6 +103,12 @@ impl PartialCache {
     pub(crate) fn get(&self, key: &str, time: TimePart, uid: u64) -> Option<Arc<CachedPartial>> {
         let hit = self.lru.get(&(Self::slot(key, time), uid))?;
         (*hit.key == *key && hit.time == time).then_some(hit)
+    }
+
+    /// Whether a partial with `groups` is small enough to keep: asked before
+    /// they are copied, because states can hold many values (ADR-0064).
+    pub(crate) fn accepts(&self, key: &str, groups: &GroupTable<AggState>) -> bool {
+        groups.frozen_bytes(state_bytes) + key.len() + 64 <= self.max_entry_bytes
     }
 
     /// Cache a freshly computed partial (when it fits the per-entry bound

@@ -45,6 +45,16 @@ pub struct TableStats {
     pub bytes: usize,
 }
 
+/// Bytes of the length before each key in the key bytes.
+const KEY_LEN_BYTES: usize = std::mem::size_of::<u32>();
+
+/// The hash of a group's key bytes. The length of the first key is left out
+/// (its encoding says where it ends), so the hash of a single key is the hash
+/// of its encoding: see [`GroupTable::find_single`].
+pub(crate) fn key_hash(hasher: &ahash::RandomState, kb: &[u8]) -> u64 {
+    hasher.hash_one(kb.get(KEY_LEN_BYTES..).unwrap_or(kb))
+}
+
 /// Bytes per hash-table bucket: a `u32` group index plus one control byte.
 const BUCKET_BYTES: usize = std::mem::size_of::<u32>() + 1;
 
@@ -178,8 +188,22 @@ impl<S> GroupTable<S> {
         self.spans.is_empty()
     }
 
+    /// The hash of a group's key bytes ([`key_hash`]).
     pub(crate) fn hash(&self, kb: &[u8]) -> u64 {
-        self.hasher.hash_one(kb)
+        key_hash(&self.hasher, kb)
+    }
+
+    /// The group whose only key has the encoding `enc`, found without
+    /// putting the key bytes together.
+    #[inline]
+    pub(crate) fn find_single(&self, enc: &[u8]) -> Option<usize> {
+        let (arena, spans) = (&self.arena, &self.spans);
+        self.table
+            .find(self.hasher.hash_one(enc), |&g| {
+                let (s, e) = spans[g as usize];
+                arena.get(s + KEY_LEN_BYTES..e) == Some(enc)
+            })
+            .map(|&g| g as usize)
     }
 
     /// The group whose key bytes equal `kb` (`hash` from [`Self::hash`]).
@@ -221,7 +245,25 @@ impl<S> GroupTable<S> {
         &mut self.states[g * self.n_aggs..(g + 1) * self.n_aggs]
     }
 
-    /// Key bytes and states of group `g`.
+    /// The states of all groups, one group after the other, and how many
+    /// each group has.
+    pub(crate) fn all_states_mut(&mut self) -> (&mut [S], usize) {
+        (&mut self.states, self.n_aggs)
+    }
+
+    pub(crate) fn n_aggs(&self) -> usize {
+        self.n_aggs
+    }
+
+    /// The stored hash of group `g`'s key.
+    pub(crate) fn hash_at(&self, g: usize) -> u64 {
+        self.hashes[g]
+    }
+
+    /// Key bytes and states of group `g`. Called for every group of a result:
+    /// with several callers it is otherwise not inlined (+1.4% instructions for
+    /// a `GROUP BY` of many groups).
+    #[inline(always)]
     pub(crate) fn group(&self, g: usize) -> (&[u8], &[S]) {
         let (s, e) = self.spans[g];
         (
@@ -270,6 +312,16 @@ pub(crate) struct FrozenGroups<S> {
     n_aggs: usize,
 }
 
+impl<S> GroupTable<S> {
+    /// [`FrozenGroups::heap_bytes`] of what [`GroupTable::freeze`] would
+    /// return, without copying anything.
+    pub(crate) fn frozen_bytes(&self, state_bytes: impl Fn(&S) -> usize) -> usize {
+        self.arena.len()
+            + self.spans.len() * std::mem::size_of::<(u32, u32)>()
+            + self.states.iter().map(state_bytes).sum::<usize>()
+    }
+}
+
 impl<S: Clone> GroupTable<S> {
     /// A copy of the groups (exactly sized), or `None` when the key arena
     /// exceeds `u32` offsets.
@@ -292,6 +344,16 @@ impl<S: Clone> FrozenGroups<S> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.spans.len()
+    }
+
+    /// Key bytes and states of each group, in first-seen order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&[u8], &[S])> {
+        self.spans.iter().enumerate().map(|(g, &(s, e))| {
+            (
+                &self.arena[s as usize..e as usize],
+                &self.states[g * self.n_aggs..(g + 1) * self.n_aggs],
+            )
+        })
     }
 
     /// Heap bytes, with `state_bytes(s)` per aggregate state.
@@ -413,6 +475,34 @@ mod tests {
         assert_eq!(e.find(h, &[]), Some(g));
         assert_eq!(e.group(g).1, &[1, 2]);
         assert_eq!(decode_keys(&[], 0).unwrap(), Vec::<Datum>::new());
+    }
+
+    /// A single key's group is found by its encoding alone, and only that
+    /// group.
+    #[test]
+    fn single_keys_are_found_by_their_encoding() {
+        let mut t: GroupTable<u64> = GroupTable::new(1);
+        let keys: Vec<Datum> = (0..500)
+            .map(|i| Some(Value::String(format!("k{i}"))))
+            .chain([None, Some(Value::String(String::new())), Some(Value::Null)])
+            .collect();
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(t.find_single(&group_key_bytes(k)), None);
+            let kb = key_bytes(std::slice::from_ref(k));
+            t.insert(t.hash(&kb), &kb, [i as u64]);
+        }
+        for (i, k) in keys.iter().enumerate() {
+            let enc = group_key_bytes(k);
+            assert_eq!(t.find_single(&enc), Some(i));
+            let kb = key_bytes(std::slice::from_ref(k));
+            assert_eq!(t.find(t.hash(&kb), &kb), Some(i));
+        }
+        assert_eq!(t.find_single(b"nope"), None);
+        assert_eq!(t.find_single(b""), None);
+        // The global group has no key.
+        let mut global: GroupTable<u64> = GroupTable::new(1);
+        global.insert(global.hash(&[]), &[], [0]);
+        assert_eq!(global.find_single(b""), None);
     }
 
     #[test]

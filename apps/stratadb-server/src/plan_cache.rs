@@ -1,13 +1,18 @@
 //! Query plan cache (spec VIII.16, STRATA-SYS-16-001/004): parsed and
-//! planned queries keyed by their exact text, so a repeated query skips
-//! parsing and planning.
+//! planned queries keyed by their tokens ([`PlanKey`]), so a repeated query
+//! skips parsing and planning, also when it is written with other white
+//! space, comments or keyword case.
 //!
 //! - **Store.** A [`ShardedLru`] (64 shards, a lock per shard) bounded by
 //!   entries and bytes. Texts above [`MAX_TEXT_BYTES`] are not cached.
-//! - **Why the text is a safe key.** A plan depends only on the query text:
-//!   tenant scoping is applied when the plan runs, through the tenant's
-//!   snapshot, so cached plans are shared across tenants without leaking
-//!   data.
+//! - **Why the tokens are a safe key.** A plan depends only on what the
+//!   parser reads, and texts with one key read the same: literals, names and
+//!   the case of output aliases are part of it. The whole key is compared,
+//!   not only its hash. Tenant scoping is applied when the plan runs, through
+//!   the tenant's snapshot, so cached plans are shared across tenants without
+//!   leaking data.
+//! - **What is not shared.** The text itself: a hit carries the text of its
+//!   own request, to which its pagination cursors are bound.
 //! - **Per-fingerprint hit ratios** (top 100 by lookups) for operators.
 //!   Counters are sharded by fingerprint and bounded per shard, so a hit
 //!   takes no global lock.
@@ -17,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use stratadb_common::cache::ShardedLru;
-use stratadb_query::{Fingerprint, Prepared};
+use stratadb_query::{Fingerprint, PlanKey, Prepared};
 
 /// Longer query texts are planned every time (not cached).
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -45,7 +50,7 @@ pub struct FingerprintHits {
 /// The server's plan cache.
 #[derive(Debug)]
 pub struct PlanCache {
-    lru: ShardedLru<String, Arc<Prepared>>,
+    lru: ShardedLru<PlanKey, Arc<Prepared>>,
     fps: Vec<Mutex<HashMap<u64, FpStat>>>,
 }
 
@@ -90,26 +95,27 @@ impl PlanCache {
         }
     }
 
-    /// The cached plan of `sql`, timed as a parse of `lookup` duration.
-    pub fn get(&self, sql: &str, fp: &Fingerprint) -> Option<Prepared> {
+    /// The cached plan of `sql`, whose key is `key` (`None`: the lexer
+    /// rejects it), timed as a parse of the lookup's duration.
+    pub fn get(&self, sql: &str, key: Option<&PlanKey>, fp: &Fingerprint) -> Option<Prepared> {
         if !self.enabled() {
             return None;
         }
         let started = Instant::now();
-        let hit = self.lru.get(sql);
+        // The parser refuses a longer text, whatever its tokens.
+        let key = key.filter(|_| sql.len() <= MAX_TEXT_BYTES);
+        let hit = key.and_then(|k| self.lru.get(k));
         self.count(fp, hit.is_some());
-        hit.map(|p| p.cached(started.elapsed()))
+        hit.map(|p| p.cached(sql, started.elapsed()))
     }
 
     /// Remember a freshly planned query.
-    pub fn insert(&self, sql: &str, prepared: &Prepared) {
+    pub fn insert(&self, sql: &str, key: PlanKey, prepared: &Prepared) {
         if self.enabled() && sql.len() <= MAX_TEXT_BYTES {
-            let bytes = prepared.approx_bytes() + sql.len();
-            self.lru.insert(
-                sql.to_owned(),
-                Arc::new(prepared.cached(Duration::ZERO)),
-                bytes,
-            );
+            let bytes = prepared.approx_bytes() + key.heap_bytes();
+            // The text is the request's, not the plan's: none is kept.
+            let plan = Arc::new(prepared.cached("", Duration::ZERO));
+            self.lru.insert(key, plan, bytes);
         }
     }
 
@@ -213,21 +219,30 @@ mod tests {
             .unwrap()
     }
 
+    fn get(c: &PlanCache, sql: &str) -> Option<Prepared> {
+        let (fp, key) = stratadb_query::identify(sql);
+        c.get(sql, key.as_ref(), &fp)
+    }
+
+    fn insert(c: &PlanCache, sql: &str) {
+        let (_, key) = stratadb_query::identify(sql);
+        c.insert(sql, key.unwrap(), &prep(sql));
+    }
+
     #[test]
     fn repeated_queries_hit_and_fingerprints_are_ranked() {
         let c = PlanCache::new(1000, 1 << 20);
         let sql = "SELECT count(*) FROM logs WHERE severity = 'ERROR'";
-        let fp = stratadb_query::fingerprint(sql);
-        assert!(c.get(sql, &fp).is_none());
-        c.insert(sql, &prep(sql));
+        assert!(get(&c, sql).is_none());
+        insert(&c, sql);
         for _ in 0..3 {
-            assert!(c.get(sql, &fp).is_some());
+            assert!(get(&c, sql).is_some());
         }
         let other = "SELECT count(*) FROM logs WHERE severity = 'WARN'";
         // Same shape, different literal: same fingerprint, a separate plan.
-        let fp2 = stratadb_query::fingerprint(other);
-        assert_eq!(fp.hash, fp2.hash);
-        assert!(c.get(other, &fp2).is_none());
+        let fp = |s| stratadb_query::fingerprint(s).hash;
+        assert_eq!(fp(sql), fp(other));
+        assert!(get(&c, other).is_none());
         let s = c.stats();
         assert_eq!((s.hits, s.misses, s.entries), (3, 2, 1));
         let top = c.top(10);
@@ -239,17 +254,54 @@ mod tests {
         assert!(text.contains("strata_plan_cache_fingerprint_hit_ratio{fingerprint="));
     }
 
+    /// Only the way a query is written may differ between a hit and the plan
+    /// it gets: that plan equals the one the text itself has.
+    #[test]
+    fn a_hit_has_the_plan_of_its_own_text() {
+        let c = PlanCache::new(1000, 1 << 20);
+        let base = "SELECT service AS Name, count(*) FROM logs WHERE service = 'a' AND attributes['K'] > 1 GROUP BY service ORDER BY Name";
+        insert(&c, base);
+        for same in [
+            "select service as Name, COUNT(*) from logs where service = 'a' and attributes['K'] > 1 group by service order by Name",
+            "SELECT\tservice AS Name,count( * )\nFROM logs -- all\n WHERE service='a' AND attributes['K']>1 GROUP BY service ORDER BY Name",
+        ] {
+            let hit = get(&c, same).unwrap_or_else(|| panic!("planned again: {same}"));
+            assert_eq!(format!("{:?}", hit.plan()), format!("{:?}", prep(same).plan()));
+        }
+        for other in [
+            // The case of an alias is the output's name.
+            base.replace("AS Name", "AS NAME")
+                .replace("BY Name", "BY NAME"),
+            base.replace("'a'", "'A'"),
+            base.replace("'a'", "'a '"),
+            base.replace("['K']", "['k']"),
+            base.replace("> 1", "> 1.0"),
+            base.replace("> 1", "> '1'"),
+            base.replace("> 1", "> -1"),
+            base.replace("GROUP BY service ORDER", "GROUP BY \"service\" ORDER"),
+            format!("EXPLAIN {base}"),
+        ] {
+            assert!(get(&c, &other).is_none(), "shares a plan: {other}");
+        }
+        // Not a query, though it reads like one up to its last token.
+        assert!(get(&c, &format!("{base};;")).is_none());
+        // A text the parser refuses for its length does not hit either.
+        let long = format!("{base}{}", " ".repeat(MAX_TEXT_BYTES));
+        assert!(get(&c, &long).is_none());
+    }
+
     #[test]
     fn disabled_and_oversized() {
         let off = PlanCache::new(0, 0);
         let sql = "SELECT 1 FROM logs";
-        off.insert(sql, &prep(sql));
-        assert!(off.get(sql, &stratadb_query::fingerprint(sql)).is_none());
+        insert(&off, sql);
+        assert!(get(&off, sql).is_none());
         let c = PlanCache::new(10, 1 << 20);
         // (The parser refuses texts this long anyway; the cache must not
         // keep one either.)
         let long = "x".repeat(MAX_TEXT_BYTES + 1);
-        c.insert(&long, &prep(sql));
+        let (_, key) = stratadb_query::identify(&long);
+        c.insert(&long, key.unwrap(), &prep(sql));
         assert_eq!(c.stats().entries, 0);
     }
 }

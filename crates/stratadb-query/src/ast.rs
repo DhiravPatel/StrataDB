@@ -6,6 +6,8 @@ use std::fmt;
 
 use stratadb_schema::Value;
 
+use crate::systable::ColumnType;
+
 /// A resolved column reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ColumnRef {
@@ -31,6 +33,8 @@ pub enum ColumnRef {
     Attr(String),
     /// `resource_attributes['key']`
     Resource(String),
+    /// A column of a system table that is built for the query (ADR-0067).
+    Field(String, ColumnType),
 }
 
 impl ColumnRef {
@@ -95,6 +99,7 @@ impl fmt::Display for ColumnRef {
             ColumnRef::ResourceAttributes => f.write_str("resource_attributes"),
             ColumnRef::Attr(k) => write!(f, "attributes[{}]", quote(k)),
             ColumnRef::Resource(k) => write!(f, "resource_attributes[{}]", quote(k)),
+            ColumnRef::Field(name, _) => f.write_str(name),
         }
     }
 }
@@ -145,6 +150,31 @@ pub enum AggFunc {
     /// `approx_quantile(x, q)`: the `q` quantile of the numeric values,
     /// exact up to 256 values and then within 1% relative error (ADR-0056).
     ApproxQuantile(Quantile),
+    /// `count(DISTINCT x)`: distinct non-null values, exactly (ADR-0064).
+    CountDistinct,
+    /// `approx_top_k(x, k)`: the `k` most frequent values with their counts,
+    /// exact up to a number of different values and then within a stated
+    /// error (ADR-0065).
+    ApproxTopK(TopKSize),
+}
+
+/// How many values `approx_top_k` returns: 1 to [`TopKSize::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TopKSize(u16);
+
+impl TopKSize {
+    pub const MAX: u16 = 1000;
+
+    pub fn new(k: i64) -> Option<Self> {
+        u16::try_from(k)
+            .ok()
+            .filter(|k| (1..=Self::MAX).contains(k))
+            .map(TopKSize)
+    }
+
+    pub fn get(self) -> usize {
+        usize::from(self.0)
+    }
 }
 
 /// A quantile in `[0, 1]`, held by its bits so that aggregate functions
@@ -172,13 +202,14 @@ impl fmt::Debug for Quantile {
 impl AggFunc {
     fn as_str(self) -> &'static str {
         match self {
-            AggFunc::Count => "count",
+            AggFunc::Count | AggFunc::CountDistinct => "count",
             AggFunc::Min => "min",
             AggFunc::Max => "max",
             AggFunc::Sum => "sum",
             AggFunc::Avg => "avg",
             AggFunc::ApproxCountDistinct => "approx_count_distinct",
             AggFunc::ApproxQuantile(_) => "approx_quantile",
+            AggFunc::ApproxTopK(_) => "approx_top_k",
         }
     }
 }
@@ -225,6 +256,26 @@ pub enum Expr {
         func: AggFunc,
         arg: Option<Box<Expr>>,
     },
+    /// Only in `HAVING`: a value that is ready when the expression is
+    /// evaluated. A leaf, however large the expression it stands for: that
+    /// one is in the select list, in `GROUP BY` or among the aggregates.
+    Computed {
+        /// As written, for messages and EXPLAIN.
+        name: String,
+        from: Slot,
+    },
+}
+
+/// Where a [`Expr::Computed`] value comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Slot {
+    /// The select item that an alias names; the planner replaces it by one
+    /// of the others.
+    Item(usize),
+    /// Index into `Plan::group_by`.
+    Group(usize),
+    /// Index into `Plan::aggregates`.
+    Agg(usize),
 }
 
 impl Expr {
@@ -261,7 +312,7 @@ impl Expr {
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Column(_) | Expr::Literal(_) => {}
+            Expr::Column(_) | Expr::Literal(_) | Expr::Computed { .. } => {}
             Expr::Cmp(a, _, b) => {
                 a.walk(f);
                 b.walk(f);
@@ -278,6 +329,34 @@ impl Expr {
                     a.walk(f);
                 }
             }
+        }
+    }
+
+    /// Calls `f` with each operand (not with what is below them).
+    pub(crate) fn each_operand(
+        &mut self,
+        f: &mut dyn FnMut(&mut Expr) -> stratadb_common::Result<()>,
+    ) -> stratadb_common::Result<()> {
+        match self {
+            Expr::Column(_) | Expr::Literal(_) | Expr::Computed { .. } => Ok(()),
+            Expr::Cmp(a, _, b) => {
+                f(a)?;
+                f(b)
+            }
+            Expr::And(v) | Expr::Or(v) => {
+                for e in v {
+                    f(e)?;
+                }
+                Ok(())
+            }
+            Expr::Not(e)
+            | Expr::IsNull { expr: e, .. }
+            | Expr::IsMissing { expr: e, .. }
+            | Expr::InList { expr: e, .. }
+            | Expr::Like { expr: e, .. }
+            | Expr::TimeBucket { expr: e, .. } => f(e),
+            Expr::Agg { arg: Some(e), .. } => f(e),
+            Expr::Agg { arg: None, .. } => Ok(()),
         }
     }
 }
@@ -363,8 +442,15 @@ impl fmt::Display for Expr {
                 (Some(a), AggFunc::ApproxQuantile(q)) => {
                     write!(f, "{}({a}, {})", func.as_str(), q.get())
                 }
+                (Some(a), AggFunc::ApproxTopK(k)) => {
+                    write!(f, "{}({a}, {})", func.as_str(), k.get())
+                }
+                (Some(a), AggFunc::CountDistinct) => {
+                    write!(f, "{}(DISTINCT {a})", func.as_str())
+                }
                 (Some(a), _) => write!(f, "{}({a})", func.as_str()),
             },
+            Expr::Computed { name, .. } => f.write_str(name),
         }
     }
 }
@@ -396,14 +482,27 @@ pub struct OrderBy {
     pub desc: bool,
 }
 
-/// A table a query reads. Every table has the event schema; system tables
-/// are tenant-scoped like `logs` (spec §17).
+/// A table a query reads. `logs` and `system.query_log` hold events; the
+/// others are built for each query and have columns of their own
+/// ([`crate::systable`]). All are tenant-scoped (spec §17).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Table {
     /// The tenant's events.
     Logs,
     /// `system.query_log`: one row per query the tenant ran (STRATA-SYS-13-009).
     QueryLog,
+    /// `system.build_info`: the running program.
+    BuildInfo,
+    /// `system.parts`: the tenant's segments.
+    Parts,
+    /// `system.snapshots`: open snapshots.
+    Snapshots,
+    /// `system.workload_stats`: admission, by workload class.
+    WorkloadStats,
+    /// `system.metrics`: the server's metrics.
+    Metrics,
+    /// `system.columns`: the columns of every table.
+    Columns,
 }
 
 impl Table {
@@ -411,6 +510,12 @@ impl Table {
         match self {
             Table::Logs => "logs",
             Table::QueryLog => "system.query_log",
+            Table::BuildInfo => "system.build_info",
+            Table::Parts => "system.parts",
+            Table::Snapshots => "system.snapshots",
+            Table::WorkloadStats => "system.workload_stats",
+            Table::Metrics => "system.metrics",
+            Table::Columns => "system.columns",
         }
     }
 }
@@ -419,10 +524,16 @@ impl Table {
 pub struct Query {
     /// The table in `FROM`.
     pub table: Table,
+    /// `SELECT DISTINCT`.
+    pub distinct: bool,
     /// `None` = `SELECT *`.
     pub select: Option<Vec<SelectItem>>,
     pub filter: Option<Expr>,
+    /// Aliases and positions are replaced by the select item they name, a
+    /// repeated one is left out.
     pub group_by: Vec<Expr>,
+    /// Aliases are [`Expr::Computed`].
+    pub having: Option<Expr>,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<u64>,
 }

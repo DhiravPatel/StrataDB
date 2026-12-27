@@ -1,0 +1,20 @@
+# /etc/strata-studio/studio.toml — StrataStudio as a service
+# (docs/operations/deployment.md, docs/studio/README.md)
+
+# Only this machine reaches the studio. For another address the studio insists
+# on a password and on [tls], or on allow_insecure_http = true behind a proxy
+# that does TLS.
+listen = "127.0.0.1:7171"
+data_dir = "/var/lib/strata-studio"
+# allow_insecure_http = true
+# Names a reverse proxy on this machine passes on in the Host header.
+# allowed_hosts = ["studio.example.com"]
+
+# Every user of this machine reaches a loopback port, so a service asks for a
+# password. The file belongs to the user of the service, with mode 0600.
+[auth]
+password_file = "/etc/strata-studio/password"
+
+# [tls]
+# cert = "/etc/strata-studio/tls/cert.pem"
+# key = "/etc/strata-studio/tls/key.pem"

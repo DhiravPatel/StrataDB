@@ -1,4 +1,6 @@
 #![allow(clippy::disallowed_methods)] // tests read and corrupt files on purpose, bypassing the I/O engine
+use std::fs;
+
 use super::*;
 use proptest::prelude::*;
 use stratadb_common::ErrorKind;
@@ -14,6 +16,7 @@ fn opts(d: Durability) -> WalOptions {
         group_bytes: 1 << 20,
         io: None,
         format_version: format::FORMAT_VERSION,
+        closed_cleanly: false,
     }
 }
 
@@ -769,7 +772,9 @@ fn encrypted_reordered_tail_is_truncated() {
 /// Group commit is adaptive (spec STRATA-SYS-07-004).
 mod adaptive_group_commit {
     use super::*;
-    use std::time::Instant;
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
 
     fn wal(dir: &Path, max_delay: Duration, adaptive: bool, group_bytes: u64) -> Wal {
         let o = WalOptions {
@@ -782,108 +787,294 @@ mod adaptive_group_commit {
         collect(dir, o, 0).unwrap().0
     }
 
-    fn sequential(w: &Wal, n: usize) -> Duration {
-        let t = Instant::now();
-        for i in 0..n {
-            let seq = w
-                .append(RecordType::EventBatch, format!("r{i}").as_bytes())
-                .unwrap();
-            assert!(w.durable_seq() >= seq);
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// The state a leader finds, and the appends that follow.
+    #[derive(Clone, Copy)]
+    struct Load {
+        /// Estimates: fsync latency, time between appends.
+        sync: Duration,
+        interarrival: Duration,
+        last_group: u64,
+        /// One record of `bytes` arrives every `gap`.
+        gap: Duration,
+        bytes: u64,
+    }
+
+    /// How long a leader waits under `load`, and how often. The clock and the
+    /// appends are simulated, so the result does not depend on the machine.
+    fn gather(w: &Wal, max_delay: Duration, load: Load) -> (Duration, u32) {
+        let (t0, clock) = (Instant::now(), Cell::new(Duration::ZERO));
+        let mut g = w.inner.lock();
+        g.group = GroupStats {
+            sync_ns: load.sync.as_nanos() as f64,
+            interarrival_ns: load.interarrival.as_nanos() as f64,
+            last_group: load.last_group,
+            pending_bytes: load.bytes,
+            ..GroupStats::default()
+        };
+        // The leader's own record is written.
+        let written = std::mem::replace(&mut g.written_seq, 1);
+        let mut waits = 0;
+        let waited = w.gather_with(
+            &mut g,
+            max_delay,
+            || t0 + clock.get(),
+            |g, deadline| {
+                assert!(g.group.gathering, "appends would not wake the leader");
+                assert!(deadline <= t0 + max_delay);
+                waits += 1;
+                let next = clock.get() + load.gap;
+                if t0 + next >= deadline {
+                    clock.set(deadline - t0);
+                    return true;
+                }
+                clock.set(next);
+                g.written_seq += 1;
+                g.group.pending_bytes += load.bytes;
+                false
+            },
+        );
+        assert!(!g.group.gathering);
+        g.written_seq = written;
+        (waited, waits)
+    }
+
+    #[test]
+    fn a_leader_waits_exactly_as_long_as_its_group_is_worth() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = wal(dir.path(), ms(5), true, 1000);
+        // Many writers, a fast device, and a group that never completes.
+        let busy = Load {
+            sync: ms(3),
+            interarrival: Duration::from_micros(100),
+            last_group: 1_000_000,
+            gap: ms(1),
+            bytes: 1,
+        };
+        assert_eq!(gather(&w, ms(5), busy), (ms(3), 3), "one fsync");
+        let slow = Load {
+            sync: ms(20),
+            ..busy
+        };
+        assert_eq!(gather(&w, ms(5), slow), (ms(5), 5), "at most max_delay");
+        // However many appends wake it, the deadline does not move.
+        let flood = Load {
+            gap: Duration::from_micros(1),
+            bytes: 0,
+            ..slow
+        };
+        assert_eq!(gather(&w, ms(5), flood), (ms(5), 5000));
+        // Complete: the writers of the last group are back (3 with its own).
+        let back = Load {
+            last_group: 3,
+            ..slow
+        };
+        assert_eq!(gather(&w, ms(5), back), (ms(2), 2));
+        // Complete: `group_bytes` are pending.
+        let bytes = Load { bytes: 300, ..slow };
+        assert_eq!(gather(&w, ms(5), bytes), (ms(3), 3));
+        // Nothing to wait for.
+        for none in [
+            Load {
+                interarrival: ms(21),
+                ..slow
+            },
+            Load {
+                sync: Duration::ZERO,
+                ..slow
+            },
+            Load {
+                last_group: 1,
+                ..slow
+            },
+        ] {
+            assert_eq!(gather(&w, ms(5), none), (Duration::ZERO, 0));
         }
-        t.elapsed()
+        assert_eq!(gather(&w, Duration::ZERO, slow), (Duration::ZERO, 0));
+        // The old behaviour: always the full delay.
+        let dir = tempfile::tempdir().unwrap();
+        let w = wal(dir.path(), ms(5), false, 1000);
+        for load in [busy, slow, back, bytes] {
+            assert_eq!(gather(&w, ms(5), load).0, ms(5));
+        }
+    }
+
+    #[test]
+    fn a_full_group_is_flushed_before_the_delay_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        // The estimates ask for a wait of 5 s, the byte threshold for none.
+        let w = wal(dir.path(), ms(5000), true, 1);
+        let load = Load {
+            sync: ms(5000),
+            interarrival: ms(1),
+            last_group: 100,
+            gap: ms(1),
+            bytes: 1,
+        };
+        assert_eq!(gather(&w, ms(5000), load), (Duration::ZERO, 0));
+    }
+
+    /// The one check that needs real time: the leader of a commit waits on the
+    /// real clock and condition variable, and no longer than the configured
+    /// delay. It is compared with a plain timed wait measured in turn with it.
+    /// Load only makes waits longer, so one round in which the machine kept up
+    /// is enough, while a leader that always waits too long never passes.
+    #[test]
+    fn the_real_wait_ends_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = wal(dir.path(), ms(5), false, 1 << 20);
+        let (lock, cv) = (Mutex::new(()), Condvar::new());
+        let (mut plain, mut leader) = (Duration::MAX, Duration::MAX);
+        for _ in 0..500 {
+            let t = Instant::now();
+            assert!(cv.wait_until(&mut lock.lock(), t + ms(5)).timed_out());
+            plain = plain.min(t.elapsed());
+            let before = w.metrics().group_delay_seconds.sum;
+            w.append(RecordType::EventBatch, b"r").unwrap();
+            let waited = w.metrics().group_delay_seconds.sum - before;
+            let waited = Duration::from_secs_f64(waited);
+            assert!(waited >= ms(5), "{waited:?}");
+            leader = leader.min(waited);
+            if leader < plain + ms(2) {
+                return;
+            }
+        }
+        panic!("leader waited {leader:?} at best, a plain timed wait {plain:?}");
+    }
+
+    /// An append wakes the waiting leader, which finds its group complete.
+    /// Otherwise it would sleep until the deadline, a minute later.
+    #[test]
+    fn an_append_ends_the_wait_of_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = wal(dir.path(), ms(60_000), true, 1 << 20);
+        w.inner.lock().group = GroupStats {
+            sync_ns: 60e9,
+            interarrival_ns: 1e6,
+            last_group: 2,
+            ..GroupStats::default()
+        };
+        std::thread::scope(|s| {
+            let leader = s.spawn(|| w.append(RecordType::EventBatch, b"1"));
+            while !w.inner.lock().group.gathering && !leader.is_finished() {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            w.append(RecordType::EventBatch, b"2").unwrap();
+            leader.join().unwrap().unwrap();
+        });
+        let m = w.metrics();
+        assert_eq!((m.group_size.count, m.group_size.sum), (1, 2.0));
+        assert!(m.group_delay_seconds.sum < 60.0);
     }
 
     #[test]
     fn a_lone_writer_does_not_wait_for_a_group() {
-        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let delay = Duration::from_millis(40);
+        let delay = ms(40);
         let n = 12;
-        // Fixed delay: every commit waits ~40 ms for writers that never come.
-        let fixed = sequential(&wal(a.path(), delay, false, 1 << 20), n);
-        assert!(fixed >= delay * (n as u32 - 1), "{fixed:?}");
-        // Adaptive: arrival rate x fsync latency < 1 -> flush immediately.
-        let w = wal(b.path(), delay, true, 1 << 20);
-        let adaptive = sequential(&w, n);
-        assert!(
-            adaptive * 2 < fixed,
-            "adaptive {adaptive:?} vs fixed {fixed:?}"
-        );
-        let m = w.metrics();
-        // Leader waits recorded; with one writer they are (almost) zero.
-        assert_eq!(m.group_delay_seconds.count, n as u64);
-        assert!(
-            m.group_delay_seconds.sum < 0.010 * n as f64,
-            "{}",
-            m.group_delay_seconds.sum
-        );
+        let waited = |adaptive| {
+            let dir = tempfile::tempdir().unwrap();
+            let w = wal(dir.path(), delay, adaptive, 1 << 20);
+            for i in 0..n {
+                let seq = w
+                    .append(RecordType::EventBatch, format!("r{i}").as_bytes())
+                    .unwrap();
+                assert!(w.durable_seq() >= seq);
+            }
+            let m = w.metrics().group_delay_seconds;
+            assert_eq!(m.count, n);
+            m.sum
+        };
+        // Fixed delay: every commit waits 40 ms for writers that never come.
+        assert!(waited(false) >= 0.040 * n as f64);
+        // Adaptive: a lone writer's appends are further apart than an fsync
+        // takes, however slow the machine is, so there is no wait at all.
+        assert_eq!(waited(true), 0.0);
     }
 
+    /// Records written while an fsync runs share the next one. The test plays
+    /// the leader of the running fsync, so every round has the same groups.
     #[test]
-    fn concurrent_writers_are_batched_and_never_wait_past_max_delay() {
+    fn records_written_during_an_fsync_share_the_next_one() {
         let dir = tempfile::tempdir().unwrap();
-        let max_delay = Duration::from_millis(5);
-        let w = Arc::new(wal(dir.path(), max_delay, true, 1 << 20));
+        let w = wal(dir.path(), ms(5), true, 1 << 20);
+        let (threads, rounds) = (8, 40);
+        let turn = Barrier::new(threads as usize + 1);
+        // Nothing may panic between two turns: the others would wait forever.
+        let failed = AtomicBool::new(false);
+        let seen: Vec<_> = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..threads)
+                .map(|t| {
+                    let (w, turn, failed) = (&w, &turn, &failed);
+                    s.spawn(move || {
+                        let mut durable = 0;
+                        for i in 0..rounds {
+                            turn.wait();
+                            let r = w.append(RecordType::EventBatch, format!("{t}-{i}").as_bytes());
+                            let ok = r.is_ok_and(|seq| w.durable_seq() >= seq);
+                            durable += u64::from(ok);
+                            failed.fetch_or(!ok, Ordering::Relaxed);
+                            turn.wait();
+                        }
+                        durable
+                    })
+                })
+                .collect();
+            let seen = (1..=rounds)
+                .map(|round| {
+                    w.inner.lock().syncing = true;
+                    turn.wait();
+                    while w.last_seq() < round * threads && !failed.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                    let before = w.durable_seq();
+                    w.inner.lock().syncing = false;
+                    w.publish();
+                    turn.wait();
+                    let m = w.metrics().group_size;
+                    (before, m.count, m.sum as u64)
+                })
+                .collect();
+            for h in writers {
+                assert_eq!(h.join().unwrap(), rounds, "acknowledged => durable");
+            }
+            seen
+        });
+        for (round, seen) in (1..).zip(seen) {
+            let written = round * threads;
+            assert_eq!(seen, (written - threads, round, written), "one fsync");
+        }
+        // The commits leave behind what the next leader decides on.
+        let g = w.inner.lock();
+        assert_eq!((g.group.last_group, g.group.pending_bytes), (threads, 0));
+        assert!(g.group.sync_ns > 0.0 && g.group.interarrival_ns > 0.0);
+    }
+
+    /// The same with writers and leaders running freely. How they meet depends
+    /// on the machine; what each of them may rely on does not.
+    #[test]
+    fn free_running_writers_are_durable_and_synced_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = wal(dir.path(), ms(5), true, 1 << 20);
         let (threads, per) = (8, 40);
-        let hs: Vec<_> = (0..threads)
-            .map(|t| {
-                let w = Arc::clone(&w);
-                std::thread::spawn(move || {
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let w = &w;
+                s.spawn(move || {
                     for i in 0..per {
                         let seq = w
                             .append(RecordType::EventBatch, format!("t{t}-{i}").as_bytes())
                             .unwrap();
                         assert!(w.durable_seq() >= seq, "acknowledged => durable");
                     }
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
+                });
+            }
+        });
         let m = w.metrics();
-        let records = (threads * per) as f64;
-        let syncs = m.group_size.count as f64;
-        // Batching: clearly fewer fsyncs than records.
-        assert!(
-            syncs < records / 2.0,
-            "{syncs} fsyncs for {records} records"
-        );
-        assert!(
-            (m.group_size.sum - records).abs() < 1.0,
-            "every record synced once"
-        );
-        // Leaders wait until a deadline of at most max_delay. The measured
-        // wait also includes re-acquiring the WAL lock and being scheduled
-        // after the deadline, which on a loaded test machine (the whole
-        // suite runs in parallel) adds milliseconds, so allow 4x slack on
-        // the mean and a loose bound on the worst case.
-        let mean = m.group_delay_seconds.sum / m.group_delay_seconds.count.max(1) as f64;
-        assert!(mean <= 4.0 * max_delay.as_secs_f64(), "mean wait {mean}");
-        let p100 = m.group_delay_seconds.quantile_upper_bound(1.0).unwrap();
-        assert!(p100 <= 0.5, "{p100}");
-    }
-
-    #[test]
-    fn a_full_group_is_flushed_before_the_delay_expires() {
-        let dir = tempfile::tempdir().unwrap();
-        // Huge delay, tiny byte threshold: groups flush as soon as anything is pending.
-        let w = Arc::new(wal(dir.path(), Duration::from_secs(5), true, 1));
-        let t = Instant::now();
-        let hs: Vec<_> = (0..4)
-            .map(|k| {
-                let w = Arc::clone(&w);
-                std::thread::spawn(move || {
-                    for i in 0..20 {
-                        w.append(RecordType::EventBatch, format!("{k}/{i}").as_bytes())
-                            .unwrap();
-                    }
-                })
-            })
-            .collect();
-        for h in hs {
-            h.join().unwrap();
-        }
-        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert_eq!(m.group_size.sum, f64::from(threads * per), "synced once");
+        assert_eq!(m.group_delay_seconds.count, m.group_size.count);
         assert_eq!(w.durable_seq(), w.last_seq());
     }
 }

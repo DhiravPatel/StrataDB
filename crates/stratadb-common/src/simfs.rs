@@ -33,6 +33,8 @@
 //! of its previously written bytes durable; a 512-byte sector is written
 //! atomically; unwritten regions read as zeros; storage honours flushes.
 
+pub mod journal;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
@@ -516,24 +518,29 @@ impl CrashImage {
                 chosen.insert(name.clone(), *ino);
             }
         }
-        let mut contents: HashMap<u64, Vec<u8>> = HashMap::new();
+        // The names of one inode (hard links) stay names of one file.
+        let mut written: HashMap<u64, PathBuf> = HashMap::new();
         for (name, ino) in chosen {
             if !name.parent().is_some_and(|d| dirs.contains(d)) {
                 continue;
             }
-            let content = contents.entry(ino).or_insert_with(|| {
-                let old = self
-                    .durable_files
-                    .get(&ino)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-                match (variant, self.current_files.get(&ino)) {
-                    (Variant::Durable, _) | (_, None) => old.to_vec(),
-                    (Variant::Current, Some(new)) => new.to_vec(),
-                    (Variant::Random(_), Some(new)) => mix(old, new, &mut rng),
-                }
-            });
-            fs::write(out.join(&name), &*content)?;
+            let path = out.join(&name);
+            if let Some(first) = written.get(&ino) {
+                fs::hard_link(first, &path)?;
+                continue;
+            }
+            let old = self
+                .durable_files
+                .get(&ino)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let content = match (variant, self.current_files.get(&ino)) {
+                (Variant::Durable, _) | (_, None) => old.to_vec(),
+                (Variant::Current, Some(new)) => new.to_vec(),
+                (Variant::Random(_), Some(new)) => mix(old, new, &mut rng),
+            };
+            fs::write(&path, content)?;
+            written.insert(ino, path);
         }
         Ok(())
     }
@@ -618,6 +625,33 @@ mod tests {
             assert_eq!(read(&d.join("a")).len(), len, "{label}");
             assert_eq!(d.join("b").exists(), b, "{label}");
         }
+
+        // Two names of one file are that after a crash too: what is synced
+        // under one name is durable under the other.
+        let linked = dir.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        enable(&linked, 10);
+        fs::write(linked.join("x"), b"data").unwrap();
+        fs::hard_link(linked.join("x"), linked.join("y")).unwrap();
+        crash_point("linked");
+        let imgs = disable();
+        let next = dir.path().join("linked2");
+        resume(&imgs[0], &next, 10).unwrap();
+        let ino = |n: &str| fs::metadata(next.join(n)).unwrap().ino();
+        assert_eq!(ino("x"), ino("y"));
+        let fx = fs::File::open(next.join("x")).unwrap();
+        crate::fsutil::sync_file(&fx, &next.join("x"), false).unwrap();
+        crate::fsutil::fsync_dir(&next).unwrap();
+        let imgs = disable();
+        let d = dir.path().join("linked3");
+        imgs.last()
+            .unwrap()
+            .materialize(Variant::Durable, &d)
+            .unwrap();
+        assert_eq!(
+            (read(&d.join("x")), read(&d.join("y"))),
+            (b"data".to_vec(), b"data".to_vec())
+        );
 
         // Replace-rename: `m` always holds the old or the new content.
         let _g2 = ();

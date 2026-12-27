@@ -69,7 +69,7 @@ impl Fetch {
             let Expr::Column(c) = x else { return };
             self.columns.extend(column_id(c));
             match c {
-                ColumnRef::Attr(k) => {
+                ColumnRef::Attr(k) | ColumnRef::Field(k, _) => {
                     self.attributes.keys.insert(k.clone());
                 }
                 ColumnRef::Resource(k) => {
@@ -135,8 +135,12 @@ impl Fetch {
         }
     }
 
-    fn describe(&self) -> String {
+    /// `built`: the keys are the columns of a built system table.
+    fn describe(&self, built: bool) -> String {
         let scope = |id: ColumnId, n: &ScopeNeeds| {
+            if built {
+                return n.keys.iter().cloned().collect::<Vec<_>>().join(", ");
+            }
             if n.whole {
                 return id.name().to_owned();
             }
@@ -332,13 +336,13 @@ impl Stages {
     }
 
     /// For `EXPLAIN`: what is read, in order.
-    pub(super) fn describe(&self) -> String {
+    pub(super) fn describe(&self, built: bool) -> String {
         let mut out = String::new();
         for s in self.stages.iter().filter(|s| !s.fetch.columns.is_empty()) {
             if !out.is_empty() {
                 out.push_str(", then for the rows left ");
             }
-            out.push_str(&s.fetch.describe());
+            out.push_str(&s.fetch.describe(built));
             out.push_str(match &s.step {
                 Step::Filter(..) => " (filter)",
                 Step::TopK(_) => " (top-k)",
@@ -597,11 +601,15 @@ impl Ctx<'_> {
             match &mut judge {
                 Some(judge) => {
                     let truth = judge(b, &rows, start, end - start)?;
-                    out.extend(
-                        rows.iter()
-                            .filter(|i| truth[**i - start] == Some(true))
-                            .map(|i| *i as u32),
-                    );
+                    if as_of.is_none() {
+                        crate::kernels::push_true(&truth, start, &mut out);
+                    } else {
+                        out.extend(
+                            rows.iter()
+                                .filter(|i| truth[**i - start] == Some(true))
+                                .map(|i| *i as u32),
+                        );
+                    }
                 }
                 None => out.extend(rows.iter().map(|i| *i as u32)),
             }
@@ -779,7 +787,7 @@ impl<'v> TopBy<'v> {
     fn column(&self, b: &'v Batch<'_>, rows: Vec<u32>, c: &ColumnRef) -> Result<Top> {
         let id = column_id(c).ok_or_else(|| Error::internal("sort key is not a column"))?;
         let scope = match c {
-            ColumnRef::Attr(key) => Some((Scope::Attributes, key)),
+            ColumnRef::Attr(key) | ColumnRef::Field(key, _) => Some((Scope::Attributes, key)),
             ColumnRef::Resource(key) => Some((Scope::Resource, key)),
             _ => None,
         };
@@ -791,7 +799,9 @@ impl<'v> TopBy<'v> {
                 return Ok(self.values(rows, |i| v[i].as_ref()));
             }
             return match b.col(id)? {
-                ColumnData::Maps(m) => Ok(self.values(rows, |i| m[i].get(key))),
+                ColumnData::Maps(m) => {
+                    Ok(self.values(rows, |i| crate::kernels::attribute(&m[i], key)))
+                }
                 _ => Err(Error::internal("expected map column")),
             };
         }

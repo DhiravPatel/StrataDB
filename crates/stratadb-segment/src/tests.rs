@@ -183,6 +183,130 @@ fn extensions_roundtrip_and_unknown_required_rejected() {
     );
 }
 
+/// Opening takes one read for a small file, a second one for the end of a
+/// larger one, and a third one for a footer that is longer than that.
+#[test]
+fn open_reads_the_footer_at_once() {
+    use stratadb_common::io::{IoEngine, PreadEngine};
+    let dir = tempfile::tempdir().unwrap();
+    let key = stratadb_crypto::StaticKeyProvider(stratadb_crypto::SecretKey::from_bytes([7; 32]));
+    let keys = stratadb_crypto::Keyring::create(dir.path(), &key).unwrap();
+    let small: Vec<Event> = (0..50).map(event).collect();
+    let mut large = small.clone();
+    for (i, e) in large.iter_mut().enumerate() {
+        e.body = Some(Value::Bytes(vec![i as u8; 4000]));
+    }
+    let long_footer = Extension {
+        tag: 7,
+        required: false,
+        data: (0..200_000u32).map(|i| i as u8).collect(),
+    };
+    for (events, ext, reads) in [
+        (&small, vec![], 1),
+        (&large, vec![], 2),
+        (&small, vec![long_footer.clone()], 3),
+    ] {
+        for keys in [None, Some(&keys)] {
+            let mut rows: Vec<RowRef<'_>> = events
+                .iter()
+                .enumerate()
+                .map(|(i, e)| RowRef {
+                    seq: i as u64 + 1,
+                    idx: 0,
+                    event: e.into(),
+                })
+                .collect();
+            let p = dir.path().join("s.sseg");
+            let opts = WriteOptions {
+                compress: false,
+                shred: false,
+            };
+            let w = write_segment_sealed(&p, 1, &tenant(), &mut rows, 0, ext.clone(), &opts, keys)
+                .unwrap();
+            let io = std::sync::Arc::new(PreadEngine::new(8));
+            let r = SegmentReader::open_with_io(&p, keys, io.clone()).unwrap();
+            if keys.is_none() {
+                assert_eq!(io.stats().reads, reads, "{} bytes", w.file_bytes);
+            }
+            assert_eq!(r.footer(), &w.footer);
+            assert_eq!(r.footer_crc(), w.footer_crc);
+            r.verify().unwrap();
+            assert_eq!(r.read_rows().unwrap().len(), 50);
+            if keys.is_some() {
+                continue;
+            }
+            // Damage in each part of the footer and in the trailer is found.
+            let bytes = std::fs::read(&p).unwrap();
+            let end = bytes.len();
+            for back in [1, 9, 13, 17, 100, 40_000, 80_000, 190_000] {
+                if ext.is_empty() && back > 100 {
+                    continue;
+                }
+                let mut b = bytes.clone();
+                b[end - back] ^= 1;
+                std::fs::write(&p, &b).unwrap();
+                let err = SegmentReader::open(&p).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Corruption, "{back} from the end");
+            }
+        }
+    }
+}
+
+/// Reading ahead must not make open depend on more than the header, footer and
+/// trailer: with damage in rows only, the database starts and the queries
+/// that need them fail.
+#[test]
+fn unreadable_rows_do_not_prevent_open() {
+    use stratadb_crypto::container::{seal_with_block, HEADER_LEN as SEAL, KIND_SEGMENT};
+    let dir = tempfile::tempdir().unwrap();
+    let key = stratadb_crypto::StaticKeyProvider(stratadb_crypto::SecretKey::from_bytes([7; 32]));
+    let keys = stratadb_crypto::Keyring::create(dir.path(), &key).unwrap();
+    // Smaller than what open reads at once, larger, and larger in few blocks.
+    for (body, block) in [(400, 4096usize), (4000, 4096), (4000, 65536)] {
+        let mut events: Vec<Event> = (0..50).map(event).collect();
+        for (i, e) in events.iter_mut().enumerate() {
+            e.body = Some(Value::Bytes(vec![i as u8; body]));
+        }
+        let mut rows: Vec<RowRef<'_>> = events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| RowRef {
+                seq: i as u64 + 1,
+                idx: 0,
+                event: e.into(),
+            })
+            .collect();
+        let p = dir.path().join("s.sseg");
+        let opts = WriteOptions {
+            compress: false,
+            shred: false,
+        };
+        write_segment_sealed(&p, 1, &tenant(), &mut rows, 0, vec![], &opts, None).unwrap();
+        let plain = std::fs::read(&p).unwrap();
+        let end = plain.len();
+        assert_eq!(end as u64 <= OPEN_READ_BYTES, body == 400);
+        let footer = u32::from_le_bytes(plain[end - 16..end - 12].try_into().unwrap()) as usize;
+        let sealed = seal_with_block(&keys, KIND_SEGMENT, &plain, block as u32).unwrap();
+        let mut only_rows = 0;
+        for i in 0..end.div_ceil(block) {
+            let mut b = sealed.clone();
+            b[SEAL + i * (block + 16)] ^= 1;
+            std::fs::write(&p, &b).unwrap();
+            let r = SegmentReader::open_with(&p, Some(&keys));
+            if i == 0 || (i + 1) * block > end - 16 - footer {
+                assert_eq!(r.unwrap_err().kind(), ErrorKind::Corruption, "{block} {i}");
+            } else {
+                assert_eq!(
+                    r.unwrap().verify().unwrap_err().kind(),
+                    ErrorKind::Corruption
+                );
+                only_rows += 1;
+            }
+        }
+        assert!(only_rows > 0);
+    }
+}
+
 #[test]
 fn file_names() {
     assert_eq!(parse_segment_file_name(&segment_file_name(42)), Some(42));

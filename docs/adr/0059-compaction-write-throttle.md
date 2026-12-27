@@ -93,7 +93,8 @@ took longer. Now:
   starts with the tenant that has the most small segments waiting, counted
   before the limits of a merge group, so passes that keep ending early
   still reach every tenant. A due flush also runs before a retention pass
-  starts. A retention pass itself is not split.
+  starts. A retention pass itself is not split (it is since ADR-0071: it ends
+  after the segment in progress).
 - **The bound:** a due flush waits for one merge, or one retention pass,
   at unthrottled speed.
 - **`async` durability:** the WAL sync ran on the same thread, so a flush
@@ -205,7 +206,8 @@ laptop's load average was 25–170.
   flush.
 - **Throttle reads and CPU of compaction (the rest of SYS-01-021):** reads
   share the page cache and are not the burst. CPU is bounded by the
-  single maintenance thread. Both are recorded as not done.
+  single maintenance thread. Both are recorded as not done (budgets for both
+  came with ADR-0071, off by default).
 
 ## Consequences
 - **What changes:** background rewrites take longer on fast-compacting
@@ -219,9 +221,8 @@ laptop's load average was 25–170.
   writers can still stall, and be rejected after 5 s, when the ingest
   memory region fills during one merge.
 - **Not done:**
-  - ending a retention pass early, or a merge before it is written, for a
-    due flush;
-  - CPU and read budgets for compaction;
+  - ending a merge before it is written, for a due flush (a retention pass
+    ends early since ADR-0071);
   - `sync_file_range` early writeback (SYS-04-021);
   - persisting a live change;
   - per-device rates (one data device per engine today).

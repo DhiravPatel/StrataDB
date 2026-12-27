@@ -1,6 +1,7 @@
 // Graph cards of the dashboard, drawn as SVG at their real size (no library).
 //
-//   const g = lineChart({ title: 'Server queries', series: ['Total', 'Running'], unit: 'count', tip: '…' });
+//   const g = lineChart({ title: 'Server queries', series: ['Total', 'Running'], unit: 'count', tip: '…',
+//     about: ['What is counted as Total.', '…'] });       about: one line per series, for the legend
 //   parent.append(g.el);  g.push([3, 1]);  g.push(null);   // null: a gap
 //   g.draw();  g.dispose();
 //   const p = pieChart({ label: 'Disk space' });      p.set([['Free', 10], ['Used', 5]]);
@@ -56,8 +57,8 @@ function axisOf(peak, unit, height) {
 
 const swatch = i => h('span', { class: `swatch s${i % 8}`, 'aria-hidden': 'true' });
 
-function legend(names) {
-  return h('div', { class: 'chart-legend' }, names.map((n, i) => h('span', { class: 'legend-item' }, swatch(i), n)));
+function legend(names, about) {
+  return h('div', { class: 'chart-legend' }, names.map((n, i) => h('span', { class: ['legend-item', about && 'explained'], 'data-tip': about && about[i] }, swatch(i), n)));
 }
 
 const MARKS = [
@@ -67,9 +68,10 @@ const MARKS = [
   (x, y) => `M${x} ${y - 3.5}l3.5 3.5-3.5 3.5-3.5-3.5z`,
 ];
 
-export function lineChart({ title, series, unit = 'count', tip, every = () => 0 }) {
+export function lineChart({ title, series, unit = 'count', tip, about, every = () => 0 }) {
   const samples = [];       // { at, values } or, for a gap, { at, values: null }
-  const plot = h('div', { class: 'chart-plot', tabindex: 0, role: 'img' });
+  // The name is there before the first drawing: the plot can have the focus already.
+  const plot = h('div', { class: 'chart-plot', tabindex: 0, role: 'img', 'aria-label': `${title}: no data yet`, 'aria-description': about && series.map((n, k) => `${n}: ${about[k]}`).join(' ') });
   const said = h('div', { class: 'visually-hidden', 'aria-live': 'polite' });
   let picked = null;        // the sample under the pointer or the arrow keys
   let area = null;          // { left, right, top, bottom } of the last drawing
@@ -168,7 +170,7 @@ export function lineChart({ title, series, unit = 'count', tip, every = () => 0 
   watch.observe(plot);
   return {
     el: h('section', { class: 'dash-card chart-card', 'aria-label': title },
-      h('div', { class: 'dash-card-head' }, h('h3', { 'data-tip': tip }, title), legend(series)), plot, said),
+      h('div', { class: 'dash-card-head' }, h('h3', { 'data-tip': tip }, title), legend(series, about)), plot, said),
     draw,
     push(values) {
       const at = Date.now();

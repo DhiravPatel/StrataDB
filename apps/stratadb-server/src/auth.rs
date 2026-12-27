@@ -225,7 +225,9 @@ impl TokenStore {
 
     fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fsutil::create_dir_durable(parent)?;
+            // It may be what a process left that was killed right after it
+            // created it: the token must not be lost with it.
+            fsutil::adopt_dir_durable(parent)?;
         }
         let mut tokens: Vec<TokenRecord> = self.by_id.values().cloned().collect();
         tokens.sort_by(|a, b| a.id.cmp(&b.id));

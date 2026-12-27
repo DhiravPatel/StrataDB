@@ -12,7 +12,7 @@ and where the archived benchmark artifacts are.
 | Highest level whose mechanisms exist | L0 (measurement system: harness, manifests, ledger, open-loop load and regression detection exist), *not achieved* |
 | Why L0 is not achieved | L0 must pass on HW-REF-1. No HW-REF-1 runner exists, CI has no dedicated runner (STRATA-SYS-19-006), and "all VIII.1 stage metrics exported" is partial (no schema-resolution or partition-routing stages, because those stages do not exist yet) |
 | Hardware used for all published numbers | HW-REF-7: shared developer laptop, Apple M4, 10 cores, macOS |
-| Correctness, durability and isolation tests | all passing in the nightly run of 2026-12-25 on Linux; the 39 ignored tests are measurements (29), writers of golden files and fuzz seeds (8) and checks that need a Linux cgroup (2) |
+| Correctness, durability and isolation tests | all passing on Linux in CI run 51984137015 (`f817f26`); the work after it has run on macOS only (NEXT_SESSION.md). The 39 ignored tests are measurements (29), writers of golden files and fuzz seeds (8) and checks that need a Linux cgroup (2) |
 | Archived artifacts | `benchmarks/reports/`. 18 of the 42 reports have no raw data committed: all from 2026-11-28 on, and 2026-11-27-string-kernels. P0 runs: `benchmarks/reports/2026-11-26-p0-measurement-system/` |
 
 ### Unmet targets

@@ -55,7 +55,11 @@
   EXPLAIN and not paginated.
 - **On a hit:** the asking query's own `max_result_rows` still applies.
   Stats report `result_from_cache`, `result_cache_age` and the original
-  `rows_scanned` as `rows_from_cache`.
+  `rows_scanned` as `rows_from_cache` (with the rows it took from cached
+  partials itself). The numbers of estimated results
+  (`distinct_estimated`, `quantile_estimated`, `quantile_folded`,
+  `top_k_estimated`) and `distinct_values_held` are those of the original
+  execution.
 - **Bounds and accounting:** as ADR-0045, a byte-bounded SLRU, entries over
   1/16 of the capacity skipped, and charging to the cache memory region
   (capped at it in the server).

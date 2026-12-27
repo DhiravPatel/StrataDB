@@ -299,6 +299,7 @@ fn check_tls(cfg: &stratadb_server::config::Resolved, r: &mut Report) {
 }
 
 fn check_backups(
+    data_dir: &Path,
     cfg: &stratadb_server::config::Resolved,
     max_age: std::time::Duration,
     r: &mut Report,
@@ -310,6 +311,13 @@ fn check_backups(
             "no backup directory configured ([backup] dir); a single node cannot survive loss of its disk without backups",
         );
     };
+    // Backups are refused there (ADR-0070), whatever their name.
+    let any = root.join("strata-doctor");
+    if let Err(e) = stratadb_storage::check_backup_destination(&any, data_dir) {
+        if e.kind() == stratadb_common::ErrorKind::InvalidInput {
+            return r.add("backups", "warn", format!("no backup can be made: {e}"));
+        }
+    }
     let mut newest: Option<(i64, String)> = None;
     let mut bad = Vec::new();
     let mut unfinished = Vec::new();
@@ -499,7 +507,7 @@ pub fn run(dir: &Path, key: Option<&dyn stratadb_crypto::KeyProvider>, opts: &Op
     check_memory(cfg.as_ref(), &mut r);
     if let Some(c) = &cfg {
         check_tls(c, &mut r);
-        check_backups(c, opts.max_backup_age, &mut r);
+        check_backups(dir, c, opts.max_backup_age, &mut r);
     }
 
     // Lock: is a server/CLI using the directory right now?
@@ -752,10 +760,33 @@ pub fn run(dir: &Path, key: Option<&dyn stratadb_crypto::KeyProvider>, opts: &Op
             None => r.add("tokens", "warn", "cannot stat token store"),
         }
     }
-    match stratadb_server::audit::verify(dir) {
-        Ok(0) => r.add("audit", "ok", "no audit log"),
-        Ok(n) => r.add("audit", "ok", format!("hash chain intact ({n} records)")),
-        Err(e) => r.add("audit", "fail", e.to_string()),
-    }
+    check_audit(dir, &mut r);
     r
+}
+
+fn check_audit(dir: &Path, r: &mut Report) {
+    let s = match stratadb_server::audit::check(dir) {
+        Ok(s) if s.files == 0 && s.broken.is_none() => return r.add("audit", "ok", "no audit log"),
+        Ok(s) => s,
+        // A process holds the lock, or a rotated file was just removed.
+        Err(e) if e.is_retryable() => return r.add("audit", "warn", e.to_string()),
+        Err(e) => return r.add("audit", "fail", e.to_string()),
+    };
+    let size = format!("{} files, {} bytes", s.files, s.bytes);
+    if let Some(e) = s.broken {
+        return r.add("audit", "fail", format!("{e} ({size})"));
+    }
+    let intact = format!("hash chain intact ({} records, {size})", s.records);
+    if s.torn_bytes == 0 {
+        return r.add("audit", "ok", intact);
+    }
+    r.add(
+        "audit",
+        "warn",
+        format!(
+            "{intact}; {} bytes at the end are a record cut off by a crash, which the next \
+             server start or token command moves to a separate file",
+            s.torn_bytes
+        ),
+    );
 }

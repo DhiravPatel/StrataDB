@@ -8,9 +8,12 @@
 //! Verified against binaries produced by `protoc --encode`
 //! (tests/fixtures/otlp).
 
+use std::rc::Rc;
+
 use stratadb_common::{Error, Result, TenantId};
 
-use crate::otlp::{map_export_request, OtlpBatch};
+use crate::budget::{MemoryBudget, Meter, Unlimited};
+use crate::otlp::{map_export_request, within, OtlpBatch};
 use crate::tape::{Node, Tape};
 use crate::validate::Limits;
 
@@ -113,7 +116,7 @@ fn any_value<'a>(b: &'a [u8], depth: usize, out: &mut Tape<'a>) -> Result<()> {
         return Err(bad("AnyValue nested too deeply"));
     }
     let mut r = R::new(b);
-    let at = out.open();
+    let at = out.open()?;
     while !r.done() {
         let (f, wt) = r.key()?;
         if !(1..=7).contains(&f) {
@@ -125,39 +128,39 @@ fn any_value<'a>(b: &'a [u8], depth: usize, out: &mut Tape<'a>) -> Result<()> {
         match f {
             1 => {
                 R::expect(wt, 2, "string_value")?;
-                out.push_str("stringValue");
-                out.push_str(r.string()?);
+                out.push_str("stringValue")?;
+                out.push_str(r.string()?)?;
             }
             2 => {
                 R::expect(wt, 0, "bool_value")?;
-                out.push_str("boolValue");
-                out.push(Node::Bool(r.varint()? != 0));
+                out.push_str("boolValue")?;
+                out.push(Node::Bool(r.varint()? != 0))?;
             }
             3 => {
                 R::expect(wt, 0, "int_value")?;
-                out.push_str("intValue");
-                out.push(Node::Int(r.varint()? as i64));
+                out.push_str("intValue")?;
+                out.push(Node::Int(r.varint()? as i64))?;
             }
             4 => {
                 R::expect(wt, 1, "double_value")?;
-                out.push_str("doubleValue");
+                out.push_str("doubleValue")?;
                 // NaN/Inf: rejected by validation
-                out.push(Node::Float(f64::from_le_bytes(r.fixed::<8>()?)));
+                out.push(Node::Float(f64::from_le_bytes(r.fixed::<8>()?)))?;
             }
             5 => {
                 R::expect(wt, 2, "array_value")?;
-                out.push_str("arrayValue");
+                out.push_str("arrayValue")?;
                 values(r.bytes()?, depth + 1, out, any_value)?;
             }
             6 => {
                 R::expect(wt, 2, "kvlist_value")?;
-                out.push_str("kvlistValue");
+                out.push_str("kvlistValue")?;
                 values(r.bytes()?, depth + 1, out, key_value)?;
             }
             _ => {
                 R::expect(wt, 2, "bytes_value")?;
-                out.push_str("bytesValue");
-                out.push(Node::Bytes(r.bytes()?));
+                out.push_str("bytesValue")?;
+                out.push(Node::Bytes(r.bytes()?))?;
             }
         }
     }
@@ -174,9 +177,9 @@ fn values<'a>(
     item: fn(&'a [u8], usize, &mut Tape<'a>) -> Result<()>,
 ) -> Result<()> {
     let mut r = R::new(b);
-    let at = out.open();
-    out.push_str("values");
-    let list = out.open();
+    let at = out.open()?;
+    out.push_str("values")?;
+    let list = out.open()?;
     while !r.done() {
         match r.key()? {
             (1, 2) => item(r.bytes()?, depth, out)?,
@@ -192,20 +195,20 @@ fn values<'a>(
 fn key_value<'a>(b: &'a [u8], depth: usize, out: &mut Tape<'a>) -> Result<()> {
     let mut r = R::new(b);
     let mut key = "";
-    let at = out.open();
+    let at = out.open()?;
     while !r.done() {
         match r.key()? {
             (1, 2) => key = r.string()?,
             (2, 2) => {
                 out.clear_open(at);
-                out.push_str("value");
+                out.push_str("value")?;
                 any_value(r.bytes()?, depth + 1, out)?;
             }
             (_, wt) => r.skip(wt)?,
         }
     }
-    out.push_str("key");
-    out.push_str(key);
+    out.push_str("key")?;
+    out.push_str(key)?;
     out.close_object(at);
     Ok(())
 }
@@ -213,17 +216,18 @@ fn key_value<'a>(b: &'a [u8], depth: usize, out: &mut Tape<'a>) -> Result<()> {
 /// Close the object at `at`, adding the key-values collected in `attrs`
 /// (leaving it empty). Protobuf may interleave a repeated field with others,
 /// so its items are collected apart.
-fn close_with_attributes<'a>(out: &mut Tape<'a>, at: usize, attrs: &mut Tape<'a>) {
-    out.push_str("attributes");
-    let list = out.open();
-    out.append(attrs);
+fn close_with_attributes<'a>(out: &mut Tape<'a>, at: usize, attrs: &mut Tape<'a>) -> Result<()> {
+    out.push_str("attributes")?;
+    let list = out.open()?;
+    out.append(attrs)?;
     out.close_array(list);
     out.close_object(at);
+    Ok(())
 }
 
 fn log_record<'a>(b: &'a [u8], out: &mut Tape<'a>, attrs: &mut Tape<'a>) -> Result<()> {
     let mut r = R::new(b);
-    let at = out.open();
+    let at = out.open()?;
     while !r.done() {
         let (f, wt) = r.key()?;
         match f {
@@ -233,22 +237,22 @@ fn log_record<'a>(b: &'a [u8], out: &mut Tape<'a>, attrs: &mut Tape<'a>) -> Resu
                     "timeUnixNano"
                 } else {
                     "observedTimeUnixNano"
-                });
-                out.push(Node::uint(u64::from_le_bytes(r.fixed::<8>()?)));
+                })?;
+                out.push(Node::uint(u64::from_le_bytes(r.fixed::<8>()?)))?;
             }
             2 => {
                 R::expect(wt, 0, "severity_number")?;
-                out.push_str("severityNumber");
-                out.push(Node::Int(i64::from(r.varint()? as i32)));
+                out.push_str("severityNumber")?;
+                out.push(Node::Int(i64::from(r.varint()? as i32)))?;
             }
             3 => {
                 R::expect(wt, 2, "severity_text")?;
-                out.push_str("severityText");
-                out.push_str(r.string()?);
+                out.push_str("severityText")?;
+                out.push_str(r.string()?)?;
             }
             5 => {
                 R::expect(wt, 2, "body")?;
-                out.push_str("body");
+                out.push_str("body")?;
                 any_value(r.bytes()?, 1, out)?;
             }
             6 => {
@@ -257,38 +261,37 @@ fn log_record<'a>(b: &'a [u8], out: &mut Tape<'a>, attrs: &mut Tape<'a>) -> Resu
             }
             7 => {
                 R::expect(wt, 0, "dropped_attributes_count")?;
-                out.push_str("droppedAttributesCount");
-                out.push(Node::uint(r.varint()?));
+                out.push_str("droppedAttributesCount")?;
+                out.push(Node::uint(r.varint()?))?;
             }
             8 => {
                 R::expect(wt, 5, "flags")?;
-                out.push_str("flags");
-                out.push(Node::Int(i64::from(u32::from_le_bytes(r.fixed::<4>()?))));
+                out.push_str("flags")?;
+                out.push(Node::Int(i64::from(u32::from_le_bytes(r.fixed::<4>()?))))?;
             }
             9 | 10 => {
                 R::expect(wt, 2, "trace/span id")?;
-                out.push_str(if f == 9 { "traceId" } else { "spanId" });
-                out.push(Node::Str(hex(r.bytes()?).into()));
+                out.push_str(if f == 9 { "traceId" } else { "spanId" })?;
+                out.push(Node::Str(hex(r.bytes()?).into()))?;
             }
             12 => {
                 R::expect(wt, 2, "event_name")?;
-                out.push_str("eventName");
-                out.push_str(r.string()?);
+                out.push_str("eventName")?;
+                out.push_str(r.string()?)?;
             }
             _ => r.skip(wt)?,
         }
     }
-    close_with_attributes(out, at, attrs);
-    Ok(())
+    close_with_attributes(out, at, attrs)
 }
 
 fn scope_logs<'a>(b: &'a [u8], out: &mut Tape<'a>, attrs: &mut Tape<'a>) -> Result<()> {
     let mut r = R::new(b);
-    let mut scope = Tape::default();
-    let scope_at = scope.open();
-    let at = out.open();
-    out.push_str("logRecords");
-    let records = out.open();
+    let mut scope = Tape::new(&out.meter);
+    let scope_at = scope.open()?;
+    let at = out.open()?;
+    out.push_str("logRecords")?;
+    let records = out.open()?;
     while !r.done() {
         match r.key()? {
             (1, 2) => {
@@ -296,36 +299,36 @@ fn scope_logs<'a>(b: &'a [u8], out: &mut Tape<'a>, attrs: &mut Tape<'a>) -> Resu
                 while !s.done() {
                     match s.key()? {
                         (1, 2) => {
-                            scope.push_str("name");
-                            scope.push_str(s.string()?);
+                            scope.push_str("name")?;
+                            scope.push_str(s.string()?)?;
                         }
                         (2, 2) => {
-                            scope.push_str("version");
-                            scope.push_str(s.string()?);
+                            scope.push_str("version")?;
+                            scope.push_str(s.string()?)?;
                         }
                         (3, 2) => key_value(s.bytes()?, 1, attrs)?,
                         (_, wt) => s.skip(wt)?,
                     }
                 }
-                close_with_attributes(&mut scope, scope_at, attrs);
+                close_with_attributes(&mut scope, scope_at, attrs)?;
             }
             (2, 2) => log_record(r.bytes()?, out, attrs)?,
             (_, wt) => r.skip(wt)?,
         }
     }
     out.close_array(records);
-    out.push_str("scope");
-    out.append(&mut scope);
+    out.push_str("scope")?;
+    out.append(&mut scope)?;
     out.close_object(at);
     Ok(())
 }
 
 fn resource_logs<'a>(b: &'a [u8], out: &mut Tape<'a>, attrs: &mut Tape<'a>) -> Result<()> {
     let mut r = R::new(b);
-    let mut resource = Tape::default();
-    let at = out.open();
-    out.push_str("scopeLogs");
-    let scopes = out.open();
+    let mut resource = Tape::new(&out.meter);
+    let at = out.open()?;
+    out.push_str("scopeLogs")?;
+    let scopes = out.open()?;
     while !r.done() {
         match r.key()? {
             (1, 2) => {
@@ -342,21 +345,21 @@ fn resource_logs<'a>(b: &'a [u8], out: &mut Tape<'a>, attrs: &mut Tape<'a>) -> R
         }
     }
     out.close_array(scopes);
-    out.push_str("resource");
-    let resource_at = out.open();
-    close_with_attributes(out, resource_at, &mut resource);
+    out.push_str("resource")?;
+    let resource_at = out.open()?;
+    close_with_attributes(out, resource_at, &mut resource)?;
     out.close_object(at);
     Ok(())
 }
 
 /// Decode `ExportLogsServiceRequest` into its OTLP/JSON shape.
-fn decode_export_request(b: &[u8]) -> Result<Tape<'_>> {
+fn decode_export_request<'a>(b: &'a [u8], meter: &Rc<Meter<'a>>) -> Result<Tape<'a>> {
     let mut r = R::new(b);
-    let mut out = Tape::default();
-    let mut attrs = Tape::default();
-    let at = out.open();
-    out.push_str("resourceLogs");
-    let list = out.open();
+    let mut out = Tape::new(meter);
+    let mut attrs = Tape::new(meter);
+    let at = out.open()?;
+    out.push_str("resourceLogs")?;
+    let list = out.open()?;
     while !r.done() {
         match r.key()? {
             (1, 2) => resource_logs(r.bytes()?, &mut out, &mut attrs)?,
@@ -376,7 +379,21 @@ pub fn events_from_protobuf(
     ingest_time: i64,
     lim: &Limits,
 ) -> Result<OtlpBatch> {
-    map_export_request(&mut decode_export_request(body)?, tenant, ingest_time, lim)
+    events_from_protobuf_within(body, tenant, ingest_time, lim, &mut Unlimited)
+}
+
+/// [`events_from_protobuf`], its memory granted by `budget`.
+pub fn events_from_protobuf_within(
+    body: &[u8],
+    tenant: &TenantId,
+    ingest_time: i64,
+    lim: &Limits,
+    budget: &mut dyn MemoryBudget,
+) -> Result<OtlpBatch> {
+    within(budget, body.len(), |meter| {
+        let mut t = decode_export_request(body, meter)?;
+        map_export_request(&mut t, tenant, ingest_time, lim)
+    })
 }
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -428,6 +445,10 @@ pub fn encode_status(code: i32, message: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::{Severity, Value};
+
+    fn decode(b: &[u8]) -> Result<Tape<'_>> {
+        decode_export_request(b, &Rc::new(Meter::unlimited()))
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(format!(
@@ -502,13 +523,10 @@ mod tests {
     fn rejects_malformed_input_without_panicking() {
         let good = fixture("request.binpb");
         for cut in 0..good.len() {
-            let _ = decode_export_request(&good[..cut]);
+            let _ = decode(&good[..cut]);
         }
-        assert!(decode_export_request(&[0x0b]).is_err(), "group wire type");
-        assert!(
-            decode_export_request(&[0x0a, 0x05, 0x01]).is_err(),
-            "length beyond input"
-        );
+        assert!(decode(&[0x0b]).is_err(), "group wire type");
+        assert!(decode(&[0x0a, 0x05, 0x01]).is_err(), "length beyond input");
         // Deeply nested arrays are bounded.
         let mut v: Vec<u8> = vec![];
         for _ in 0..100 {
@@ -525,6 +543,6 @@ mod tests {
         // Unknown fields are skipped.
         let mut with_unknown = good.clone();
         with_unknown.extend_from_slice(&[0x98, 0x06, 0x07]); // field 99 varint
-        assert!(decode_export_request(&with_unknown).is_ok());
+        assert!(decode(&with_unknown).is_ok());
     }
 }

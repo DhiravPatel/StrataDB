@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use hyper_util::service::TowerToHyperService;
 use serde_json::{json, Value};
 use stratadb_common::TenantId;
 use stratadb_server::auth::{Permission, TokenStore};
-use stratadb_server::net::{self, ConnLimits};
+use stratadb_server::net::{self, ClientListener, ConnLimits, ConnStats};
 use stratadb_server::query_log::{QueryLog, QueryLogConfig};
 use stratadb_server::{router, AppState, ServerConfig};
 use stratadb_storage::{Durability, Engine, EngineOptions};
@@ -31,25 +32,50 @@ const STUCK: Duration = Duration::from_secs(60);
 
 struct Serving {
     addr: SocketAddr,
+    stats: Arc<ConnStats>,
     stop: oneshot::Sender<()>,
     /// Connections closed at the shutdown deadline.
     done: JoinHandle<usize>,
 }
 
-async fn serve(app: Router, limits: ConnLimits) -> Serving {
+async fn serve(app: Router, limits: ConnLimits, stats: Arc<ConnStats>) -> Serving {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
+    let counted = Arc::clone(&stats);
     let done = tokio::spawn(async move {
-        net::serve(listener, app, &limits, async {
+        let listener = ClientListener::new(listener, &limits, Arc::clone(&counted));
+        net::serve(listener, app, &limits, &counted, async {
             let _ = stopped.await;
         })
         .await
     });
-    Serving { addr, stop, done }
+    Serving {
+        addr,
+        stats,
+        stop,
+        done,
+    }
 }
 
-/// `/` answers at once, `/slow` after a second, `/never` not at all.
+impl Serving {
+    /// The value of one series of the connection metrics.
+    fn metric(&self, series: &str) -> u64 {
+        let mut text = String::new();
+        self.stats.render(&mut text);
+        text.lines()
+            .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("no {series} in {text}"))
+            .parse()
+            .unwrap()
+    }
+}
+
+/// Well over what the socket buffers on both sides hold together.
+const BIG: usize = 1_500_000;
+
+/// `/` answers at once, `/slow` after a second, `/never` not at all; `/big`
+/// has [`BIG`] bytes.
 async fn toy(limits: ConnLimits) -> Serving {
     let app = Router::new()
         .route("/", get(|| async { "hello" }))
@@ -60,8 +86,9 @@ async fn toy(limits: ConnLimits) -> Serving {
                 "slow"
             }),
         )
-        .route("/never", get(std::future::pending::<&'static str>));
-    serve(app, limits).await
+        .route("/never", get(std::future::pending::<&'static str>))
+        .route("/big", get(|| async { vec![b'x'; BIG] }));
+    serve(app, limits, Arc::default()).await
 }
 
 /// One keep-alive request; the response is read up to the end of `want`.
@@ -93,6 +120,7 @@ async fn until_closed(c: &mut TcpStream) -> Vec<u8> {
 async fn slow_heads_and_idle_connections_are_closed() {
     let s = toy(ConnLimits {
         head_timeout: Duration::from_millis(400),
+        keep_alive_timeout: Duration::from_millis(400),
         ..ConnLimits::default()
     })
     .await;
@@ -119,6 +147,112 @@ async fn slow_heads_and_idle_connections_are_closed() {
     // The connection is reused, then closed once idle for that long.
     get_ok(&mut c, "/", "hello").await;
     assert!(until_closed(&mut c).await.is_empty());
+    let closed = |limit| s.metric(&format!("strata_net_timeouts_total{{limit=\"{limit}\"}}"));
+    assert_eq!((closed("head"), closed("keep_alive")), (1, 1));
+    assert_eq!(s.metric("strata_net_connections_total"), 2);
+}
+
+/// Each limit is short while the other cannot be reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connections_and_late_heads_have_limits_of_their_own() {
+    let short = Duration::from_secs(1);
+    let s = toy(ConnLimits {
+        head_timeout: STUCK,
+        keep_alive_timeout: short,
+        ..ConnLimits::default()
+    })
+    .await;
+    // A new connection has the time of a head, not of an idle connection.
+    let mut c = TcpStream::connect(s.addr).await.unwrap();
+    tokio::time::sleep(2 * short).await;
+    get_ok(&mut c, "/", "hello").await;
+    // A head that began in time may take longer than the idle limit.
+    c.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    tokio::time::sleep(2 * short).await;
+    c.write_all(b"Host: x\r\n\r\n").await.unwrap();
+    let mut buf = [0u8; 1024];
+    let n = timeout(STUCK, c.read(&mut buf)).await.unwrap().unwrap();
+    assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+    // Then silence.
+    let started = Instant::now();
+    assert!(until_closed(&mut c).await.is_empty());
+    assert!(started.elapsed() < STUCK / 2);
+
+    let s = toy(ConnLimits {
+        head_timeout: short,
+        keep_alive_timeout: STUCK,
+        ..ConnLimits::default()
+    })
+    .await;
+    let mut c = TcpStream::connect(s.addr).await.unwrap();
+    get_ok(&mut c, "/", "hello").await;
+    // Idle for longer than a head may take.
+    tokio::time::sleep(2 * short).await;
+    get_ok(&mut c, "/", "hello").await;
+    // Half a head.
+    let started = Instant::now();
+    c.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    assert!(until_closed(&mut c).await.is_empty());
+    assert!(started.elapsed() < STUCK / 2);
+    assert_eq!(s.metric("strata_net_timeouts_total{limit=\"head\"}"), 1);
+}
+
+/// While a client empties its receive buffer the server sees no progress,
+/// here for about 5 s (measured on macOS), longer than the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_but_steady_reader_gets_its_whole_response() {
+    const PER_SECOND: usize = 64 * 1024;
+    let s = toy(ConnLimits {
+        write_stall_timeout: Duration::from_secs(3),
+        ..ConnLimits::default()
+    })
+    .await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 * 1024).unwrap();
+    let mut c = socket.connect(s.addr).await.unwrap();
+    c.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; PER_SECOND / 20];
+    let mut got = 0;
+    let started = Instant::now();
+    loop {
+        let n = timeout(STUCK, c.read(&mut buf)).await.unwrap().unwrap();
+        if n == 0 {
+            break;
+        }
+        got += n;
+        let due = started + Duration::from_secs_f64(got as f64 / PER_SECOND as f64);
+        tokio::time::sleep_until(due.into()).await;
+    }
+    assert!(got > BIG, "cut off after {got} of {BIG} bytes");
+    assert_eq!(
+        s.metric("strata_net_timeouts_total{limit=\"write_stall\"}"),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_reads_a_byte_now_and_then_is_cut_off() {
+    let limit = Duration::from_millis(500);
+    let app = Router::new().route("/huge", get(|| async { vec![b'x'; 64 << 20] }));
+    let limits = ConnLimits {
+        write_stall_timeout: limit,
+        ..ConnLimits::default()
+    };
+    let s = serve(app, limits, Arc::default()).await;
+    let mut c = TcpStream::connect(s.addr).await.unwrap();
+    c.write_all(b"GET /huge HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let mut byte = [0u8; 1];
+    while s.metric("strata_net_timeouts_total{limit=\"write_stall\"}") == 0 {
+        assert!(started.elapsed() < STUCK, "still served");
+        timeout(STUCK, c.read(&mut byte)).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started.elapsed() >= limit);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -143,6 +277,8 @@ async fn connections_beyond_the_cap_wait_for_a_free_one() {
     assert!(!third.is_finished(), "a third connection was served");
     held.pop();
     timeout(STUCK, third).await.unwrap().unwrap();
+    // Twice if the free place was noticed before the third client took it.
+    assert!((1..=2).contains(&s.metric("strata_net_connections_full_total")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -190,6 +326,7 @@ async fn shutdown_waits_for_requests_up_to_the_deadline() {
 struct Db {
     s: Serving,
     state: AppState,
+    log: Arc<QueryLog>,
     token: String,
     ops: String,
     _dir: tempfile::TempDir,
@@ -217,15 +354,17 @@ async fn db(rows: usize, conn: ConnLimits) -> Db {
     let mut o = EngineOptions::new(&data);
     o.wal.durability = Durability::Async;
     o.background = false;
-    let log = QueryLog::open(
-        &data,
-        &o,
-        &QueryLogConfig {
-            flush_interval: Duration::from_millis(20),
-            ..QueryLogConfig::default()
-        },
-    )
-    .unwrap();
+    let log = Arc::new(
+        QueryLog::open(
+            &data,
+            &o,
+            &QueryLogConfig {
+                flush_interval: Duration::from_millis(20),
+                ..QueryLogConfig::default()
+            },
+        )
+        .unwrap(),
+    );
     let engine = Arc::new(Engine::open(o).unwrap());
     let state = AppState::new(
         engine,
@@ -237,11 +376,12 @@ async fn db(rows: usize, conn: ConnLimits) -> Db {
             ..ServerConfig::default()
         },
     )
-    .with_query_log(Arc::new(log));
-    let s = serve(router(state.clone()), conn).await;
+    .with_query_log(Arc::clone(&log));
+    let s = serve(router(state.clone()), conn, state.conn_stats()).await;
     let d = Db {
         s,
         state,
+        log,
         token,
         ops,
         _dir: dir,
@@ -312,8 +452,15 @@ impl Db {
 
     /// The statuses recorded for a query in `system.query_log`.
     async fn logged(&self, id: &str) -> Vec<String> {
-        // Entries are written every 20 ms.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // A query is recorded when it ends, and written a little later.
+        let c = self.log.counters();
+        let written = async {
+            self.state.queries_finished().await;
+            while c.written.load(Ordering::Relaxed) < c.recorded.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(STUCK, written).await.unwrap();
         let sql = format!(
             "SELECT attributes['status'] AS s FROM system.query_log WHERE event_id = '{id}'"
         );
@@ -455,14 +602,19 @@ async fn a_shutdown_past_its_deadline_cancels_and_records_queries() {
     assert!(started.elapsed() < Duration::from_secs(10));
     // A second listener on the same state reads the log.
     let d = Db {
-        s: serve(router(d.state.clone()), ConnLimits::default()).await,
+        s: serve(
+            router(d.state.clone()),
+            ConnLimits::default(),
+            Arc::default(),
+        )
+        .await,
         ..d
     };
     assert_eq!(d.logged("last").await, ["cancelled"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_body_that_does_not_arrive_is_a_408() {
+async fn a_body_that_does_not_arrive_is_refused() {
     let d = db(
         0,
         ConnLimits {
@@ -471,7 +623,12 @@ async fn a_body_that_does_not_arrive_is_a_408() {
         },
     )
     .await;
-    for path in ["/api/v1/ingest", "/api/v1/query", "/v1/logs"] {
+    // OTLP exporters repeat a 503, but not a 408 (ADR-0073).
+    for (path, status) in [
+        ("/api/v1/ingest", "408"),
+        ("/api/v1/query", "408"),
+        ("/v1/logs", "503"),
+    ] {
         let mut c = TcpStream::connect(d.s.addr).await.unwrap();
         let head = format!(
             "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
@@ -479,13 +636,21 @@ async fn a_body_that_does_not_arrive_is_a_408() {
         );
         c.write_all(head.as_bytes()).await.unwrap();
         let text = String::from_utf8(until_closed(&mut c).await).unwrap();
-        assert!(text.starts_with("HTTP/1.1 408"), "{path}: {text}");
+        assert!(
+            text.starts_with(&format!("HTTP/1.1 {status}")),
+            "{path}: {text}"
+        );
         let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(
             body["message"].as_str().unwrap().contains("did not arrive"),
             "{path}: {body}"
         );
     }
+    let (_, metrics) = d.call("GET", "/api/v1/metrics", &d.ops, "").await;
+    assert!(
+        metrics.contains("strata_net_timeouts_total{limit=\"body\"} 3\n"),
+        "{metrics}"
+    );
 }
 
 /// The real binary: SIGTERM with a connection that never finishes its

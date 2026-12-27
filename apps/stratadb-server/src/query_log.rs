@@ -129,6 +129,7 @@ impl Entry<'_> {
             a.insert("cpu_us".into(), us(s.cpu));
             a.insert("rows_scanned".into(), int(s.rows_scanned));
             a.insert("rows_matched".into(), int(s.rows_matched));
+            a.insert("rows_materialized".into(), int(s.rows_materialized));
             a.insert("bytes_read".into(), int(s.bytes_read));
             a.insert("segments_total".into(), int(s.segments_total as u64));
             a.insert("segments_scanned".into(), int(s.segments_scanned as u64));
@@ -136,12 +137,18 @@ impl Entry<'_> {
             a.insert("memory_peak".into(), int(s.peak_memory_bytes as u64));
             a.insert("memory_reserved_peak".into(), int(s.memory_reserved_peak));
             a.insert("scan_workers".into(), int(s.scan_workers as u64));
-            if let Some((rows, _)) = self.estimate {
-                // Estimated vs actual rows (STRATA-SYS-12-004).
-                a.insert(
-                    "q_error".into(),
-                    Value::Float(crate::telemetry::q_error(rows, s.rows_scanned)),
-                );
+            // Values held by count(DISTINCT x), and approx_top_k results
+            // that are estimates (ADR-0064, ADR-0065).
+            a.insert("distinct_values_held".into(), int(s.distinct_values_held));
+            a.insert("top_k_estimated".into(), int(s.top_k_estimated));
+            // Temporary files (ADR-0066): which queries outgrow their memory.
+            a.insert("spill_bytes".into(), int(s.spill_bytes));
+            a.insert("spill_partitions".into(), int(s.spill_partitions));
+            a.insert("spill_runs".into(), int(s.spill_runs));
+            a.insert("spill_us".into(), us(s.spill_time));
+            // Estimated vs actual rows (STRATA-SYS-12-004).
+            if let Some(q) = self.estimate.and_then(|(rows, _)| s.scan_q_error(rows)) {
+                a.insert("q_error".into(), Value::Float(q));
             }
         }
         if let Some((rows, ms)) = self.estimate {

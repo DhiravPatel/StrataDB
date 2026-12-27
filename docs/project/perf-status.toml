@@ -172,7 +172,7 @@ note = "shared MPMC queues behind a mutex, not per-worker SPSC queues with cache
 [req."STRATA-SYS-03-014"]
 status = "IMPLEMENTED"
 evidence = "apps/stratadb-server/src/lib.rs ThreadPlan (net + scan + blocking + 7 <= 2 x cpus + 32, enforced at config resolution; test thread_plan_respects_the_budget); thread registry crates/stratadb-common/src/threads.rs; GET /api/v1/admin/threads (role, name, CPU time, affinity) + strata_threads metrics"
-note = "inventory is an HTTP endpoint (no SQL system tables yet); CPU time is self-recorded by each thread; affinity is always `unpinned` (no pinning)"
+note = "inventory is an HTTP endpoint (no system.threads table); CPU time is self-recorded by each thread; affinity is always `unpinned` (no pinning)"
 
 [req."STRATA-SYS-03-002"]
 status = "PARTIAL"
@@ -197,7 +197,7 @@ note = "engine writes are not yet routed through it (they use failpoints + the s
 [req."STRATA-SYS-05-001"]
 status = "PARTIAL"
 evidence = "system allocator, named in every benchmark manifest (apps/stratadb-bench/src/manifest.rs)"
-note = "no system.build_info table"
+note = "system.build_info exists (ADR-0067) but does not name the allocator"
 
 [req."STRATA-SYS-07-001"]
 status = "IMPLEMENTED"
@@ -218,7 +218,7 @@ evidence = "WAL reclamation after flush (crates/stratadb-storage/src/engine.rs, 
 
 [req."STRATA-SYS-13-006"]
 status = "PARTIAL"
-evidence = "EXPLAIN ANALYZE (crates/stratadb-query/src/exec.rs explain_text)"
+evidence = "EXPLAIN ANALYZE (crates/stratadb-query/src/exec.rs explain_text); bytes, partitions and runs on disk in its 'Spill:' line (ADR-0066)"
 note = "query-level statistics, not per operator"
 
 [req."STRATA-SYS-36-001"]
@@ -354,7 +354,7 @@ note = "segment-level only (no granules); no query log table"
 [req."STRATA-ARCH-02-004"]
 status = "PARTIAL"
 evidence = "obsolete segments stay readable by earlier snapshots (crates/stratadb-storage/tests/maintenance.rs)"
-note = "no explicit part state enum / system.parts"
+note = "no explicit part state enum; system.parts (ADR-0067) lists the visible segments of a tenant without a state"
 
 [req."STRATA-ARCH-04-005"]
 status = "IMPLEMENTED"
@@ -375,8 +375,8 @@ evidence = "idempotency keys with bounded window (crates/stratadb-storage/src/id
 
 [req."STRATA-ARCH-06-010"]
 status = "PARTIAL"
-evidence = "crates/stratadb-query/src/exec.rs AggState::{new,update,merge,finish}"
-note = "no serialize/deserialize (needed for projections, MVs, distributed)"
+evidence = "crates/stratadb-query/src/exec.rs AggState::{new,update,merge,finish}; exec/spill/codec.rs encodes and decodes the state of every aggregate (ADR-0066; codec::tests::every_state_survives_a_round_trip)"
+note = "the encoding is for temporary files of one query: not versioned, not stored in columns (needed for projections, MVs, distributed)"
 
 [req."STRATA-ARCH-06-011"]
 status = "PARTIAL"
@@ -385,8 +385,8 @@ note = "no per-function associativity/commutativity property tests"
 
 [req."STRATA-ARCH-06-012"]
 status = "PARTIAL"
-evidence = "ADR-0050: approx_count_distinct state (crates/stratadb-query/src/distinct.rs) is an exact list of at most 256 hashes (2 KiB) then a precision-12 HyperLogLog (4096 bytes), independent of input cardinality, documented per function in docs/query-language/semantics.md; growth charged to the query limit and partial cache (tests/approx_distinct.rs sketches_are_charged_to_the_memory_limit); segment HLL p=10 (ADR-0049). approx_quantile (ADR-0056, crates/stratadb-query/src/quantile.rs): exact list of at most 256 f64 (2 KiB) then a DDSketch, alpha 1%, at most 2048 bins per sign (32 KiB) whatever the input, documented in docs/query-language/semantics.md; growth charged sequentially, on merge and in the partial cache (tests/approx_quantile.rs); bounds tested in quantile::tests memory_is_bounded_whatever_the_input"
-note = "HyperLogLog and DDSketch (in place of t-digest/KLL, ADR-0056) exist; Count-Min / heavy hitters are not implemented"
+evidence = "ADR-0050: approx_count_distinct state (crates/stratadb-query/src/distinct.rs) is an exact list of at most 256 hashes (2 KiB) then a precision-12 HyperLogLog (4096 bytes), independent of input cardinality, documented per function in docs/query-language/semantics.md; growth charged to the query limit and partial cache (tests/approx_distinct.rs sketches_are_charged_to_the_memory_limit); segment HLL p=10 (ADR-0049). approx_quantile (ADR-0056, crates/stratadb-query/src/quantile.rs): exact list of at most 256 f64 (2 KiB) then a DDSketch, alpha 1%, at most 2048 bins per sign (32 KiB) whatever the input, documented in docs/query-language/semantics.md; growth charged sequentially, on merge and in the partial cache (tests/approx_quantile.rs); bounds tested in quantile::tests memory_is_bounded_whatever_the_input; ADR-0065: approx_top_k holds at most max(1024, 4k) Space-Saving counters (crates/stratadb-query/src/topk.rs), growth charged to the query limit (tests/approx_top_k.rs counters_and_lists_are_charged)"
+note = "HyperLogLog, DDSketch (in place of t-digest/KLL, ADR-0056) and Space-Saving exist; Count-Min is not implemented"
 
 # ---------------------------------------------------------------- P1-3 --
 [req."STRATA-SYS-04-001"]
@@ -440,7 +440,7 @@ evidence = "doctor host kernel check (fail < 5.15, warn < 6.6); unit tests"
 [req."STRATA-SYS-02-003"]
 status = "PARTIAL"
 evidence = "strata-server logs os, arch, kernel, logical CPUs, THP and clocksource at start; doctor host reports CPU model, NUMA nodes, devices"
-note = "no io_uring feature set or ISA list in the startup log; no system.build_info/host_info tables"
+note = "no io_uring feature set or ISA list in the startup log; system.build_info (ADR-0067) has neither; no host_info table"
 
 [req."STRATA-SYS-02-006"]
 status = "IMPLEMENTED"
@@ -528,13 +528,13 @@ note = "per worker context rather than a thread_local, which gives the same boun
 
 [req."STRATA-SYS-05-007"]
 status = "PARTIAL"
-evidence = "on a failed reservation a query waits up to memory_wait_timeout_ms ([memory], default 0 = fail fast), then fails with MEMORY_LIMIT_EXCEEDED naming the tracker path, requested bytes, usage, limit and the top 5 consumers (other tenants shown as <other>); tests memory::tests, query tests/memory.rs, server tests/memory.rs"
-note = "no spill-capable operators exist yet (step 1); the error kind is resource_exhausted with MEMORY_LIMIT_EXCEEDED in the message"
+evidence = "on a failed reservation a query waits up to memory_wait_timeout_ms ([memory], default 0 = fail fast), then fails with MEMORY_LIMIT_EXCEEDED naming the tracker path, requested bytes, usage, limit and the top 5 consumers (other tenants shown as <other>); tests memory::tests, query tests/memory.rs, server tests/memory.rs; GROUP BY and ORDER BY spill first when the server allows it, a small partition then waits, then fails with a retryable error (ADR-0066; query tests/spill.rs memory_held_by_other_queries_is_waited_for)"
+note = "spilling is off by default ([limits] spill_max_bytes_per_query = 0); the error kind is resource_exhausted with MEMORY_LIMIT_EXCEEDED in the message"
 
 [req."STRATA-SYS-05-008"]
 status = "IMPLEMENTED"
 evidence = "crates/stratadb-common/src/cachepool.rs CachePool + Reclaimable (column, partial, result caches); MemoryTracker reclaimer: a reservation failing at the process budget shrinks caches by the shortfall (never below cache_min = cache_min_ratio x cache region, default 0.25) and retries; query pool limit = query + cache - cache_min; tests cache/cachepool unit, server tests/elastic_cache.rs (real engine: query succeeds after the cache gives way, fails only with caches at minimum), 17 mutations caught (ADR-0058, benchmarks/reports/2026-12-05-elastic-cache-pool.md)"
-note = "index filters in the cache region are not evictable; no spill operators yet (SYS-05-007 step 1)"
+note = "index filters in the cache region are not evictable"
 
 [req."STRATA-SYS-05-009"]
 status = "IMPLEMENTED"
@@ -661,9 +661,9 @@ evidence = "Admission::tick (every controller_interval): batch slots -1 when int
 note = "verified by unit test with synthetic observations, not under real load"
 
 [req."STRATA-SYS-11-010"]
-status = "PARTIAL"
-evidence = "GET /api/v1/admin/workload and strata_workload_*: per class arrival rate, mean service time, utilization (lambda*S/slots), queue-wait p99, outcomes, demotions, CPU; tests/workload.rs"
-note = "an HTTP endpoint and metrics, not a system.workload_stats SQL table"
+status = "IMPLEMENTED"
+evidence = "GET /api/v1/admin/workload and strata_workload_*: per class arrival rate, mean service time, utilization (lambda*S/slots), queue-wait p99, outcomes, demotions, CPU; tests/workload.rs; SQL table system.workload_stats (ADR-0067) with arrival_rate, mean_service_ms, utilization and queue_wait_p99_ms per class, every field of the endpoint; server tests/system_tables.rs the_numbers_are_those_of_the_endpoints"
+note = "needs cluster.read"
 
 # ------------------------------------------------------------- P2-2 --
 [req."STRATA-SYS-09-002"]
@@ -704,7 +704,7 @@ note = "partial pre-aggregation is never abandoned"
 
 [req."STRATA-SYS-09-011"]
 status = "PARTIAL"
-evidence = "EXPLAIN ANALYZE 'Hash table:' line and QueryStats.group_table: variant, groups, capacity, resizes, bytes, dense batches, 0 spilled partitions; tests/aggregation.rs explain_analyze_reports_the_hash_table"
+evidence = "EXPLAIN ANALYZE 'Hash table:' line and QueryStats.group_table: variant, groups, capacity, resizes, bytes, dense batches; partitions and bytes on disk in the 'Spill:' line (ADR-0066); tests/aggregation.rs explain_analyze_reports_the_hash_table, tests/spill.rs explain_analyze_names_the_spill"
 note = "no probe length or probe-vs-insert time fraction (hashbrown exposes neither); resizes of per-segment partial tables are not counted"
 
 # ------------------------------------------------------------- P2-3 --
@@ -744,7 +744,7 @@ note = "filters compile to a tree of nodes evaluated per batch, not a flat bytec
 
 [req."STRATA-SYS-08-018"]
 status = "PARTIAL"
-evidence = "plan::fold: constant folding of comparisons/IN/LIKE/IS NULL/time_bucket over literals, AND/OR absorbing and identity elements, duplicate operands removed; property test folding_preserves_truth (mutation-checked)"
+evidence = "plan::fold: constant folding of comparisons/IN/LIKE/IS NULL/time_bucket over literals, AND/OR absorbing and identity elements, duplicate operands removed; property test folding_preserves_truth (mutation-checked); duplicates found through an index of expressions in linear work (expr_index.rs, finding_repetitions_in_the_longest_queries_is_linear_work)"
 note = "applies to WHERE; no CSE across SELECT expressions beyond group-key reuse"
 
 [req."STRATA-SYS-08-019"]
@@ -769,9 +769,9 @@ evidence = "snapshot creation 0.2-0.3 us flat at 10/300/1500 segments vs 0.2/1.7
 note = "100k parts and the >= 2,000 publishes/s rate were not measured (flush publishes are bounded by segment fsyncs)"
 
 [req."STRATA-SYS-17-005"]
-status = "PARTIAL"
-evidence = "snapshot registry with holder labels (query:<id> from the server); Engine::snapshots: open snapshots, obsolete segments/bytes pinned per snapshot, totals, share of disk; GET /api/v1/admin/snapshots, strata_snapshots_open / strata_snapshot_oldest_age_seconds / strata_obsolete_retained_*; warning above 10% of the disk (rate-limited); tests/snapshots.rs (storage and server)"
-note = "an HTTP endpoint and metrics, not a system.snapshots SQL table"
+status = "IMPLEMENTED"
+evidence = "snapshot registry with holder labels (query:<id> from the server); Engine::snapshots: open snapshots, obsolete segments/bytes pinned per snapshot, totals, share of disk; GET /api/v1/admin/snapshots, strata_snapshots_open / strata_snapshot_oldest_age_seconds / strata_obsolete_retained_*; warning above 10% of the disk (rate-limited); tests/snapshots.rs (storage and server); SQL table system.snapshots (ADR-0067) with holder query:<id>, obsolete_segments_pinned, obsolete_bytes_pinned and age, equal to the endpoint; server tests/system_tables.rs snapshots_hide_other_tenants, server_wide_tables_need_the_permission_of_their_endpoint"
+note = "needs cluster.read; the holder of another tenant's snapshot is NULL in the table and shown by the endpoint only"
 
 # ------------------------------------------------------------- P3-1..4 --
 [req."STRATA-SYS-14-004"]
@@ -781,7 +781,7 @@ note = "event_time is the only sort key with per-source ranges; no MergeSortedPa
 
 [req."STRATA-SYS-16-001"]
 status = "IMPLEMENTED"
-evidence = "stratadb_common::cache::ShardedLru: 64 shards by key hash, a lock and counters per shard, entry and byte bounds; used by the server plan cache; cache::tests (LRU, bounds, concurrency)"
+evidence = "stratadb_common::cache::ShardedLru: 64 shards by key hash, a lock and counters per shard, entry and byte bounds; used by the server plan cache; cache::tests (LRU, bounds, concurrency); plans keyed by tokens (ADR-0040; plan_cache.rs, fingerprint::tests texts_with_one_key_are_one_query)"
 
 [req."STRATA-SYS-16-004"]
 status = "PARTIAL"
@@ -804,7 +804,7 @@ note = "no syntax to declare correlated-column hints; estimates feed reporting a
 
 [req."STRATA-SYS-12-004"]
 status = "PARTIAL"
-evidence = "per query: est_rows (scan) vs rows_scanned, and per operator est_rows_matched (filter) vs rows_matched and est_groups (aggregate) vs groups (ADR-0049): response stats, system.query_log attributes (est_rows, est_rows_matched, est_groups, q_error, q_error_matched, q_error_groups), EXPLAIN ANALYZE; histograms strata_query_estimate_q_error and strata_query_operator_q_error{operator}"
+evidence = "per query: est_rows (scan) vs rows_scanned, and per operator est_rows_matched (filter) vs rows_matched and est_groups (aggregate) vs groups (ADR-0049): response stats, system.query_log attributes (est_rows, est_rows_matched, est_groups, q_error, q_error_matched, q_error_groups), EXPLAIN ANALYZE; histograms strata_query_estimate_q_error and strata_query_operator_q_error{operator}; metadata answers and rows from cached partials are counted (ADR-0040; tests/estimates.rs estimates_cover_what_metadata_answers)"
 note = "scan, filter and aggregate operators only (no joins); sort/limit outputs are not estimated; queries cut short by LIMIT or served from caches are not counted"
 
 # ------------------------------------------------------------- P3-5 --
@@ -817,7 +817,7 @@ note = "all first inserts are probationary rather than only batch scans over 20%
 [req."STRATA-SYS-14-001"]
 status = "IMPLEMENTED"
 evidence = "crates/stratadb-query/src/sort.rs: fixed-width memcmp-comparable keys (9 B per column: tag incl. null/missing, big-endian sign-flipped ints, IEEE total-order floats, 7-byte string prefix + length after the column's common prefix, DESC by bitwise NOT) with the full comparator as tie-break; each segment's rows sorted on its scan worker, runs merged by a loser tree (merge_runs, QueryStats.sort_runs_merged); proptests vs a stable comparison sort (prefix agreement, boundary values pairwise, merge), mutation-checked; tests/sort.rs on/off equivalence incl. pagination; ADR-0043"
-note = "result sets are bounded (max_result_rows), so there is no external phase (14-005)"
+note = "with spilling on, sorted runs go to disk (14-005)"
 
 [req."STRATA-SYS-14-002"]
 status = "IMPLEMENTED"
@@ -869,8 +869,8 @@ note = "one rate per engine (one data device); a live change is not persisted"
 
 [req."STRATA-SYS-01-021"]
 status = "PARTIAL"
-evidence = "compaction write bandwidth token bucket (STRATA-SYS-04-022, ADR-0059)"
-note = "no CPU or read budget for compaction; compaction runs on the single maintenance thread"
+evidence = "write token bucket (STRATA-SYS-04-022, ADR-0059); read and CPU budgets stratadb_storage::budget::MergeBudget, paid between rewrites without a lock, suspended while merges are behind ([storage] merge_max_read_bytes_per_sec, merge_max_cpu_percent; ADR-0071); storage tests/merge_budget.rs"
+note = "read and CPU budgets are off by default, hold on average with a burst of one rewrite, and do not cover upgrades and index rebuilds; no effect on tail latency was measured"
 
 # ------------------------------------------------- per-device I/O latency --
 [req."STRATA-SYS-04-023"]
@@ -882,3 +882,29 @@ note = "the portable backend only; an io_uring backend must fill the same histog
 status = "PARTIAL"
 evidence = "apps/stratadb-server/src/lifecycle.rs DeviceMonitor: data-device read p99 above 10x its baseline (floored at 1 ms) for 30 s -> DEGRADED with reason read, logged and in GET /api/v1/ready; recovers after 5 min normal; reads continue; test slow_reads_degrade_the_device_and_cache_hits_do_not_set_the_bar (ADR-0061)"
 note = "no placement away from a degraded device: one engine has one data directory"
+
+# ---------------------------------------------------- spilling (ADR-0066) --
+[req."STRATA-SYS-05-019"]
+status = "PARTIAL"
+evidence = "crates/stratadb-storage/src/spill.rs SpillArea: <data_dir>/spill, mode 0600, CRC-32C per block, sealed under a throwaway key in an encrypted database, removed with the query or at the next open; query tests/spill.rs damaged_files_and_encrypted_files, storage tests/crash.rs killed_while_spilling"
+note = "one directory, no spill_dirs[]; named files instead of O_TMPFILE; rows and states in a format of their own, without LZ4; off by default"
+
+[req."STRATA-SYS-05-020"]
+status = "PARTIAL"
+evidence = "bytes on disk are held to a limit per query and one for all queries ([limits] spill_max_bytes_per_query, spill_max_bytes_total) and to the engine's disk reserve; strata_spill_* metrics; query tests/spill.rs disk_limits_are_clear_errors"
+note = "fixed limits, off by default, instead of a share of the free space that is evaluated again every minute"
+
+[req."STRATA-SYS-05-021"]
+status = "PARTIAL"
+evidence = "spill_bytes, spill_partitions, spill_runs and spill_us in system.query_log, the first three and spill_ms in the response stats; server tests/query_log.rs what_a_query_held_and_wrote_to_disk_is_logged"
+note = "the log has the runs of a sort instead of the merge passes, which only EXPLAIN ANALYZE shows"
+
+[req."STRATA-SYS-05-022"]
+status = "PARTIAL"
+evidence = "a replayed partition may take half of the limit; one that does not fit is split again by other bits of the hash, at most 5 times (exec/spill/groups.rs); query tests/spill.rs"
+note = "the fan-out is always 16, not chosen from the estimated size"
+
+[req."STRATA-SYS-14-005"]
+status = "PARTIAL"
+evidence = "sorted runs on disk merged with the loser tree, at most 64 at once, more in passes (exec/spill/sort.rs); query tests/spill.rs long_rows_are_merged_in_passes, random_queries_over_random_data"
+note = "blocks are not compressed and at most 64 KiB, not 1 MiB per run; the number of passes is not bounded; off by default"

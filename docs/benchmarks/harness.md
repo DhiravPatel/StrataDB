@@ -4,6 +4,7 @@
 strata-bench scenario FILE.toml --out DIR [--hw-profile HW-REF-n] [--data-dir D]
 strata-bench compare DIR/results.json --baseline RUNS_DIR [--window 10 --alpha 0.01 --min-effect 0.03]
 strata-bench ledger [--write] [--runs 20] [--path perf/cpr_ledger.toml]
+strata-bench startup [--segments 10,300,3000] [--wal-rows N] [--killed] [--reps 15] [--open DIR]
 strata-bench [legacy flags]          # the fixed §27.4 suite (raw JSON, unchanged)
 ```
 
@@ -172,6 +173,30 @@ Each sample repeats the operation until it has used at least 50 ms of CPU.
 recorded on a different profile or CPU model is reported as not comparable,
 not failed. On HW-REF-7, session-to-session drift reaches 40%, so CI does
 not run the check.
+
+## Opening a database (`strata-bench startup`, ADR-0072)
+Builds one database per entry of `--segments` (small segments of
+`--rows-per-segment` rows for `--tenants` tenants, one per tenant and flush),
+opens and closes each `--reps` times after one unmeasured round, and prints JSON:
+- `open_ms` (summary), `open_cpu_ms` (all threads), `close_ms`: the last two are
+  medians;
+- `steps_ms`: medians of the steps of an open, in order: `directory` (lock, clean
+  mark, keyring), `manifest`, `cleanup` (unreferenced files), `segments` (every
+  one opened and checked), `wal` (recovery, replay, idempotency keys);
+- `file_opens`, `file_reads`, `bytes_read`, `file_fsyncs` of the last open, as the
+  I/O engine counts them, and `directory_fsyncs`. Directory listings and `stat`
+  calls are not counted.
+
+`--wal-rows N` leaves N rows in the WAL to replay. `--killed` ends each round
+without a clean shutdown, so the next open does what it does after a crash.
+`--open DIR` measures an existing database instead: a copy, because opening
+recovers it and closing marks it.
+
+The OS page cache is warm, so this shows the work of an open, not the reads of a
+cold disk. Fsyncs dominate a small database and vary with everything else that
+writes to the device: compare two builds in turns on the same directory. For
+instructions per open, take the difference of two runs of a counter
+(`perf stat -e instructions`, macOS `/usr/bin/time -l`) with different `--reps`.
 
 ## Statistics (`apps/stratadb-bench/src/stats.rs`)
 - Quantiles use linear interpolation (type 7).

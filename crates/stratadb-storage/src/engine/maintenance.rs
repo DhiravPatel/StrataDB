@@ -1,4 +1,5 @@
-//! Compaction and retention (spec §16), built on one primitive: [`Shared::rewrite`].
+//! Compaction (spec §16), and the primitive it shares with retention
+//! ([`super::retention`]), upgrades and index rebuilds: [`Shared::rewrite`].
 //!
 //! # Safety protocol (spec §16.3)
 //! 1. Inputs stay committed and query-visible while the output is built.
@@ -15,14 +16,23 @@
 //! (all maintenance and flushes are serialized by the manifest lock), so
 //! recovery deletes it as an orphan and the inputs remain authoritative.
 //! Crash after step 3: the output is committed; inputs are deleted on open.
+//!
+//! # Bounded work (ADR-0071)
+//! A merge group is limited by the background memory region, so that it can
+//! run at all; the manifest lock is held for one rewrite at a time; and the
+//! read and CPU budgets are waited for between rewrites, without a lock.
 
 use std::collections::BTreeSet;
 
+use stratadb_common::cpu::thread_cpu_time;
+use stratadb_common::memory::Reservation;
+use stratadb_common::state::{MergeState, Tracker};
+use stratadb_segment::index_memory::{IndexKinds, IndexLoad};
 use stratadb_segment::{EventRef, SegmentRows, StoredRow};
 
 use super::*;
+use crate::budget::MaintenanceCounters;
 use crate::manifest::{ObsoleteSegment, RetentionPolicy};
-use stratadb_common::state::{MergeState, Tracker};
 
 /// Compaction policy.
 #[derive(Debug, Clone)]
@@ -58,8 +68,14 @@ pub struct CompactionReport {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub obsolete_deleted: usize,
-    /// Groups postponed because the background memory region was full.
+    /// Groups postponed because the background memory region was full, or too
+    /// small for the segments of a tenant.
     pub deferred_for_memory: usize,
+    /// Groups made smaller to fit the background memory region.
+    pub split_for_memory: usize,
+    /// The pass ended early because foreground work waited: there may be more
+    /// to do.
+    pub paused: bool,
 }
 
 /// Result of [`Shared::upgrade`].
@@ -142,47 +158,73 @@ pub struct IndexRebuildReport {
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RetentionReport {
-    pub segments_dropped: usize,
-    pub segments_rewritten: usize,
-    pub rows_deleted: u64,
-    pub tenants_on_hold: usize,
-    pub obsolete_deleted: usize,
+pub(super) struct Rewritten {
+    pub output: Option<Arc<SegmentHandle>>,
+    pub rows_kept: u64,
+    pub rows_dropped: u64,
 }
 
-struct Rewritten {
-    output: Option<Arc<SegmentHandle>>,
-    rows_kept: u64,
-    rows_dropped: u64,
+/// What the memory of a rewrite depends on, added up over its inputs.
+#[derive(Debug, Clone, Copy, Default)]
+struct RewriteLoad {
+    /// Every input row decoded: encoded payload with header overhead, plus
+    /// the row structs.
+    rows_bytes: u64,
+    index: IndexLoad,
 }
 
-/// Memory a rewrite holds: every input row decoded (encoded payload with
-/// header overhead, plus the row structs).
-fn rewrite_memory_estimate(inputs: &[Arc<SegmentHandle>]) -> u64 {
-    inputs
-        .iter()
-        .map(|h| {
-            let f = h.reader.footer();
-            let payload: u64 = f.columns.iter().map(|c| c.raw_len).sum::<u64>()
-                + f.shredded.iter().map(|c| c.raw_len).sum::<u64>();
-            payload.saturating_mul(3).saturating_add(
-                f.row_count
-                    .saturating_mul(std::mem::size_of::<StoredRow>() as u64),
-            )
-        })
-        .fold(0u64, u64::saturating_add)
+impl RewriteLoad {
+    fn of(h: &SegmentHandle) -> Self {
+        let f = h.reader.footer();
+        let payload: u64 = f.columns.iter().map(|c| c.raw_len).sum::<u64>()
+            + f.shredded.iter().map(|c| c.raw_len).sum::<u64>();
+        let structs = f
+            .row_count
+            .saturating_mul(std::mem::size_of::<StoredRow>() as u64);
+        Self {
+            rows_bytes: payload.saturating_mul(3).saturating_add(structs),
+            index: IndexLoad::of_footer(f),
+        }
+    }
+
+    fn plus(self, o: Self) -> Self {
+        Self {
+            rows_bytes: self.rows_bytes.saturating_add(o.rows_bytes),
+            index: self.index.plus(o.index),
+        }
+    }
+
+    fn of_all(inputs: &[Arc<SegmentHandle>]) -> Self {
+        let each = inputs.iter().map(|h| Self::of(h));
+        each.fold(Self::default(), Self::plus)
+    }
+
+    fn bytes(self, kinds: &IndexKinds) -> u64 {
+        self.rows_bytes
+            .saturating_add(self.index.memory_bytes(kinds))
+    }
 }
 
-fn is_memory_limit(e: &Error) -> bool {
+pub(super) fn is_memory_limit(e: &Error) -> bool {
     e.to_string().contains("MEMORY_LIMIT_EXCEEDED")
 }
+
+/// Files deleted of `n` obsolete ones before foreground work goes first. A pass
+/// can replace more than one file, so under steady ingest, where a flush is
+/// always due, a fixed number would let them pile up: with a share, what is
+/// left stays at a few times what one pass replaces.
+fn reclaim_at_least(n: usize) -> usize {
+    (n / 8).max(64)
+}
+
+/// One merge: segments of a tenant, oldest first, and their file bytes.
+type MergeGroup = (TenantId, Vec<Arc<SegmentHandle>>, u64);
 
 impl Shared {
     /// Rewrite `inputs` (one tenant, all currently committed) into at most one
     /// segment holding the rows for which `keep` is true. Caller holds the
     /// manifest lock, passed as `man`.
-    fn rewrite(
+    pub(super) fn rewrite(
         &self,
         man: &mut Manifest,
         tenant: &TenantId,
@@ -201,14 +243,13 @@ impl Shared {
                 "rewrite inputs must be committed segments of one tenant",
             ));
         }
-        // Every input row is held in memory during the rewrite: reserve it on
-        // the background region first (spec VIII.5.2 merge_memory_limit).
+        // Every input row is held in memory during the rewrite, and then the
+        // index builders: reserve both on the background region first (spec
+        // VIII.5.2 merge_memory_limit).
+        let kinds = self.opts.index_kinds();
+        let load = RewriteLoad::of_all(inputs);
         let _mem = match &self.opts.background_memory {
-            Some(t) => match stratadb_common::memory::Reservation::new(
-                t,
-                rewrite_memory_estimate(inputs),
-                Duration::ZERO,
-            ) {
+            Some(t) => match Reservation::new(t, load.bytes(&kinds), Duration::ZERO) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     life.to(MergeState::Skipped, "background memory is full");
@@ -242,14 +283,22 @@ impl Shared {
             let window =
                 i64::try_from(self.opts.idempotency_window.as_millis()).unwrap_or(i64::MAX);
             metas.retain(|m| m.committed_ms >= now_ms.saturating_sub(window));
+            // No more than these are ever remembered.
+            if metas.len() > self.opts.idempotency_max_keys {
+                idempotency::keep_newest(&mut metas, self.opts.idempotency_max_keys);
+            }
             metas.sort_by_key(|m| m.commit_seq);
 
             let mut next = man.clone();
-            next.version += 1;
             let mut output = None;
             if !rows.is_empty() {
                 let id = man.next_segment_id;
                 let path = segment_path(&self.dir, tenant, id);
+                // The rows themselves may need more than their footers told.
+                let more = IndexLoad::of_rows(&rows)
+                    .memory_bytes(&kinds)
+                    .saturating_sub(load.index.memory_bytes(&kinds));
+                let _more = self.hold_background_memory(more);
                 let extensions = self.segment_extensions(&rows, &metas);
                 let created_ms = now_ms;
                 // Paced by the rewrite throttle (ADR-0059), which steps aside
@@ -324,42 +373,15 @@ impl Shared {
                 next.segments.push(entry);
                 output = Some(Arc::new(handle));
             }
-            next.segments.retain(|s| !input_ids.contains(&s.id));
-            next.obsolete_segments
-                .extend(inputs.iter().map(|h| ObsoleteSegment {
-                    id: h.entry.id,
-                    tenant: tenant.clone(),
-                }));
             life.to(MergeState::Written, "output durable");
-            if let Err(e) =
-                next.commit_with(&self.dir, self.keys.as_deref(), &*self.opts.io_engine())
-            {
-                let e = Error::indeterminate(format!("manifest commit failed during rewrite: {e}"));
-                self.fail(&e);
-                return Err(e);
-            }
-            *man = next;
+            self.replace_segments(
+                man,
+                next,
+                inputs,
+                output.as_slice(),
+                "compaction::after_manifest_commit",
+            )?;
             life.to(MergeState::Committed, "manifest committed");
-            if let Err(e) = failpoint::hit("compaction::after_manifest_commit") {
-                let e = Error::indeterminate(e.to_string());
-                self.fail(&e);
-                return Err(e);
-            }
-            {
-                let mut st = self.state.lock();
-                let list = st.by_tenant.entry(tenant.clone()).or_default();
-                let l = Arc::make_mut(list);
-                l.retain(|s| !input_ids.contains(&s.entry.id));
-                l.extend(output.iter().cloned());
-                l.sort_by_key(|s| s.entry.id);
-                if l.is_empty() {
-                    st.by_tenant.remove(tenant);
-                }
-                let now = Instant::now();
-                st.obsolete
-                    .extend(inputs.iter().map(|h| (Arc::clone(h), now)));
-                self.publish(&st);
-            }
             Ok(Rewritten {
                 output,
                 rows_kept,
@@ -371,21 +393,96 @@ impl Shared {
             // failed on an indeterminate commit); only a running task fails.
             if life.state() == MergeState::Running {
                 life.to(MergeState::Failed, &e.to_string());
+                // The next rewrite, perhaps of another tenant, takes the same
+                // id. An output left here would then look allocated, and
+                // recovery would quarantine it: its rows would never expire.
+                let path = segment_path(&self.dir, tenant, man.next_segment_id);
+                if let Err(re) = fsutil::remove_if_exists(&path) {
+                    tracing::warn!(error = %re, file = %path.display(), "could not remove unpublished segment");
+                }
             }
         }
         out
     }
 
+    /// Replace the committed segments `inputs` by `outputs` (whose entries
+    /// `next` already has), which may be none: commit `next` without them,
+    /// recording them as obsolete, then swap the visible set. This is the only
+    /// place where a segment leaves the manifest; its file is deleted later,
+    /// by [`Self::reclaim_obsolete`] or by recovery.
+    pub(super) fn replace_segments(
+        &self,
+        man: &mut Manifest,
+        mut next: Manifest,
+        inputs: &[Arc<SegmentHandle>],
+        outputs: &[Arc<SegmentHandle>],
+        committed: &str,
+    ) -> Result<()> {
+        let ids: BTreeSet<u64> = inputs.iter().map(|h| h.entry.id).collect();
+        next.version = man.version + 1;
+        next.segments.retain(|s| !ids.contains(&s.id));
+        next.obsolete_segments
+            .extend(inputs.iter().map(|h| ObsoleteSegment {
+                id: h.entry.id,
+                tenant: h.entry.tenant.clone(),
+            }));
+        if let Err(e) = next.commit_with(&self.dir, self.keys.as_deref(), &*self.opts.io_engine()) {
+            let e = Error::indeterminate(format!("manifest commit failed during rewrite: {e}"));
+            self.fail(&e);
+            return Err(e);
+        }
+        *man = next;
+        if let Err(e) = failpoint::hit(committed) {
+            let e = Error::indeterminate(e.to_string());
+            self.fail(&e);
+            return Err(e);
+        }
+        let mut st = self.state.lock();
+        let tenants: BTreeSet<&TenantId> = inputs.iter().map(|h| &h.entry.tenant).collect();
+        for tenant in tenants {
+            if let Some(list) = st.by_tenant.get_mut(tenant) {
+                Arc::make_mut(list).retain(|s| !ids.contains(&s.entry.id));
+                if list.is_empty() {
+                    st.by_tenant.remove(tenant);
+                }
+            }
+        }
+        st.add_segments(outputs.iter().cloned());
+        let now = Instant::now();
+        st.obsolete
+            .extend(inputs.iter().map(|h| (Arc::clone(h), now)));
+        self.publish(&st);
+        Ok(())
+    }
+
+    /// Track memory that is needed now whatever the background region has
+    /// left: a flush that waited for room would stop ingest (ADR-0071).
+    pub(super) fn hold_background_memory(&self, bytes: u64) -> Option<Reservation> {
+        let t = self.opts.background_memory.as_ref()?;
+        (bytes > 0).then(|| Reservation::forced(t, bytes))
+    }
+
     /// Delete obsolete segment files that no snapshot references any more,
-    /// then drop them from the manifest's obsolete list.
-    fn reclaim_obsolete(&self, man: &mut Manifest) -> Result<usize> {
-        let deletable: Vec<Arc<SegmentHandle>> = {
+    /// then drop them from the manifest's obsolete list. With `may_stop` it
+    /// ends early when foreground work waits, but not before
+    /// [`reclaim_at_least`] files are gone.
+    pub(super) fn reclaim_obsolete(&self, man: &mut Manifest, may_stop: bool) -> Result<usize> {
+        self.reclaim_obsolete_after(man, self.opts.old_segments_lifetime, may_stop)
+    }
+
+    /// [`Self::reclaim_obsolete`] of files obsolete for at least `lifetime`.
+    pub(super) fn reclaim_obsolete_after(
+        &self,
+        man: &mut Manifest,
+        lifetime: Duration,
+        may_stop: bool,
+    ) -> Result<usize> {
+        let mut deletable: Vec<(Arc<SegmentHandle>, Instant)> = {
             let mut st = self.state.lock();
             // Unreferenced (only this list holds it) and old enough
             // (STRATA-SYS-17-004). Once encryption is on, a replaced
             // plaintext segment is not kept for the lifetime: it would leave
             // readable data on disk after an encryption upgrade (ADR-0024).
-            let lifetime = self.opts.old_segments_lifetime;
             let encrypted = self.keys.is_some();
             let (del, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.obsolete)
                 .into_iter()
@@ -394,23 +491,30 @@ impl Shared {
                         && (at.elapsed() >= lifetime || (encrypted && !h.reader.is_sealed()))
                 });
             st.obsolete = keep;
-            del.into_iter().map(|(h, _)| h).collect::<Vec<_>>()
+            del
         };
         if deletable.is_empty() {
             return Ok(0);
         }
         let mut dirs = BTreeSet::new();
-        for h in &deletable {
+        let at_least = reclaim_at_least(deletable.len());
+        for i in 0..deletable.len() {
+            if may_stop && i >= at_least && self.must_yield() {
+                // The rest is still on record, here and in the manifest.
+                self.state.lock().obsolete.extend(deletable.drain(i..));
+                break;
+            }
+            let h = &deletable[i].0;
             let path = segment_path(&self.dir, &h.entry.tenant, h.entry.id);
             if let Err(e) = fsutil::remove_if_exists(&path) {
                 // Back on the list, eligible again at the next reclamation.
                 let due = Instant::now()
-                    .checked_sub(self.opts.old_segments_lifetime)
+                    .checked_sub(lifetime)
                     .unwrap_or_else(Instant::now);
                 self.state
                     .lock()
                     .obsolete
-                    .extend(deletable.iter().map(|h| (Arc::clone(h), due)));
+                    .extend(deletable.iter().map(|(h, _)| (Arc::clone(h), due)));
                 return Err(e);
             }
             failpoint::hit("compaction::after_delete_obsolete")?;
@@ -419,7 +523,7 @@ impl Shared {
         for d in &dirs {
             fsutil::fsync_dir(d)?;
         }
-        let gone: BTreeSet<u64> = deletable.iter().map(|h| h.entry.id).collect();
+        let gone: BTreeSet<u64> = deletable.iter().map(|(h, _)| h.entry.id).collect();
         let mut next = man.clone();
         next.version += 1;
         next.obsolete_segments.retain(|o| !gone.contains(&o.id));
@@ -441,150 +545,199 @@ impl Shared {
         self.foreground_waiting.load(Ordering::Acquire) > 0 || self.flush_due()
     }
 
-    /// One compaction pass: at most one merge group per tenant, fewer when
-    /// foreground work waits.
-    pub(super) fn compact(&self) -> Result<CompactionReport> {
-        self.check_healthy()?;
-        let c = &self.opts.compaction;
-        let mut man = self.manifest.lock();
-        // Plan in a scope that ends before rewriting: any handle clone kept
-        // alive here would look like a reader pin to `reclaim_obsolete`.
-        let plan: Vec<(TenantId, Vec<Arc<SegmentHandle>>, u64)> = {
-            let segs = self.state.lock().all_segments();
-            let mut by_tenant: BTreeMap<TenantId, Vec<Arc<SegmentHandle>>> = BTreeMap::new();
-            for s in segs
-                .iter()
-                .filter(|s| s.entry.file_bytes < c.small_segment_bytes)
-            {
-                by_tenant
-                    .entry(s.entry.tenant.clone())
-                    .or_default()
-                    .push(Arc::clone(s));
-            }
-            // Longest backlog first, counted before the group limits below:
-            // passes that keep ending early still reach every tenant.
-            let mut by_tenant: Vec<_> = by_tenant.into_iter().collect();
-            by_tenant.sort_by_key(|(_, cands)| std::cmp::Reverse(cands.len()));
-            let mut plan = Vec::new();
-            for (tenant, mut cands) in by_tenant {
-                if cands.len() < c.min_inputs.max(2) {
-                    continue;
-                }
-                cands.sort_by_key(|s| s.entry.min_seq);
-                let mut group = Vec::new();
-                let mut bytes = 0u64;
-                for s in cands {
-                    if group.len() >= c.max_inputs
-                        || (group.len() >= 2 && bytes + s.entry.file_bytes > c.target_segment_bytes)
-                    {
-                        break;
-                    }
-                    bytes += s.entry.file_bytes;
-                    group.push(s);
-                }
-                if group.len() >= 2 {
-                    plan.push((tenant, group, bytes));
-                }
-            }
-            plan
-        };
-        let mut report = CompactionReport::default();
-        for (tenant, group, bytes) in plan {
-            // The next pass takes the remaining groups.
-            if report.groups > 0 && self.foreground_work_waits() {
-                break;
-            }
-            // The output can be as large as the inputs until they are deleted.
-            if let Err(e) = self.check_disk(bytes) {
-                Tracker::new(MergeState::Planned).to(MergeState::Skipped, "not enough disk space");
-                tracing::warn!(error = %e, "skipping compaction: not enough disk space");
-                continue;
-            }
-            let r = match self.rewrite(&mut man, &tenant, &group, &|_| true) {
-                Ok(r) => r,
-                Err(e) if e.kind() == ErrorKind::ResourceExhausted && is_memory_limit(&e) => {
-                    tracing::debug!(error = %e, "compaction deferred: background memory is full");
-                    report.deferred_for_memory += 1;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            report.groups += 1;
-            report.inputs += group.len();
-            report.rows += r.rows_kept;
-            report.bytes_in += bytes;
-            if let Some(o) = &r.output {
-                report.outputs += 1;
-                report.bytes_out += o.entry.file_bytes;
-            }
-            self.counters.compactions.fetch_add(1, Ordering::Relaxed);
-        }
-        report.obsolete_deleted = self.reclaim_obsolete(&mut man)?;
-        Ok(report)
+    /// A pass ends here: foreground work waits, or the engine closes.
+    pub(super) fn must_yield(&self) -> bool {
+        self.foreground_work_waits() || self.closing.load(Ordering::Acquire)
     }
 
-    /// Apply retention policies as of `now_ms`.
-    pub(super) fn enforce_retention(&self, now_ms: i64) -> Result<RetentionReport> {
-        self.check_healthy()?;
-        let mut man = self.manifest.lock();
-        let default = self.opts.default_retention.map(|d| RetentionPolicy {
-            max_age_ms: i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
-            hold: false,
-        });
-        let mut report = RetentionReport::default();
-        // (tenant, cutoff_ns, fully expired segments, straddling segments)
-        type Plan = (
-            TenantId,
-            i64,
-            Vec<Arc<SegmentHandle>>,
-            Vec<Arc<SegmentHandle>>,
-        );
-        let plan: Vec<Plan> = {
-            let segs = self.state.lock().all_segments();
-            let tenants: BTreeSet<TenantId> = segs.iter().map(|s| s.entry.tenant.clone()).collect();
-            let mut plan = Vec::new();
-            for tenant in tenants {
-                let Some(policy) = man.retention.get(&tenant).copied().or(default) else {
-                    continue;
-                };
-                if policy.hold {
-                    report.tenants_on_hold += 1;
-                    continue;
+    /// Wait until the budgets have been paid for earlier rewrites; the caller
+    /// holds no lock. False when the pass must end first.
+    pub(super) fn within_budget(&self) -> bool {
+        if !self.budget.is_limited() {
+            return true;
+        }
+        if self.merges_behind() {
+            self.budget.suspend();
+            return true;
+        }
+        self.budget.wait(&|| self.must_yield())
+    }
+
+    /// Whether some tenant has more small segments than one merge can take.
+    fn merges_behind(&self) -> bool {
+        let c = &self.opts.compaction;
+        let view = self.view.load();
+        c.enabled
+            && view.by_tenant.values().any(|l| {
+                let small = l.iter().filter(|s| self.is_merge_candidate(s));
+                small.count() > c.max_inputs.max(2)
+            })
+    }
+
+    /// The most memory a rewrite can ever get.
+    fn rewrite_memory_limit(&self) -> u64 {
+        let t = self.opts.background_memory.as_ref();
+        t.and_then(|t| t.lowest_limit()).unwrap_or(u64::MAX)
+    }
+
+    /// Small, and two of its kind fit the background region: a segment that
+    /// does not would stop its tenant's merges for good.
+    fn is_merge_candidate(&self, s: &SegmentHandle) -> bool {
+        s.entry.file_bytes < self.opts.compaction.small_segment_bytes
+            && RewriteLoad::of(s).bytes(&self.opts.index_kinds()) <= self.rewrite_memory_limit() / 2
+    }
+
+    /// At most one merge group per tenant, each small enough for the
+    /// background memory region.
+    fn merge_plan(&self, report: &mut CompactionReport) -> Vec<MergeGroup> {
+        let c = &self.opts.compaction;
+        let min_inputs = c.min_inputs.max(2);
+        let by_tenant = self.state.lock().by_tenant.clone();
+        let mut small: Vec<(TenantId, Vec<Arc<SegmentHandle>>)> = by_tenant
+            .into_iter()
+            .map(|(tenant, segs)| {
+                let small = segs
+                    .iter()
+                    .filter(|s| s.entry.file_bytes < c.small_segment_bytes);
+                let small = small.cloned().collect::<Vec<_>>();
+                (tenant, small)
+            })
+            .filter(|(_, small)| small.len() >= min_inputs)
+            .collect();
+        // Longest backlog first, counted before the group limits below:
+        // passes that keep ending early still reach every tenant.
+        small.sort_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then_with(|| a.cmp(b)));
+        let (kinds, room) = (self.opts.index_kinds(), self.rewrite_memory_limit());
+        let mut plan = Vec::new();
+        for (tenant, mut cands) in small {
+            cands.retain(|s| self.is_merge_candidate(s));
+            if cands.len() < min_inputs {
+                Tracker::new(MergeState::Planned)
+                    .to(MergeState::Skipped, "background memory is too small");
+                tracing::debug!(tenant = %tenant, "compaction deferred: segments too large for the background memory region");
+                report.deferred_for_memory += 1;
+                continue;
+            }
+            cands.sort_by_key(|s| s.entry.min_seq);
+            let mut group = Vec::new();
+            let (mut bytes, mut load) = (0u64, RewriteLoad::default());
+            for s in cands {
+                if group.len() >= c.max_inputs
+                    || (group.len() >= 2 && bytes + s.entry.file_bytes > c.target_segment_bytes)
+                {
+                    break;
                 }
-                let cutoff = now_ms
-                    .saturating_sub(policy.max_age_ms)
-                    .saturating_mul(1_000_000);
-                let mine = segs.iter().filter(|s| s.entry.tenant == tenant);
-                let expired = mine
-                    .clone()
-                    .filter(|s| s.entry.max_event_time < cutoff)
-                    .cloned()
-                    .collect();
-                let straddle = mine
-                    .filter(|s| s.entry.min_event_time < cutoff && s.entry.max_event_time >= cutoff)
-                    .cloned()
-                    .collect();
-                plan.push((tenant, cutoff, expired, straddle));
+                let own = RewriteLoad::of(&s);
+                let mut with = load.plus(own);
+                if with.bytes(&kinds) > room {
+                    if group.len() >= 2 {
+                        report.split_for_memory += 1;
+                        break;
+                    }
+                    // Two can need more than the sum of what each needs (many
+                    // keys in one, many rows in the other). Start again here,
+                    // or the oldest would end every group of this tenant.
+                    group.clear();
+                    (bytes, with) = (0, own);
+                }
+                load = with;
+                bytes += s.entry.file_bytes;
+                group.push(s);
             }
-            plan
-        };
-        for (tenant, cutoff, expired, straddle) in plan {
-            if !expired.is_empty() {
-                let r = self.rewrite(&mut man, &tenant, &expired, &|_| false)?;
-                report.segments_dropped += expired.len();
-                report.rows_deleted += r.rows_dropped;
-            }
-            for s in straddle {
-                let r = self.rewrite(&mut man, &tenant, &[s], &|e| e.event_time >= cutoff)?;
-                report.segments_rewritten += 1;
-                report.rows_deleted += r.rows_dropped;
+            if group.len() >= 2 {
+                plan.push((tenant, group, bytes));
+            } else {
+                report.deferred_for_memory += 1;
             }
         }
-        report.obsolete_deleted = self.reclaim_obsolete(&mut man)?;
-        self.counters
-            .retention_rows_deleted
-            .fetch_add(report.rows_deleted, Ordering::Relaxed);
-        Ok(report)
+        plan
+    }
+
+    /// One compaction pass: at most one merge group per tenant, fewer when
+    /// foreground work waits. A group that fails does not stop the others; the
+    /// first error is returned at the end.
+    pub(super) fn compact(&self) -> Result<CompactionReport> {
+        self.check_healthy()?;
+        let mut report = CompactionReport::default();
+        let mut failed = None;
+        // The groups are used up here: any handle clone kept alive would look
+        // like a reader pin to `reclaim_obsolete`.
+        let mut plan = VecDeque::from(self.merge_plan(&mut report));
+        while let Some((tenant, group, bytes)) = plan.pop_front() {
+            // The next pass takes the remaining groups.
+            if (report.groups > 0 && self.must_yield()) || !self.within_budget() {
+                report.paused = true;
+                break;
+            }
+            let cpu = thread_cpu_time();
+            let mut read = 0;
+            match self.merge(&tenant, group, bytes, &mut read, &mut report) {
+                Ok(true) => {}
+                // Another pass was here first: see what it left.
+                Ok(false) if plan.is_empty() && report.groups == 0 => {
+                    plan = self.merge_plan(&mut report).into();
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.check_healthy()?;
+                    tracing::error!(tenant = %tenant, error = %e, "merge failed");
+                    failed.get_or_insert(e);
+                }
+            }
+            self.budget
+                .charge(read, thread_cpu_time().saturating_sub(cpu));
+        }
+        let m = &self.maintenance;
+        MaintenanceCounters::add(&m.paused, usize::from(report.paused));
+        MaintenanceCounters::add(&m.deferred_for_memory, report.deferred_for_memory);
+        MaintenanceCounters::add(&m.split_for_memory, report.split_for_memory);
+        report.obsolete_deleted = self.reclaim_obsolete(&mut self.manifest.lock(), true)?;
+        failed.map_or(Ok(report), Err)
+    }
+
+    /// Merge one group of `bytes` under the manifest lock; `read` is what it
+    /// read of them. False: another rewrite replaced a part of it since the
+    /// plan was made.
+    fn merge(
+        &self,
+        tenant: &TenantId,
+        group: Vec<Arc<SegmentHandle>>,
+        bytes: u64,
+        read: &mut u64,
+        report: &mut CompactionReport,
+    ) -> Result<bool> {
+        let mut man = self.manifest.lock();
+        let committed = |h: &Arc<SegmentHandle>| man.segments.iter().any(|s| s.id == h.entry.id);
+        if !group.iter().all(committed) {
+            return Ok(false);
+        }
+        // The output can be as large as the inputs until they are deleted.
+        if let Err(e) = self.check_disk(bytes) {
+            Tracker::new(MergeState::Planned).to(MergeState::Skipped, "not enough disk space");
+            tracing::warn!(error = %e, "skipping compaction: not enough disk space");
+            return Ok(true);
+        }
+        let r = match self.rewrite(&mut man, tenant, &group, &|_| true) {
+            Err(e) if is_memory_limit(&e) => {
+                tracing::debug!(error = %e, "compaction deferred: background memory is full");
+                report.deferred_for_memory += 1;
+                return Ok(true);
+            }
+            r => {
+                *read = bytes;
+                r?
+            }
+        };
+        report.groups += 1;
+        report.inputs += group.len();
+        report.rows += r.rows_kept;
+        report.bytes_in += bytes;
+        if let Some(o) = &r.output {
+            report.outputs += 1;
+            report.bytes_out += o.entry.file_bytes;
+        }
+        self.counters.compactions.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Rewrite every segment older than the current format (spec §30.2).
@@ -619,7 +772,7 @@ impl Shared {
             report.segments_upgraded += 1;
             report.bytes_after += r.output.as_ref().map_or(0, |o| o.entry.file_bytes);
         }
-        self.reclaim_obsolete(&mut man)?;
+        self.reclaim_obsolete(&mut man, false)?;
         if encrypt {
             self.seal_manifest(&mut man)?;
             failpoint::hit("upgrade::before_wal_reclaim")?;
@@ -632,10 +785,14 @@ impl Shared {
         Ok(report)
     }
 
-    /// Commit the manifest again if the one on disk is in the clear: nothing
-    /// else was committed since encryption was turned on (an empty database).
-    fn seal_manifest(&self, man: &mut Manifest) -> Result<()> {
-        if stratadb_crypto::container::is_sealed(&crate::manifest::read_raw(&self.dir)?) {
+    /// Commit the manifest again if the one on disk is in the clear, or under an
+    /// older data key: nothing else was committed since encryption was turned
+    /// on, or the key rotated (an empty database).
+    pub(super) fn seal_manifest(&self, man: &mut Manifest) -> Result<()> {
+        use stratadb_crypto::container::Header;
+        let raw = crate::manifest::read_raw(&self.dir)?;
+        let active = self.keys.as_ref().map(|k| k.active().0);
+        if Header::decode(&raw, "MANIFEST").is_ok_and(|h| Some(h.dek_id) == active) {
             return Ok(());
         }
         let mut next = man.clone();
@@ -688,6 +845,17 @@ impl Shared {
 }
 
 impl EngineOptions {
+    /// What [`Self::index_extensions`] builds, for the memory it takes.
+    pub(super) fn index_kinds(&self) -> IndexKinds {
+        let bloom = 3 + self.bloom_attribute_keys.len() + self.bloom_resource_keys.len();
+        IndexKinds {
+            bloom_fields: if self.bloom_enabled { bloom as u64 } else { 0 },
+            ngram_body: self.ngram_enabled,
+            ngram_attributes: self.ngram_attribute_keys.len() as u64,
+            summaries: self.column_stats || self.column_sketches,
+        }
+    }
+
     /// Index filters of `segs`, with `verify` checked against their rows and
     /// against what these options build.
     pub(super) fn segment_indexes(
@@ -702,6 +870,12 @@ impl EngineOptions {
             let stats = h.column_stats();
             let sketch = h.distributions();
             let check = if verify {
+                // One segment at a time, and never refused: an operator asked.
+                let load = RewriteLoad::of(h).bytes(&self.index_kinds());
+                let _mem = self
+                    .background_memory
+                    .as_ref()
+                    .map(|t| Reservation::forced(t, load));
                 let rows = SegmentRows::read(&h.reader)?;
                 let refs: Vec<RowRef<'_>> = rows.iter().collect();
                 let mut false_negatives =
@@ -797,7 +971,7 @@ impl Shared {
             self.rewrite(&mut man, &tenant, &[seg], &|_| true)?;
             report.segments_rebuilt += 1;
         }
-        self.reclaim_obsolete(&mut man)?;
+        self.reclaim_obsolete(&mut man, true)?;
         Ok(report)
     }
 
@@ -807,6 +981,6 @@ impl Shared {
             return Ok(0);
         }
         let mut man = self.manifest.lock();
-        self.reclaim_obsolete(&mut man)
+        self.reclaim_obsolete(&mut man, true)
     }
 }

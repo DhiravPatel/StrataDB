@@ -11,18 +11,21 @@ Endpoint: `POST /v1/logs` (standard OTLP/HTTP path), bearer token with the
 - **Compression:** `Content-Encoding: gzip` supported (≤ 32 MiB decompressed,
   else `400`, not retryable). Applies to `/api/v1/ingest*` too.
 - **Shared fields:** resource attributes and the scope's name, version and
-  attributes are copied into every record. A request whose copies would take
-  more than 1 GiB is refused with `400`, not retryable: send fewer records per
-  request.
+  attributes are copied into every record. The copies count as ingest memory
+  before they are made ([ingestion.md](ingestion.md#memory)): a request that
+  needs more than the region has is refused with `413`, and one whose copies
+  would take more than 1 GiB with `400`. Neither is retryable: send fewer records
+  per request.
 - **Response:** `{}` on full success; `{"partialSuccess": {"rejectedLogRecords":
   "<n>", "errorMessage": "<first error>"}}` when some records are invalid.
   Commit receipt in headers: `x-stratadb-commit-seq`, `x-stratadb-durability`,
   `x-stratadb-duplicate`, `x-stratadb-accepted`. Errors use
   `{"code": <gRPC code>, "message": ...}` with HTTP
-  400/408/409/413/415/429/503/500; retryable errors carry `Retry-After`. A
-  `429` without it means the request can never fit in ingest memory: export
-  smaller batches.
-  Authentication errors (401/403) use the JSON error object of
+  400/409/413/415/429/503/500. 429 and 503 are worth repeating, which exporters
+  do by themselves, and carry `Retry-After`; the others are not. All causes:
+  [ingestion.md](ingestion.md#refused-requests).
+  Authentication errors (401, 403, and 429 after too many failed logins) use the
+  JSON error object of
   [http.md](http.md#errors).
 - **Idempotency:** `Idempotency-Key` header works as on `/api/v1/ingest`.
 

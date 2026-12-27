@@ -18,7 +18,8 @@ problem cannot take ingestion down.
 Verification: `strata-server audit-verify --data-dir D` recomputes the chain.
 Limits: tamper-evident, not tamper-proof (a writer can rewrite the whole
 file; tail truncation is only detectable against an externally recorded
-latest seq/hash). Ship the log off-host for stronger guarantees. No rotation yet.
+latest seq/hash). Ship the log off-host for stronger guarantees. Rotation, and
+the repair of an end torn by a crash: ADR-0069.
 
 ## Update 2026-12-25: bounded, non-blocking security events
 Every failed login used to append and fsync its record on an async network
@@ -46,4 +47,10 @@ client could grow the log without limit and stall the network threads.
 Cost: a 401 or 403 is sent before its record is durable. A crash can lose
 up to about a second of events and counts; more if the log could not be
 written. The record layout and the hash chain are unchanged. An attacker can
-still add about 50 records per second, and the log is still not rotated.
+still add about 50 records per second; the log is rotated since ADR-0069.
+
+## Update 2026-12-26: failed logins per client (ADR-0068)
+The answer 429 now follows from a client's own failed logins (10 per second), and
+the 50 per second are only the ceiling for records of their own. `auth_failure`
+and `permission_denied` name the client's address, and `auth_failure_suppressed`
+lists the clients with the most failures. New event: `tls_certificate_reloaded`.

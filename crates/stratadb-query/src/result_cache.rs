@@ -36,6 +36,7 @@ use stratadb_common::memory::MemoryTracker;
 use stratadb_storage::SnapshotIdentity;
 
 use crate::eval::Datum;
+use crate::exec::QueryStats;
 
 const ASSUMED_ENTRY_BYTES: usize = 16 * 1024;
 
@@ -45,17 +46,34 @@ struct Entry {
     identity: SnapshotIdentity,
     columns: Vec<String>,
     rows: Vec<Vec<Datum>>,
-    /// Rows the original execution scanned (reported as avoided).
-    rows_scanned: u64,
+    /// What a hit reports of the original execution ([`repeated`]).
+    stats: QueryStats,
     inserted: Instant,
 }
 
-/// A hit: the cached columns and rows, and the entry's age.
+/// The stats of an execution that stay true when its result is returned again:
+/// the rows it scanned, as avoided, and which values are estimates. A hit must
+/// not pass an estimate off as exact.
+fn repeated(s: &QueryStats) -> QueryStats {
+    QueryStats {
+        // A partial it was made of had scanned rows as well.
+        rows_from_cache: s.rows_scanned + s.rows_from_cache,
+        distinct_estimated: s.distinct_estimated,
+        quantile_estimated: s.quantile_estimated,
+        quantile_folded: s.quantile_folded,
+        distinct_values_held: s.distinct_values_held,
+        top_k_estimated: s.top_k_estimated,
+        ..QueryStats::default()
+    }
+}
+
+/// A hit: the cached columns and rows, the stats to report with them, and the
+/// entry's age.
 #[derive(Debug)]
 pub(crate) struct Hit {
     pub(crate) columns: Vec<String>,
     pub(crate) rows: Vec<Vec<Datum>>,
-    pub(crate) rows_scanned: u64,
+    pub(crate) stats: QueryStats,
     pub(crate) age: Duration,
 }
 
@@ -100,7 +118,7 @@ impl ResultCache {
         Some(Hit {
             columns: e.columns.clone(),
             rows: e.rows.clone(),
-            rows_scanned: e.rows_scanned,
+            stats: e.stats.clone(),
             age,
         })
     }
@@ -112,9 +130,10 @@ impl ResultCache {
         identity: SnapshotIdentity,
         columns: &[String],
         rows: &[Vec<Datum>],
-        rows_scanned: u64,
+        stats: &QueryStats,
     ) {
         let bytes = 128
+            + std::mem::size_of::<QueryStats>()
             + key.len()
             + identity.segments.len() * 8
             + identity.memory.len() * 16
@@ -137,7 +156,7 @@ impl ResultCache {
             identity,
             columns: columns.to_vec(),
             rows: rows.to_vec(),
-            rows_scanned,
+            stats: repeated(stats),
             inserted: Instant::now(),
         });
         let freed = self.lru.insert(slot, entry, bytes).unwrap_or(bytes);

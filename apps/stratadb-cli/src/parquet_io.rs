@@ -17,7 +17,7 @@
 //! }
 //! ```
 //! Import maps each row to the JSON ingest shape and runs the normal ingest
-//! mapping and validation (`event_from_json`), so a Parquet export re-imports
+//! mapping and validation (`stratadb_schema::record`), so a Parquet export re-imports
 //! to identical events (same lossy cases as NDJSON). Generic files: any other
 //! column becomes an attribute; `event_time` may be a timestamp (ns/µs/ms) or
 //! an integer of nanoseconds or an RFC 3339 string.
@@ -34,11 +34,12 @@ use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
-use parquet::record::Field;
-use serde_json::{json, Map, Value as J};
+use parquet::record::{Field, Row};
+use serde_json::{json, Value as J};
 use stratadb_common::{fsutil, Error, Result, TenantId};
 use stratadb_query::{execute_page, PageRequest, QueryOptions};
 use stratadb_schema::json::{severity_to_json, value_to_json};
+use stratadb_schema::record::{Field as In, Record};
 use stratadb_schema::{Severity, Value};
 use stratadb_storage::Engine;
 
@@ -216,53 +217,66 @@ pub fn export(
     )
 }
 
-fn field_json(f: &Field) -> J {
+/// A column's value in the JSON ingest shape.
+fn field(f: &Field) -> In<'_> {
+    let time = |ns: i64| In::Text(stratadb_common::time::format_rfc3339(ns).into());
     match f {
-        Field::Null => J::Null,
-        Field::Bool(b) => J::Bool(*b),
-        Field::Byte(v) => J::from(*v),
-        Field::Short(v) => J::from(*v),
-        Field::Int(v) => J::from(*v),
-        Field::Long(v) => J::from(*v),
-        Field::UByte(v) => J::from(*v),
-        Field::UShort(v) => J::from(*v),
-        Field::UInt(v) => J::from(*v),
-        Field::ULong(v) => J::from(*v),
-        Field::Float(v) => J::from(f64::from(*v)),
-        Field::Double(v) => J::from(*v),
-        Field::Str(s) => J::String(s.clone()),
+        Field::Null => In::Null,
+        Field::Bool(b) => In::Bool(*b),
+        Field::Byte(v) => In::Int((*v).into()),
+        Field::Short(v) => In::Int((*v).into()),
+        Field::Int(v) => In::Int((*v).into()),
+        Field::Long(v) => In::Int(*v),
+        Field::UByte(v) => In::Int((*v).into()),
+        Field::UShort(v) => In::Int((*v).into()),
+        Field::UInt(v) => In::Int((*v).into()),
+        Field::ULong(v) => In::UInt(*v),
+        Field::Float(v) => In::Float(f64::from(*v)),
+        Field::Double(v) => In::Float(*v),
+        Field::Str(s) => In::Text(s.into()),
         // Exact: nanoseconds rendered as RFC 3339 with 9 fractional digits.
-        Field::TimestampMillis(v) => J::String(stratadb_common::time::format_rfc3339(
-            v.saturating_mul(1_000_000),
-        )),
-        Field::TimestampMicros(v) => J::String(stratadb_common::time::format_rfc3339(
-            v.saturating_mul(1_000),
-        )),
+        Field::TimestampMillis(v) => time(v.saturating_mul(1_000_000)),
+        Field::TimestampMicros(v) => time(v.saturating_mul(1_000)),
         // Nested columns keep their structure (struct → object, list → array,
         // map → object with string keys).
-        Field::Group(row) => J::Object(
+        Field::Group(row) => In::Object(
             row.get_column_iter()
-                .map(|(k, v)| (k.clone(), field_json(v)))
+                .map(|(k, v)| (k.into(), field(v)))
                 .collect(),
         ),
-        Field::ListInternal(list) => J::Array(list.elements().iter().map(field_json).collect()),
-        Field::MapInternal(map) => J::Object(
+        Field::ListInternal(list) => In::List(list.elements().iter().map(field).collect()),
+        Field::MapInternal(map) => In::Object(
             map.entries()
                 .iter()
                 .map(|(k, v)| {
                     let key = match k {
-                        Field::Str(s) => s.clone(),
-                        other => field_json(other).to_string(),
+                        Field::Str(s) => s.into(),
+                        other => json_text(field(other)).into(),
                     };
-                    (key, field_json(v))
+                    (key, field(v))
                 })
                 .collect(),
         ),
         // Binary as lowercase hex (as StrataDB renders bytes elsewhere).
-        Field::Bytes(b) => J::String(b.data().iter().map(|x| format!("{x:02x}")).collect()),
+        Field::Bytes(b) => {
+            let hex: String = b.data().iter().map(|x| format!("{x:02x}")).collect();
+            In::Text(hex.into())
+        }
         // Dates, times, decimals, float16: their textual form.
-        other => J::String(other.to_string()),
+        other => In::Text(other.to_string().into()),
     }
+}
+
+/// A map key that is no string, as JSON text.
+fn json_text(v: In<'_>) -> String {
+    let mut r = Record::new();
+    // Not a `Field::Json`: cannot fail.
+    let _ = r.push("k", v);
+    let object = String::from_utf8(r.to_json()).unwrap_or_default();
+    object
+        .get("{\"k\":".len()..object.len().saturating_sub(1))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Nanoseconds of a timestamp field (exact), if it is one.
@@ -275,62 +289,64 @@ fn timestamp_nanos(f: &Field) -> Option<i64> {
 }
 
 /// Map one Parquet row to the JSON ingest shape.
-fn row_to_input(row: &parquet::record::Row) -> Result<J> {
-    let mut o = Map::new();
-    let mut severity: Option<String> = None;
-    let mut severity_text: Option<String> = None;
+fn row_to_input(row: &Row) -> Result<Record<'_>> {
+    let mut o = Record::new();
+    let mut severity: Option<&str> = None;
+    let mut severity_text: Option<&str> = None;
     for (name, f) in row.get_column_iter() {
-        if matches!(f, Field::Null) {
-            continue;
-        }
-        let parse_json = |s: &str| {
-            serde_json::from_str::<J>(s)
-                .map_err(|e| Error::invalid_input(format!("column `{name}`: invalid JSON: {e}")))
-        };
-        match (name.as_str(), f) {
+        let (key, value) = match (name.as_str(), f) {
+            (_, Field::Null) => continue,
             // Event-time columns: integer nanoseconds (exact).
-            ("event_time" | "timestamp", f) if timestamp_nanos(f).is_some() => {
-                o.insert(
-                    name.clone(),
-                    J::from(timestamp_nanos(f).unwrap_or_default()),
-                );
+            ("event_time" | "timestamp", f) if timestamp_nanos(f).is_some() => (
+                name.as_str(),
+                In::Int(timestamp_nanos(f).unwrap_or_default()),
+            ),
+            ("severity", Field::Str(s)) => {
+                severity = Some(s);
+                continue;
             }
-            ("severity", Field::Str(s)) => severity = Some(s.clone()),
-            ("severity_text", Field::Str(s)) => severity_text = Some(s.clone()),
-            ("body_json", Field::Str(s)) => {
-                o.insert("body".into(), parse_json(s)?);
+            ("severity_text", Field::Str(s)) => {
+                severity_text = Some(s);
+                continue;
             }
-            ("attributes" | "resource_attributes", Field::Str(s)) => {
-                o.insert(name.clone(), parse_json(s)?);
-            }
-            (_, f) => {
-                o.insert(name.clone(), field_json(f));
-            }
-        }
+            ("body_json", Field::Str(s)) => ("body", In::Json(s)),
+            ("attributes" | "resource_attributes", Field::Str(s)) => (name.as_str(), In::Json(s)),
+            (_, f) => (name.as_str(), field(f)),
+        };
+        o.push(key, value)
+            .map_err(|e| Error::invalid_input(format!("column `{name}`: invalid JSON: {e}")))?;
     }
     // Reproduce the exported (severity, severity_text) pair exactly.
     let sev = severity
-        .as_deref()
         .and_then(Severity::parse)
         .unwrap_or(Severity::Unspecified);
-    let input = match (&severity, &severity_text) {
+    let input = match (severity, severity_text) {
         (None, None) => None,
-        (Some(s), None) if Severity::parse(s).is_none() => Some(J::String(s.clone())),
-        _ => severity_to_json(sev, severity_text.as_deref()),
+        (Some(s), None) if Severity::parse(s).is_none() => Some(J::from(s)),
+        _ => severity_to_json(sev, severity_text),
+    };
+    let input = match input {
+        Some(J::String(s)) => Some(In::Text(s.into())),
+        Some(n) => n.as_i64().map(In::Int),
+        None => None,
     };
     if let Some(v) = input {
-        o.insert("severity".into(), v);
+        // Not a `Field::Json`: cannot fail.
+        let _ = o.push("severity", v);
     }
-    Ok(J::Object(o))
+    Ok(o)
 }
 
-/// Read a Parquet file as ingest JSON objects (row by row, via `f`).
+/// Read a Parquet file as ingest records (row by row, via `f`).
 ///
 /// A row that cannot be *mapped* (bad JSON column, invalid event) is passed
 /// to `f` as an error and the import continues. A failure to *read* the file
 /// (unsupported codec, corrupt page) aborts the import: the reader cannot
 /// make progress past it, so continuing would repeat the error forever.
-pub fn read_rows(path: &Path, mut f: impl FnMut(usize, Result<J>) -> Result<()>) -> Result<usize> {
+pub fn read_rows(
+    path: &Path,
+    mut f: impl FnMut(usize, Result<Record<'_>>) -> Result<()>,
+) -> Result<usize> {
     let loc = path.display().to_string();
     let file = File::open(path).map_err(|e| Error::io(format!("opening {loc}"), e))?;
     let reader = SerializedFileReader::new(file).map_err(|e| read_error(&loc, e))?;
@@ -359,3 +375,7 @@ fn read_error(loc: &str, e: parquet::errors::ParquetError) -> Error {
         Error::corruption(loc, format!("cannot read Parquet file: {msg}"))
     }
 }
+
+#[cfg(test)]
+#[path = "parquet_reference.rs"]
+mod reference;

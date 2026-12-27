@@ -5,6 +5,7 @@
 import { h } from '../dom.js';
 import { server } from '../api.js';
 import { fmt } from '../util.js';
+import { hasEvents, whyClosed } from '../schema.js';
 import { valueText } from '../results/cells.js';
 import { servers } from '../shell/servers.js';
 import { gridPage, nothing, SELECT_FIRST, statisticsPage } from './form.js';
@@ -68,11 +69,11 @@ function serverList(n, refresh) {
 // ---------------------------------------------------------------------------
 // Tables and columns
 
-const rangeSql = table => `SELECT count(*) AS rows, min(event_time) AS oldest, max(event_time) AS newest FROM ${table}`;
+const rangeSql = t => `SELECT count(*) AS rows${hasEvents(t) ? ', min(event_time) AS oldest, max(event_time) AS newest' : ''} FROM ${t.name}`;
 
 async function tableStatistics(n, refresh) {
-  if (n.data.enabled === false) return nothing('This table is disabled on the server.');
-  const { row, stats } = await query(n.server, rangeSql(n.table));
+  const { row, stats } = await query(n.server, rangeSql(n.data));
+  if (!hasEvents(n.data)) return statisticsPage([['Rows', fmt.num(row.rows)]], page(refresh, stats));
   return statisticsPage([
     ['Rows', fmt.num(row.rows)], ['Oldest event', fmt.time(row.oldest)], ['Newest event', fmt.time(row.newest)],
     ['Time covered', row.oldest ? fmt.age(new Date(row.newest) - new Date(row.oldest)) : undefined],
@@ -82,7 +83,7 @@ async function tableStatistics(n, refresh) {
 }
 
 async function tablesStatistics(n, refresh) {
-  const rows = await Promise.all((n.data || []).map(async t => (t.enabled === false ? { name: t.name } : { name: t.name, ...(await query(n.server, rangeSql(t.name))).row })));
+  const rows = await Promise.all((n.data || []).map(async t => (t.enabled === false ? { name: t.name } : { name: t.name, ...(await query(n.server, rangeSql(t))).row })));
   return gridPage({
     label: 'Statistics', ...page(refresh), rows,
     columns: [{ key: 'name', label: 'Table name' }, { key: 'rows', label: 'Rows', render: r => fmt.num(r.rows) }, { key: 'oldest', label: 'Oldest event', render: r => fmt.time(r.oldest) }, { key: 'newest', label: 'Newest event', render: r => fmt.time(r.newest) }],
@@ -165,7 +166,15 @@ const PAGES = {
   backups: backupsStatistics, querylog: queryLogStatistics,
 };
 
+/** The table that a node is, or is part of. */
+function tableOf(n) {
+  const { schema } = n.table ? servers.data(n.server) : {};
+  return schema && schema.ok ? schema.v.tables.find(t => t.name === n.table) : null;
+}
+
 export async function renderStatistics(n, refresh) {
   if (!n) return nothing(SELECT_FIRST);
+  const t = tableOf(n);
+  if (t && t.enabled === false) return nothing(whyClosed(t));
   return PAGES[n.kind] && !n.error ? PAGES[n.kind](n, refresh) : nothing('No statistics are available for the selected object.');
 }

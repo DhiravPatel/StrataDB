@@ -2,6 +2,8 @@
 
 - **Status:** Accepted
 - **Spec references:** §7.3, §2.1
+- **Amended by:** ADR-0073 (which keys go first when there are too many; the
+  bounds are configurable)
 
 ## Decision
 - Key scope `(tenant, key)`; key 1–128 visible ASCII; HTTP header `Idempotency-Key`.
@@ -14,8 +16,9 @@
   each flushed segment carries the keys of its batches in optional footer
   extension tag 1 (ignored by v1 readers — forward compatible). On open, the
   index is rebuilt from segment footers + WAL replay, skipping expired keys.
-- Bounds: window 24 h, 100 000 keys (defaults). Capacity pressure evicts the
-  oldest keys early (`idempotency_evictions_total`). Outside these bounds
+- Bounds: window 24 h, 100 000 keys (defaults). Capacity pressure evicts keys
+  early (`idempotency_evictions_total`): the oldest ones of the tenants with
+  the most (ADR-0073). Outside these bounds
   delivery is at-least-once. This is **not** end-to-end exactly-once.
 - Compaction (future) must carry extension tag 1 forward for unexpired keys.
 

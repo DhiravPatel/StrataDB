@@ -767,7 +767,7 @@ pub fn run(text: &str, out_dir: &Path, hw_profile: &str, data_dir: Option<PathBu
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    let mut failures: Vec<String> = queries
+    let failures = queries
         .iter()
         .flat_map(|q| {
             q.expectation_failures
@@ -775,22 +775,7 @@ pub fn run(text: &str, out_dir: &Path, hw_profile: &str, data_dir: Option<PathBu
                 .map(move |f| format!("{}: {f}", q.id))
         })
         .collect();
-    let mut flags: Vec<String> = Vec::new();
-    for (id, _, r) in &loads {
-        for f in &r.flags {
-            flags.push(format!("{id}: {f}"));
-        }
-        if r.errors > 0 {
-            failures.push(format!(
-                "{id}: {} errors (first: {})",
-                r.errors,
-                r.first_error.clone().unwrap_or_default()
-            ));
-        }
-    }
-    let client_bound = loads
-        .iter()
-        .any(|(_, _, r)| r.flags.contains(&"CLIENT_BOUND"));
+    let verdict = verdict(failures, loads.iter().map(|(id, _, r)| (id.as_str(), r)));
     let results = json!({
         "results_version": 1,
         "scenario": sc.name,
@@ -810,15 +795,37 @@ pub fn run(text: &str, out_dir: &Path, hw_profile: &str, data_dir: Option<PathBu
         },
         "queries": queries,
         "loads": loads.iter().map(|(id, kind, r)| json!({"id": id, "kind": kind, "report": r})).collect::<Vec<_>>(),
-        "verdict": {
-            "ok": failures.is_empty() && !client_bound,
-            "excluded_client_bound": client_bound,
-            "failures": failures,
-            "flags": flags,
-        },
+        "verdict": verdict,
     });
     write_json(&out_dir.join("results.json"), &results)?;
     Ok(results)
+}
+
+/// The document's `verdict`: failed expectations, load errors, and whether a
+/// load generator was the bottleneck (which excludes the run).
+fn verdict<'a>(
+    mut failures: Vec<String>,
+    loads: impl Iterator<Item = (&'a str, &'a LoadReport)>,
+) -> J {
+    let mut flags: Vec<String> = Vec::new();
+    let mut client_bound = false;
+    for (id, r) in loads {
+        client_bound |= r.flags.contains(&"CLIENT_BOUND");
+        flags.extend(r.flags.iter().map(|f| format!("{id}: {f}")));
+        if r.errors > 0 {
+            failures.push(format!(
+                "{id}: {} errors (first: {})",
+                r.errors,
+                r.first_error.clone().unwrap_or_default()
+            ));
+        }
+    }
+    json!({
+        "ok": failures.is_empty() && !client_bound,
+        "excluded_client_bound": client_bound,
+        "failures": failures,
+        "flags": flags,
+    })
 }
 
 /// A fresh temporary directory path, unique per process and call.
@@ -1053,7 +1060,11 @@ query = "count"
     fn runs_end_to_end_and_records_everything() {
         let out = tempfile::tempdir().unwrap();
         let r = run(MINI, out.path(), "HW-REF-7", None).unwrap();
-        assert!(r["verdict"]["ok"].as_bool().unwrap(), "{:#}", r["verdict"]);
+        // Whether the open loop kept up depends on the machine; what the
+        // verdict says about it does not (see `the_verdict_...`).
+        let v = &r["verdict"];
+        assert_eq!(v["failures"], json!([]), "{v:#}");
+        assert_eq!(v["ok"], json!(v["excluded_client_bound"] == false), "{v:#}");
         assert_eq!(r["durability"], "async");
         let q = &r["queries"][0];
         assert_eq!(q["id"], "count");
@@ -1082,6 +1093,7 @@ query = "count"
         let loads = r["loads"].as_array().unwrap();
         assert_eq!(loads[0]["report"]["mode"], "open");
         assert_eq!(loads[0]["report"]["requests"], 50);
+        assert_eq!(loads[0]["report"]["errors"], 0);
         assert_eq!(loads[1]["report"]["mode"], "closed");
         assert!(out.path().join("manifest.json").exists());
         let saved: J = serde_json::from_str(
@@ -1089,6 +1101,48 @@ query = "count"
         )
         .unwrap();
         assert_eq!(saved["scenario"], "mini");
+    }
+
+    #[test]
+    fn a_run_whose_client_cannot_be_the_bottleneck_is_ok() {
+        // A closed loop follows no timeline, so no load can flag it.
+        let sc = MINI.replace("mode = \"open\"\nrate_per_s = 200", "mode = \"closed\"");
+        assert_ne!(sc, MINI);
+        let out = tempfile::tempdir().unwrap();
+        let r = run(&sc, out.path(), "HW-REF-7", None).unwrap();
+        assert_eq!(r["loads"][0]["report"]["mode"], "closed");
+        let ok = json!({"ok": true, "excluded_client_bound": false, "failures": [], "flags": []});
+        assert_eq!(r["verdict"], ok);
+    }
+
+    #[test]
+    fn the_verdict_excludes_client_bound_runs_and_reports_errors() {
+        let ran = || run_closed(Duration::ZERO, 1, |_| Ok(()));
+        let flagged = |flags: &[&'static str]| LoadReport {
+            flags: flags.to_vec(),
+            ..ran()
+        };
+        let of = |a: &LoadReport| verdict(Vec::new(), [("a", a), ("b", &ran())].into_iter());
+        assert_eq!(
+            of(&flagged(&["CLIENT_BOUND", "SATURATED"])),
+            json!({"ok": false, "excluded_client_bound": true, "failures": [],
+                   "flags": ["a: CLIENT_BOUND", "a: SATURATED"]})
+        );
+        assert_eq!(
+            of(&flagged(&["SATURATED"])),
+            json!({"ok": true, "excluded_client_bound": false, "failures": [],
+                   "flags": ["a: SATURATED"]})
+        );
+        let failed = LoadReport {
+            errors: 2,
+            first_error: Some("disk full".into()),
+            ..ran()
+        };
+        assert_eq!(
+            of(&failed),
+            json!({"ok": false, "excluded_client_bound": false,
+                   "failures": ["a: 2 errors (first: disk full)"], "flags": []})
+        );
     }
 
     #[test]

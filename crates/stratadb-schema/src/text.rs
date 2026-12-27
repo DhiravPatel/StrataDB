@@ -7,7 +7,7 @@
 use stratadb_common::codec::{Decoder, Encoder};
 use stratadb_common::{Error, Result};
 
-use crate::codec::{encode_value, skip_value, DecodeLimits};
+use crate::codec::{encode_value, skip_value, tag, DecodeLimits};
 use crate::Value;
 
 /// Value tags of the shapes [`ChunkSteps`] recognizes without a [`Decoder`].
@@ -154,6 +154,53 @@ impl<'a> ChunkSteps<'a> {
                 Ok(())
             }
             None => self.decode(skip_value),
+        }
+    }
+
+    /// Step over rows as long as they are missing or a short string, adding
+    /// their spans to `spans` until it holds `rows`. `head` tells such a row
+    /// from its first bytes: how many come before the text, and the text's
+    /// length (`None` = missing).
+    ///
+    /// Does nothing unless the whole chunk is UTF-8. The byte before a
+    /// string is then an ASCII one (its length), so the string starts at a
+    /// character; where it ends has to be checked.
+    #[inline]
+    fn short_strings<const N: usize>(
+        &mut self,
+        rows: usize,
+        spans: &mut Vec<(u32, u32)>,
+        head: impl Fn(&[u8; N]) -> Option<(usize, Option<u8>)>,
+    ) {
+        if self.text.is_none() {
+            return;
+        }
+        while spans.len() < rows {
+            let Some((skip, len)) = self
+                .buf
+                .get(self.pos..)
+                .and_then(|b| b.first_chunk())
+                .and_then(&head)
+            else {
+                return;
+            };
+            let start = self.pos + skip;
+            let Some(len) = len else {
+                spans.push(MISSING);
+                self.pos = start;
+                continue;
+            };
+            let end = start + usize::from(len);
+            // A continuation byte: the string ends inside a character.
+            let whole = match self.buf.get(end) {
+                Some(b) => b & 0xc0 != 0x80,
+                None => end == self.buf.len(),
+            };
+            if !whole {
+                return;
+            }
+            spans.push((start as u32, end as u32));
+            self.pos = end;
         }
     }
 
@@ -304,7 +351,14 @@ impl TextColumn {
                 return Ok(Err(buf));
             }
         }
-        Self::collect(buf, rows, select, |steps, wanted| {
+        let short = |steps: &mut ChunkSteps<'_>, spans: &mut Vec<_>| {
+            steps.short_strings(rows, spans, |head| match *head {
+                [0, _, _] => Some((1, None)),
+                [1, tag::STRING, len @ 0..0x80] => Some((3, Some(len))),
+                _ => None,
+            });
+        };
+        Self::collect(buf, rows, select, short, |steps, wanted| {
             if !steps.present()? {
                 return Ok(Some(None));
             }
@@ -322,18 +376,29 @@ impl TextColumn {
     /// The strings of an `OptStr` chunk of `rows` rows. Rows outside
     /// `select` read as missing; they are validated like the others.
     pub fn from_opt_strs(buf: Vec<u8>, rows: usize, select: Option<&[u32]>) -> Result<Self> {
-        Self::collect(buf, rows, select, |steps, _| steps.opt_str().map(Some))?
-            .map_err(|_| Error::internal("a string chunk is always text"))
+        let short = |steps: &mut ChunkSteps<'_>, spans: &mut Vec<_>| {
+            steps.short_strings(rows, spans, |head| match *head {
+                [0] => Some((1, None)),
+                [n @ 1..0x80] => Some((1, Some(n - 1))),
+                _ => None,
+            });
+        };
+        Self::collect(buf, rows, select, short, |steps, _| {
+            steps.opt_str().map(Some)
+        })?
+        .map_err(|_| Error::internal("a string chunk is always text"))
     }
 
     /// Steps through `rows` rows with `next` (given whether the row is
-    /// wanted; `None` = not text, give the chunk back).
+    /// wanted; `None` = not text, give the chunk back). When every row is
+    /// wanted, `short` takes the rows it can first, any number of them.
     #[inline]
     #[allow(clippy::type_complexity)]
     fn collect(
         buf: Vec<u8>,
         rows: usize,
         select: Option<&[u32]>,
+        short: impl Fn(&mut ChunkSteps<'_>, &mut Vec<(u32, u32)>),
         next: impl for<'b> Fn(&mut ChunkSteps<'b>, bool) -> Result<Option<Option<(usize, &'b str)>>>,
     ) -> Result<std::result::Result<Self, Vec<u8>>> {
         // Every encoding uses >= 1 byte per row.
@@ -360,7 +425,14 @@ impl TextColumn {
             copied: String::new(),
             in_place: whole.is_some(),
         };
-        for row in 0..rows {
+        while out.spans.len() < rows {
+            if select.is_none() {
+                short(&mut steps, &mut out.spans);
+            }
+            let row = out.spans.len();
+            if row == rows {
+                break;
+            }
             let wanted = pick.take(row);
             let Some(v) = next(&mut steps, wanted)? else {
                 return Ok(Err(whole.map_or(buf, String::into_bytes)));
@@ -396,6 +468,24 @@ impl TextColumn {
     pub fn span(&self, i: usize) -> Option<std::ops::Range<usize>> {
         let (start, end) = self.spans[i];
         ((start, end) != MISSING).then_some(start as usize..end as usize)
+    }
+
+    /// Row `i` as [`encode_string_value`] writes it, when the buffer has
+    /// exactly those bytes there (a short string of an `OptValue` chunk).
+    /// Panics if `i >= len`.
+    ///
+    /// [`encode_string_value`]: crate::codec::encode_string_value
+    #[inline]
+    pub fn encoded(&self, i: usize) -> Option<&[u8]> {
+        let (start, end) = self.spans[i];
+        let head = (start as usize).checked_sub(2)?;
+        let bytes = self.text.as_bytes().get(head..end as usize)?;
+        match bytes {
+            [tag::STRING, len, s @ ..] if *len < 0x80 && usize::from(*len) == s.len() => {
+                Some(bytes)
+            }
+            _ => None,
+        }
     }
 
     /// The buffer rows are spans of. Text between them belongs to no row.
@@ -527,6 +617,34 @@ mod tests {
             .collect()
     }
 
+    /// Strings of an `OptValue` chunk are read as they are encoded, if the
+    /// chunk is kept as it is. One with a longer string is not: the length
+    /// takes two bytes, which are not UTF-8.
+    #[test]
+    fn encoded_strings_are_found_in_place() {
+        let text = |strings: &[&str]| {
+            let mut rows: Vec<_> = strings.iter().map(|s| Some(Value::from(*s))).collect();
+            rows.push(None);
+            TextColumn::from_opt_values(opt_values(&rows), rows.len(), None)
+                .unwrap()
+                .unwrap()
+        };
+        let short = ["", "a", "caf\u{e9}", &"x".repeat(127)];
+        let t = text(&short);
+        for (i, s) in short.iter().enumerate() {
+            let mut e = Encoder::new();
+            crate::codec::encode_string_value(&mut e, s);
+            assert_eq!(t.encoded(i), Some(e.as_slice()), "{s:?}");
+        }
+        assert_eq!(t.encoded(short.len()), None);
+
+        let mixed = ["a", &"y".repeat(128), "b"];
+        let t = text(&mixed);
+        for (i, s) in mixed.iter().enumerate() {
+            assert_eq!((t.get(i), t.encoded(i)), (Some(*s), None));
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
 
@@ -557,6 +675,11 @@ mod tests {
                         let got = t.get(i).map(|s| Value::String(s.to_owned()));
                         prop_assert_eq!(got.as_ref(), w);
                         prop_assert_eq!(t.span(i).map(|r| &t.text()[r]), t.get(i));
+                        if let Some(bytes) = t.encoded(i) {
+                            let mut e = Encoder::new();
+                            encode_value(&mut e, w.expect("an encoding of a missing row"));
+                            prop_assert_eq!(bytes, e.as_slice());
+                        }
                     }
                 }
                 Ok(Err(back)) => {
@@ -598,7 +721,13 @@ mod tests {
                     let want = want.expect("text of a chunk that does not decode");
                     prop_assert_eq!(t.len(), want.len());
                     for (i, w) in want.iter().enumerate() {
-                        prop_assert_eq!(t.get(i), w.as_deref().filter(|_| picked(i)));
+                        let w = w.as_deref().filter(|_| picked(i));
+                        prop_assert_eq!(t.get(i), w);
+                        if let Some(bytes) = t.encoded(i) {
+                            let mut e = Encoder::new();
+                            crate::codec::encode_string_value(&mut e, w.unwrap_or("?"));
+                            prop_assert_eq!(bytes, e.as_slice());
+                        }
                     }
                 }
                 Err(e) => prop_assert!(want.is_err(), "{e}, but it decodes"),
@@ -643,6 +772,18 @@ mod tests {
             }
             prop_assert_eq!(d.expect_end().is_ok(), steps.finish().is_ok());
         }
+    }
+
+    /// A string that ends inside a character is damage, also when the rest
+    /// of the character could be the next row's length and all else fits.
+    #[test]
+    fn a_string_ending_inside_a_character_is_an_error() {
+        // Two bytes, "a" and half of "\u{e9}"; the other half and 1 are the
+        // varint 169: a string of 168 bytes.
+        let mut chunk = vec![3, b'a', 0xc3, 0xa9, 1];
+        chunk.extend([b'x'; 168]);
+        assert!(std::str::from_utf8(&chunk).is_ok());
+        assert!(TextColumn::from_opt_strs(chunk, 2, None).is_err());
     }
 
     #[test]

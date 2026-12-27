@@ -208,3 +208,59 @@ fn parked_partials_do_not_hold_a_batch_each() {
         out.stats.memory_reserved_peak
     );
 }
+
+/// The top-k stage holds the sort keys it selects from. On the last page of a
+/// large walk they are nearly all the query holds, since the rows of earlier
+/// pages are dropped without being built: over its limit the query fails
+/// there, before the keys are collected.
+#[test]
+fn the_keys_of_the_top_k_stage_are_reserved() {
+    const ROWS: usize = 20_000;
+    const LAST: usize = 10;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = EngineOptions::new(dir.path());
+    o.background = false;
+    o.wal.durability = Durability::Async;
+    let e = Engine::open(o).unwrap();
+    let evs = (0..ROWS as i64)
+        .map(|j| Event::new(tenant(), 1_795_170_600_000_000_000 + j, 1))
+        .collect();
+    e.write_batch(&tenant(), evs).unwrap();
+    e.flush().unwrap();
+    let snap = e.snapshot(&tenant());
+    let pool = MemoryTracker::root("query", 0);
+    let page = |cursor: Option<String>, limit: usize| {
+        let o = QueryOptions {
+            max_memory_bytes: limit,
+            max_result_rows: ROWS,
+            ..opts(&pool, 1)
+        };
+        let req = stratadb_query::PageRequest {
+            page_size: ROWS - LAST,
+            cursor,
+        };
+        let sql = "SELECT event_time FROM logs ORDER BY event_time";
+        stratadb_query::execute_page(&snap, sql, &o, &req)
+    };
+    let first = page(None, 1 << 30).unwrap();
+    assert_eq!(first.output.rows.len(), ROWS - LAST);
+    // The time and position columns, and the selection.
+    let columns = ROWS * (8 + 8 + 4);
+    // At least two keys of 16 bytes per row of the page.
+    let keys = 2 * (ROWS - LAST) * 16;
+    let limit = columns + keys / 2;
+    let err = page(first.next_cursor.clone(), limit).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResourceExhausted, "{err}");
+    assert!(!err.is_retryable(), "the query's own limit: {err}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("MEMORY_LIMIT_EXCEEDED: query/exec would exceed"),
+        "{msg}"
+    );
+    assert!(msg.contains(&format!("query limit {limit} bytes")), "{msg}");
+    assert_eq!(pool.used(), 0);
+    let last = page(first.next_cursor, 2 * (columns + keys)).unwrap();
+    assert_eq!(last.output.rows.len(), LAST);
+    let peak = last.output.stats.memory_reserved_peak as usize;
+    assert!(peak >= columns + keys, "{peak} bytes reserved");
+}

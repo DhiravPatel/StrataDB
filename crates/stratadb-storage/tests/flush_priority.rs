@@ -163,6 +163,39 @@ fn a_due_flush_runs_before_the_next_rewrite() {
     e.close().unwrap();
 }
 
+/// A retention pass ends after the segment in progress, too, and the next one
+/// goes on where it stopped.
+#[test]
+fn a_due_flush_runs_before_the_next_segment_of_a_retention_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = tenant("a");
+    // Half of each segment is expired: outputs of 2 MiB, so the third is
+    // paced after a burst of 4 MiB.
+    fill(dir.path(), &t, 5, 4000);
+    let ingest = MemoryTracker::root("ingest", 0);
+    let mut o = options(dir.path());
+    o.memory = Some(Arc::clone(&ingest));
+    o.compaction.enabled = false;
+    o.retention_interval = Duration::from_millis(1);
+    o.default_retention = Some(Duration::from_secs(86_400));
+    let e = Engine::open(o).unwrap();
+    wait_until(&e, "a paced rewrite", |e| {
+        e.stats().merge_throttle.waits > 0
+    });
+    let before = e.stats().retention_rows_deleted;
+    stalled_write(&e, &ingest, &t);
+    // The rewrite in progress finished; the one after the flush is paced
+    // again and does not finish within any deadline here.
+    let s = e.stats();
+    assert_eq!(s.retention_rows_deleted, before + 2000, "{s:?}");
+    assert_eq!(s.maintenance.paused, 1);
+    assert!(before + 2000 < 5 * 2000, "some segments were left");
+    wait_until(&e, "the next rewrite", |e| {
+        e.stats().merge_throttle.waits > s.merge_throttle.waits
+    });
+    e.close().unwrap();
+}
+
 /// No request flag here: the active memtable is over a threshold (its age).
 #[test]
 fn a_memtable_over_its_threshold_ends_the_pacing() {

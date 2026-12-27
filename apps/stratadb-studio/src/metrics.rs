@@ -359,6 +359,18 @@ impl Scrape {
         found.then_some(total)
     }
 
+    /// Sum of the samples named `name` with one of these `outcome`s; of all of
+    /// them when the list is empty.
+    fn total(&self, name: &str, outcomes: &[&str]) -> Option<f64> {
+        if outcomes.is_empty() {
+            return self.value(name, &[]);
+        }
+        outcomes
+            .iter()
+            .filter_map(|o| self.value(name, &[("outcome", o)]))
+            .reduce(|a, b| a + b)
+    }
+
     /// Values of `name` keyed by the label `by`.
     pub fn by_label(&self, name: &str, by: &str) -> BTreeMap<String, f64> {
         let mut out = BTreeMap::new();
@@ -447,8 +459,15 @@ const LATENCIES: &[Pick] = &[
     ("flush", "stratadb_flush_seconds", &[]),
 ];
 
-/// Counters turned into per-second rates: (key, series, filter).
-const RATES: &[Pick] = &[
+/// The outcomes of `stratadb_queries_total` that the dashboard calls errors:
+/// the query was at fault, ran out of time, or the server failed or was
+/// overloaded (`error` holds both). Refused and cancelled queries have rates of
+/// their own.
+const ERRORS: &[&str] = &["invalid", "timeout", "error"];
+
+/// Counters turned into per-second rates: (key, series, values of the label
+/// `outcome` to add up, or none for every sample).
+const RATES: &[(&str, &str, &[&str])] = &[
     ("ingest_events_per_s", "stratadb_events_written_total", &[]),
     (
         "ingest_batches_per_s",
@@ -456,15 +475,16 @@ const RATES: &[Pick] = &[
         &[],
     ),
     ("queries_per_s", "stratadb_queries_total", &[]),
-    (
-        "query_errors_per_s",
-        "stratadb_queries_total",
-        &[("outcome", "error")],
-    ),
+    ("query_errors_per_s", "stratadb_queries_total", ERRORS),
     (
         "query_rejections_per_s",
         "stratadb_queries_total",
-        &[("outcome", "rejected")],
+        &["rejected"],
+    ),
+    (
+        "query_cancellations_per_s",
+        "stratadb_queries_total",
+        &["cancelled"],
     ),
     (
         "rows_scanned_per_s",
@@ -542,9 +562,9 @@ pub fn summarize(cur: &Scrape, prev: Option<(&Scrape, f64)>) -> Value {
         gauges.insert((*k).to_owned(), num(cur.value(series, &[])));
     }
     let mut rates = Map::new();
-    for (k, series, filter) in RATES {
+    for (k, series, outcomes) in RATES {
         let r = prev.and_then(|(p, dt)| {
-            let (a, b) = (cur.value(series, filter)?, p.value(series, filter)?);
+            let (a, b) = (cur.total(series, outcomes)?, p.total(series, outcomes)?);
             // A counter reset (server restart) makes the delta meaningless.
             (a >= b).then(|| (a - b) / dt)
         });
@@ -773,6 +793,39 @@ weird_label{path="a\"b\\c\nd",x="y"} NaN 1700000000000
         assert_eq!(d.count, 3.0);
         assert_eq!(d.buckets[0].1, 0.0);
         assert!(a.since(&b).is_none(), "counter reset");
+    }
+
+    #[test]
+    fn every_query_outcome_has_a_rate_on_the_dashboard() {
+        use stratadb_server::telemetry::{ServerMetrics, OUTCOMES};
+        // ok, invalid, timeout, cancelled, rejected, error; twice within 2 s.
+        let text = |n: [u32; 6]| {
+            OUTCOMES
+                .iter()
+                .zip(n)
+                .map(|(o, v)| format!("stratadb_queries_total{{outcome=\"{o}\"}} {v}\n"))
+                .collect::<String>()
+        };
+        let before = parse(&text([10, 1, 1, 1, 1, 1])).unwrap();
+        let after = parse(&text([30, 5, 3, 7, 11, 2])).unwrap();
+        let m = summarize(&after, Some((&before, 2.0)));
+        let rate = |k: &str| m["rates"][k].as_f64().unwrap();
+        assert_eq!(rate("queries_per_s"), 43.0 / 2.0);
+        assert_eq!(
+            rate("query_errors_per_s"),
+            (4.0 + 2.0 + 1.0) / 2.0,
+            "invalid, timeout and error"
+        );
+        assert_eq!(rate("query_cancellations_per_s"), 3.0);
+        assert_eq!(rate("query_rejections_per_s"), 5.0);
+        // The legend says that Errors includes an overloaded server.
+        let unavailable = stratadb_common::ErrorKind::Unavailable.as_str();
+        assert!(ERRORS.contains(&ServerMetrics::outcome_of(unavailable)));
+        // A server that has not counted an outcome yet does not hide the others.
+        let old = parse("stratadb_queries_total{outcome=\"error\"} 1\n").unwrap();
+        let m = summarize(&old, Some((&old, 1.0)));
+        assert_eq!(m["rates"]["query_errors_per_s"], json!(0.0));
+        assert_eq!(m["rates"]["query_rejections_per_s"], Value::Null);
     }
 
     #[test]

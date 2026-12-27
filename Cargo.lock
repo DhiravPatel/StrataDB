@@ -1377,6 +1377,7 @@ dependencies = [
  "memchr",
  "proptest",
  "stratadb-common",
+ "stratadb-crypto",
  "stratadb-schema",
  "stratadb-storage",
  "tempfile",

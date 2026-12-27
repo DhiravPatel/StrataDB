@@ -596,6 +596,9 @@ fn groups(
     if plan.group_by.is_empty() {
         return Some(1.0);
     }
+    if scanned <= 0.0 {
+        return Some(0.0); // nothing to scan, whatever the keys
+    }
     let mut ndvs = Vec::with_capacity(plan.group_by.len());
     for k in &plan.group_by {
         ndvs.push(key_ndv(k, plan, sources, views, scanned)?);

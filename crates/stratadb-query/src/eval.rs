@@ -267,26 +267,33 @@ impl LikePattern {
         match &self.fast {
             Some(Fast::Sensitive(anchor, lit, finder)) => {
                 let (t, l) = (text.as_bytes(), lit.as_bytes());
-                return match anchor {
+                match anchor {
                     Anchor::Exact => t.len() == l.len() && t == l,
                     Anchor::Prefix => t.len() >= l.len() && &t[..l.len()] == l,
                     Anchor::Suffix => t.len() >= l.len() && &t[t.len() - l.len()..] == l,
                     Anchor::Contains => finder.find(t).is_some(),
-                };
+                }
             }
             Some(Fast::AsciiFold(anchor, l, finder)) if text.is_ascii() => {
                 let t = text.as_bytes();
-                return match anchor {
+                match anchor {
                     Anchor::Exact => t.eq_ignore_ascii_case(l),
                     Anchor::Prefix => t.len() >= l.len() && t[..l.len()].eq_ignore_ascii_case(l),
                     Anchor::Suffix => {
                         t.len() >= l.len() && t[t.len() - l.len()..].eq_ignore_ascii_case(l)
                     }
                     Anchor::Contains => contains_folded(t, finder),
-                };
+                }
             }
-            _ => {}
+            _ => self.matches_tokens(text, buf),
         }
+    }
+
+    /// [`LikePattern::matches`] for patterns with wildcards inside and for
+    /// text that must be folded: apart, so that the common patterns do not
+    /// pay for its registers and stack.
+    #[inline(never)]
+    fn matches_tokens(&self, text: &str, buf: &mut Vec<char>) -> bool {
         buf.clear();
         if self.case_insensitive {
             buf.extend(text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)));
@@ -414,7 +421,7 @@ fn exact_num_cmp(a: &Value, b: &Value) -> Option<Ordering> {
 
 /// `i` against `f` exactly. `f.trunc()` is an integer that `as i128`
 /// converts exactly, saturating only far outside any `i64`/`u64`.
-fn int_float_cmp(i: i128, f: f64) -> Option<Ordering> {
+pub(crate) fn int_float_cmp(i: i128, f: f64) -> Option<Ordering> {
     if f.is_nan() {
         return None;
     }

@@ -23,6 +23,7 @@ use stratadb_storage::{Durability, Engine, EngineOptions, Snapshot};
 const TIME: i64 = 1_795_170_600_000_000_000; // 2026-11-20T10:30:00Z
 const EXPLAIN: &str = "EXPLAIN ANALYZE ";
 const WHERE: &str = "SELECT event_id FROM logs WHERE ";
+const HAVING: &str = "SELECT count(*) FROM logs GROUP BY event_time, service, body HAVING ";
 
 fn on_half_the_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
@@ -165,6 +166,19 @@ fn the_longest_chains_run_on_a_small_stack() {
                 ("SELECT event_id FROM logs ORDER BY ", " LIMIT 5"),
                 ("SELECT count(*) FROM logs GROUP BY ", ""),
                 ("SELECT count(", ") FROM logs"),
+                ("SELECT count(DISTINCT ", ") FROM logs"),
+                ("SELECT approx_top_k(", ", 5) FROM logs"),
+                // The value before BETWEEN is copied.
+                (
+                    "SELECT event_id FROM logs WHERE (",
+                    ") BETWEEN FALSE AND TRUE",
+                ),
+                ("SELECT DISTINCT ", " FROM logs"),
+                ("SELECT count(*), ", " AS x FROM logs GROUP BY x HAVING x"),
+                (
+                    "SELECT service FROM logs GROUP BY service, body HAVING ",
+                    "",
+                ),
                 (
                     "SELECT service, count(*) FROM logs WHERE NOT (",
                     ") GROUP BY service",
@@ -173,6 +187,15 @@ fn the_longest_chains_run_on_a_small_stack() {
                 run(&snap, &chain(head, op, tail, term));
             }
         }
+        let between = |i: usize| format!("body BETWEEN 'm{i}' AND 'm{i}'");
+        assert_eq!(run(&snap, &where_(" OR ", &between)).len(), 24);
+        let head = "SELECT count(*) FROM logs GROUP BY service HAVING ";
+        let agg = |i: usize| format!("count(attributes['k{i}'])=0");
+        assert_eq!(run(&snap, &chain(head, " AND ", "", agg)).len(), 2);
+        run(
+            &snap,
+            &chain("SELECT body FROM logs GROUP BY ", ",", "", |_| "1".into()),
+        );
         let list = chain("", ",", "", |i| i.to_string());
         let list: Vec<&str> = list.split(',').take(10_000).collect();
         let sql = format!("{WHERE}attributes['n'] IN ({})", list.join(","));
@@ -185,7 +208,7 @@ fn the_longest_chains_run_on_a_small_stack() {
 }
 
 /// `(open, innermost, close)` of one nesting level, by the nodes it adds.
-const NESTED: [(&str, &str, &str); 17] = [
+const NESTED: [(&str, &str, &str); 20] = [
     ("(", "body='m1'", ")"),
     ("NOT ", "body='m1'", ""),
     ("NOT (", "body='m1'", ")"),
@@ -212,11 +235,19 @@ const NESTED: [(&str, &str, &str); 17] = [
         "event_time",
         ")",
     ),
+    ("NULL NOT BETWEEN 1 AND (", "body='m1'", ")"),
+    ("service='a' OR 5 BETWEEN (", "body='m1'", ") AND 9"),
+    // The bounds of BETWEEN are a level of their own, for its two nodes.
+    (
+        "service='a' OR body!='b' AND NULL BETWEEN time_bucket(INTERVAL '1 s', ",
+        "body='m1'",
+        ") AND 1",
+    ),
 ];
 
 /// Like [`NESTED`], but refused, and only after the parser has gone all the
 /// way down (through one more call per level than an accepted query needs).
-const REFUSED: [(&str, &str, &str); 5] = [
+const REFUSED: [(&str, &str, &str); 9] = [
     ("body IN ((", "1", "))"),
     (
         "service='a' OR body!='b' AND NULL IN (time_bucket(INTERVAL '1 s', ",
@@ -226,11 +257,16 @@ const REFUSED: [(&str, &str, &str); 5] = [
     ("NULL!=count(", "1", ")"),
     ("NULL IN (approx_quantile(", "1", ", 0.5))"),
     ("NULL IN (approx_quantile(body, ", "1", "))"),
+    // Each BETWEEN would double the value before it.
+    ("(", "body='m1'", ") BETWEEN FALSE AND TRUE"),
+    ("NULL IN (count(DISTINCT ", "1", "))"),
+    ("NULL IN (approx_top_k(", "1", ", 5))"),
+    ("NULL IN (approx_top_k(body, ", "1", "))"),
 ];
 
 fn height(e: &Expr) -> usize {
     1 + match e {
-        Expr::Column(_) | Expr::Literal(_) => 0,
+        Expr::Column(_) | Expr::Literal(_) | Expr::Computed { .. } => 0,
         Expr::Cmp(a, _, b) => height(a).max(height(b)),
         Expr::And(v) | Expr::Or(v) => v.iter().map(height).max().unwrap_or(0),
         Expr::Not(e)
@@ -259,6 +295,11 @@ fn the_deepest_nesting_runs_on_a_small_stack() {
                 ("SELECT event_id FROM logs ORDER BY ", " LIMIT 5"),
                 ("SELECT max(", ") FROM logs"),
                 ("SELECT count(", ") FROM logs"),
+                ("SELECT count(DISTINCT ", ") FROM logs"),
+                ("SELECT approx_top_k(", ", 5) FROM logs"),
+                ("SELECT DISTINCT ", " FROM logs"),
+                ("SELECT count(*), ", " AS x FROM logs GROUP BY x"),
+                (HAVING, ""),
             ] {
                 let nested =
                     |n: usize| format!("{head}{}{core}{}{tail}", open.repeat(n), close.repeat(n));
@@ -273,6 +314,38 @@ fn the_deepest_nesting_runs_on_a_small_stack() {
                     highest = highest.max(height(&f));
                 }
                 run(&snap, &deepest);
+                if head == WHERE || head == HAVING {
+                    // The same on a system table, whose names are resolved
+                    // and whose rows are read in another way.
+                    let mut sql = deepest.clone();
+                    for (column, other) in [
+                        ("event_id", "id"),
+                        ("event_time", "created_at"),
+                        ("service", "table_name"),
+                        ("body", "indexes"),
+                        ("FROM logs", "FROM system.parts"),
+                    ] {
+                        sql = sql.replace(column, other);
+                    }
+                    run(&snap, &sql);
+                }
+                if head == HAVING {
+                    // The deepest condition on the alias of the deepest value.
+                    let value = &deepest[HAVING.len()..];
+                    let n = refused - 1;
+                    let cond = format!("{}x{}", open.repeat(n), close.repeat(n));
+                    let sql = format!(
+                        "SELECT {value} AS x FROM logs GROUP BY x, event_time, service, body \
+                         HAVING {cond}"
+                    );
+                    let having = parse(&sql, &lim).unwrap().query.having.unwrap();
+                    highest = highest.max(height(&having));
+                    run(&snap, &sql);
+                }
+                if head == WHERE && !open.contains("BETWEEN") {
+                    let value = format!("({}", nested(refused - 2).replacen(WHERE, "", 1));
+                    run(&snap, &format!("{WHERE}{value}) BETWEEN FALSE AND TRUE"));
+                }
             }
         }
         for (open, core, close) in REFUSED {

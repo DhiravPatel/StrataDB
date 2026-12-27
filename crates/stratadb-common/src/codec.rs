@@ -89,6 +89,12 @@ impl Encoder {
         self.buf.extend_from_slice(bytes);
     }
 
+    /// A byte string after its length as a `u32`.
+    pub fn put_bytes_u32(&mut self, bytes: &[u8]) {
+        self.put_u32(bytes.len() as u32);
+        self.buf.extend_from_slice(bytes);
+    }
+
     /// Length-prefixed (uvarint) byte string.
     pub fn put_bytes(&mut self, bytes: &[u8]) {
         self.put_uvarint(bytes.len() as u64);
@@ -217,6 +223,16 @@ impl<'a> Decoder<'a> {
         Ok(f64::from_bits(u64::from_le_bytes(self.get_array()?)))
     }
 
+    /// The `f64` after the byte `tag`, if these are the next bytes; else
+    /// `None`, with nothing consumed.
+    #[inline]
+    pub fn get_tagged_f64(&mut self, tag: u8) -> Option<f64> {
+        let (t, rest) = self.rest.split_first()?;
+        let (x, rest) = rest.split_first_chunk().filter(|_| *t == tag)?;
+        self.rest = rest;
+        Some(f64::from_bits(u64::from_le_bytes(*x)))
+    }
+
     #[inline]
     pub fn get_uvarint(&mut self) -> Result<u64> {
         // Most varints are lengths, counts and codes below 128.
@@ -234,6 +250,24 @@ impl<'a> Decoder<'a> {
     /// A varint of any length; `None`, with nothing consumed, if it is invalid.
     #[inline(never)]
     fn get_long_uvarint(&mut self) -> Option<u64> {
+        // Up to eight bytes at once: the first byte without the high bit
+        // ends the varint, and the 7-bit groups are moved together pairwise.
+        if let Some(w) = self.rest.first_chunk::<8>() {
+            let w = u64::from_le_bytes(*w);
+            let ends = !w & 0x8080_8080_8080_8080;
+            if ends != 0 {
+                let bits = ends.trailing_zeros() + 1;
+                let w = w & (u64::MAX >> (64 - bits));
+                // Overlong: the last of several bytes is zero.
+                if bits > 8 && w >> (bits - 8) == 0 {
+                    return None;
+                }
+                self.rest = self.rest.get(bits as usize / 8..)?;
+                let w = (w & 0x007f_007f_007f_007f) | ((w & 0x7f00_7f00_7f00_7f00) >> 1);
+                let w = (w & 0x0000_3fff_0000_3fff) | ((w & 0x3fff_0000_3fff_0000) >> 2);
+                return Some((w & 0x0fff_ffff) | ((w & 0x0fff_ffff_0000_0000) >> 4));
+            }
+        }
         let mut result: u64 = 0;
         for (i, b) in self.rest.iter().take(MAX_VARINT_LEN).enumerate() {
             let low = u64::from(b & 0x7f);

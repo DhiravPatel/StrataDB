@@ -13,6 +13,8 @@ STRATADB-KEYRING v1 crc32c=<8 hex> len=<n>\n<JSON body of n bytes>
 * `wrapped` = nonce(12, random) ‖ AES-256-GCM(KEK, nonce, DEK(32), aad = "stratadb-dek:" ‖ id u32).
 * `kek_check` = nonce(12) ‖ AES-256-GCM(KEK, nonce, "stratadb-kek-check", aad = "kek-check").
 * Written with temp file + fsync + rename + directory fsync. Never contains a key in clear.
+* `active` is the highest id. Ids can have gaps, since unused older keys can be
+  removed (ADR-0070), and are not used again.
 
 ## Sealed file container v1 (segments, MANIFEST)
 ```text
@@ -53,6 +55,11 @@ The frame CRC covers the ciphertext (recovery's torn/reordered-tail rules run
 without decrypting). A writer never appends to an encrypted segment created by
 an earlier process. Readers that predate encryption reject the flag
 (`unknown WAL header flags`).
+
+## Temporary files of queries (`spill/`)
+Not a storage format, and under no data key: each file is sealed under a random key
+that exists only in the memory of the process (ADR-0066). `strata keys` does not
+list these files, no data key is kept for them, and no backup contains them.
 
 ## Compatibility
 Golden fixture: `tests/fixtures/encrypted-v1/` (test key `[0x5a; 32]`, in

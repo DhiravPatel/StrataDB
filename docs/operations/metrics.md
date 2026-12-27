@@ -30,6 +30,21 @@ stages are not lost.
 | `strata_insert_stage_seconds{stage}` | in pipeline order: `auth`, `decode` (body decompress, UTF-8), `validate` (JSON parsing, event mapping and limits, done record by record), `admission` (flush-backlog backpressure wait), `wal_encode` (batch encoding), `wal_append` (frame + CRC + write, including WAL lock wait), `group_commit_wait` (written → durable; sync modes), `memtable_insert`, `ack` (response construction). Server stages cover `/api/v1/ingest`; engine stages cover every write path |
 | `strata_query_stage_seconds{stage}` | `queue` (waiting for an execution thread), `parse`, `plan`, `exec`, `serialize` (row encoding on the blocking pool plus the envelope); successful queries only |
 
+## Client connections and refusals (ADR-0068)
+| Series | Meaning |
+|--------|---------|
+| `strata_net_connections` | client connections open now |
+| `strata_net_connections_total` | connections accepted, without those refused as `client_connections` |
+| `strata_net_connections_full_total` | how often `[limits] max_connections` was reached, after which new clients wait |
+| `strata_net_connections_refused_total{reason}` | connections closed at once: `client_connections` (the client holds its limit), `client_handshakes` and `handshakes` (TLS handshakes in progress: 64 per client, 256 in all) |
+| `strata_net_timeouts_total{limit}` | clients that ran out of time: `handshake`, `head`, `keep_alive` (normal: idle connections end this way), `body` (408), `write_stall` (stopped reading the response) |
+| `strata_auth_failures_total{status}` | requests with a missing or wrong token: `401`, or `429` once the client is over its limit |
+| `strata_tls_reloads_total{result}` | reloads of a changed certificate: `ok` or `error` (the old one stays in use) |
+
+The client behind a refused connection is in the server log (at most one line
+every 10 s), and those behind failed logins are in the audit log. Alert on
+`strata_tls_reloads_total{result="error"}`: the certificate in use will expire.
+
 ## Group commit
 `strata_wal_group_delay_seconds` (µs buckets) is the time the WAL sync leader
 waited to gather a group. With adaptive group commit it is about 0 at low
@@ -186,6 +201,19 @@ read, or a backup waited for them), `merge_throttle_bypass_close_total`, and `de
 rate). Rising wait time with a growing segment count means the limit is too
 low for the ingest rate: raise `merge_max_write_bytes_per_sec`.
 
+**Background work: budgets and postponed work (ADR-0071):**
+| Series | Meaning |
+|--------|---------|
+| `merge_read_rate_bytes`, `merge_cpu_limit_percent` | read budget (bytes/s) and CPU budget (percent of one CPU) of compaction and retention; 0 = unlimited |
+| `merge_read_bytes_total`, `merge_cpu_seconds_total` | segment bytes they read and CPU time they used |
+| `merge_read_wait_seconds_total`, `merge_cpu_wait_seconds_total` | time they waited for each budget (without holding a lock) |
+| `merge_budget_suspended_total` | rewrites that ignored the budgets because a tenant had more small segments than one merge takes: when it keeps growing, the budgets are too low for the ingest rate |
+| `maintenance_deferred_memory_total` | merges and retention rewrites postponed because the background memory region had no room: when it keeps growing, raise `merge_memory_ratio` |
+| `maintenance_split_memory_total` | merge groups made smaller to fit that region |
+| `maintenance_paused_total` | compaction and retention passes that ended early for a due flush or waiting foreground work, and went on afterwards |
+| `retention_segments_dropped_total` | expired segments dropped without being read |
+| `retention_failures_total` | retention rewrites that failed (a damaged segment, for example): **expired rows stay on disk**; the log names tenant, segment and reason. Alert on any increase |
+
 ## Plan cache and estimates (ADR-0040)
 | Series | Meaning |
 |--------|---------|
@@ -196,8 +224,10 @@ low for the ingest rate: raise `merge_max_write_bytes_per_sec`.
 | `strata_column_cache_{hits,misses,insertions,evictions}_total`, `strata_column_cache_bytes`, `strata_column_cache_protected_entries`, `strata_column_cache_hit_seconds` | decoded column cache (only when `[storage] column_cache_bytes` > 0): bytes are charged to the cache memory region; protected = used at least twice (SLRU) |
 | `strata_result_cache_{hits,misses,insertions,evictions}_total`, `strata_result_cache_{bytes,entries}` | whole-query result cache (only when `[limits] result_cache_bytes` > 0; misses count opted-in queries that executed) |
 | `strata_partial_cache_{hits,misses,insertions,evictions}_total`, `strata_partial_cache_{bytes,entries}`, `strata_partial_cache_hit_seconds` | per-segment partial aggregate cache (only when `[limits] partial_cache_bytes` > 0) |
-| `strata_query_estimate_q_error` | histogram of max(estimated/actual, actual/estimated) rows per query; high values also come from early stops and metadata answers (work avoided) |
-| `strata_query_operator_q_error{operator}` | q-error of cardinality estimates (ADR-0049): `filter` = rows passing `WHERE`, `aggregate` = groups. Queries cut short by `LIMIT` or served from a cache are not counted. A rising median means stale or missing value distributions (`strata indexes verify`) |
+| `strata_spill_bytes_in_use`, `strata_spill_files_open` | temporary files of running queries (only when `[limits] spill_max_bytes_per_query` > 0; ADR-0066); 0 when no query runs |
+| `strata_spill_{files,written_bytes,read_bytes,rejections}_total` | temporary files created, bytes written to and read from them, and writes refused by a spill limit or the disk reserve. Steady growth means queries regularly outgrow `[memory] max_query_memory_bytes` |
+| `strata_query_estimate_q_error` | histogram of max(estimated/actual, actual/estimated) rows scanned per query, counts below 1 taken as 1; high values also come from early stops (work avoided). Sources that are ruled out or answered from metadata are neither estimated nor scanned. `EXPLAIN` is not counted |
+| `strata_query_operator_q_error{operator}` | q-error of cardinality estimates (ADR-0049): `filter` = rows passing `WHERE` (rows counted from metadata included), `aggregate` = groups. `EXPLAIN` and queries cut short by `LIMIT` or served from a cache are not counted. A rising median means stale or missing value distributions (`strata indexes verify`) |
 
 ## Snapshots and retained segments (spec VIII.17, ADR-0039)
 | Series | Meaning |

@@ -11,10 +11,13 @@ see [docs/security/THREAT_MODEL.md](security/THREAT_MODEL.md).
 - **Authentication:** bearer API tokens, stored as SHA-256 verifiers, with
   permissions, an optional expiry and revocation without a restart. There are no
   default credentials. `health`, `ready` and `version` need no token.
+- **Limits per client address:** open connections and failed logins, besides limits
+  for all clients together and on the time a slow client may take (ADR-0068).
 - **Tenant isolation:** a token belongs to one tenant. The tenant never comes
   from the request, and storage checks it again.
-- **Audit log:** hash-chained and tamper-evident, not tamper-proof: removing
-  records from the end is not detected (ADR-0022).
+- **Audit log:** hash-chained through all its files and tamper-evident, not
+  tamper-proof: removing records from the end is not detected (ADR-0022,
+  ADR-0069).
 - **Encryption at rest:** optional, AES-256-GCM, key from a file (ADR-0024).
 
 ## What to know before you deploy

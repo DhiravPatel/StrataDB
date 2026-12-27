@@ -1,7 +1,9 @@
 //! Tokenizer. Positions are byte offsets into the query text (spec §13.2:
 //! preserve source spans for diagnostics).
 
-use stratadb_common::{Error, Result};
+use stratadb_common::Result;
+
+use crate::diag::{self, Clip};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
@@ -31,14 +33,23 @@ pub enum Tok {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub tok: Tok,
+    /// The bytes `pos..end` of the query are the token as written.
     pub pos: usize,
+    pub end: usize,
 }
 
-pub fn syntax_error(pos: usize, msg: impl std::fmt::Display) -> Error {
-    Error::invalid_input(format!("syntax error at offset {pos}: {msg}"))
+/// Where a text cannot be split into tokens, and why.
+type Mistake = (usize, String);
+
+fn syntax_error(pos: usize, msg: impl Into<String>) -> Mistake {
+    (pos, msg.into())
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>> {
+    tokens(src).map_err(|(pos, msg)| diag::syntax_error(src, pos, msg))
+}
+
+fn tokens(src: &str) -> std::result::Result<Vec<Token>, Mistake> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -147,17 +158,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                         }
                     }
                     let text = &src[start..i];
+                    let word = Clip(text); // for messages
                     if is_float {
                         let f: f64 = text
                             .parse()
-                            .map_err(|_| syntax_error(start, format!("invalid number {text}")))?;
+                            .map_err(|_| syntax_error(start, format!("invalid number {word}")))?;
                         if !f.is_finite() {
                             return Err(syntax_error(start, "number out of range"));
                         }
                         Tok::Float(f)
                     } else {
                         Tok::Int(text.parse().map_err(|_| {
-                            syntax_error(start, format!("integer {text} out of range"))
+                            syntax_error(start, format!("integer {word} out of range"))
                         })?)
                     }
                 }
@@ -169,14 +181,21 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>> {
                 }
                 _ => {
                     let ch = src[i..].chars().next().unwrap_or('?');
-                    return Err(syntax_error(i, format!("unexpected character {ch:?}")));
+                    // An invisible one, such as a no-break space, by its number.
+                    let shown = match ch {
+                        '\\' => ch.to_string(),
+                        _ => ch.escape_debug().to_string(),
+                    };
+                    return Err(syntax_error(i, format!("unexpected character `{shown}`")));
                 }
             };
-        out.push(Token { tok, pos: start });
+        let (pos, end) = (start, i);
+        out.push(Token { tok, pos, end });
     }
     out.push(Token {
         tok: Tok::Eof,
         pos: b.len(),
+        end: b.len(),
     });
     Ok(out)
 }

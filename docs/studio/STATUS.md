@@ -84,7 +84,14 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
     live servers, in light and dark, at 1440, 1280 and 1024 px, with values
     compared to the answers of the API, hostile data, failing servers,
     expired sessions and forced colours. These scripts are not in the
-    repository.
+    repository; the tests below replace most of them.
+  - **Accessibility,** checked by those tests on every screen: names of all
+    controls, visible focus, contrast of texts in the three themes, and
+    reachable controls at 1024×768 and at a zoom of 200 %.
+- **Packaging** (`deployments/`): a systemd unit, an image and a compose
+  service, confined like those of the server (ADR-0075).
+- **Tests of the interface:** `scripts/studio_ui_test.py` drives a headless
+  Chrome, Chromium or Edge (ADR-0075; README, Development).
 - **Tests:** `cargo test -p stratadb-studio`:
   - **Unit tests:** config, registry, auth/CSRF/host, metrics parser and
     summary, error mapping.
@@ -110,12 +117,23 @@ Crate `apps/stratadb-studio`, binary `strata-studio`. Design:
       no external origins, and no `JSON.parse` on answers of a server (it
       rounds large integers).
 
+  - **Deployment files** (`tests/deployment.rs`): the configurations are
+    valid, and the unit and the compose service are confined like those of
+    the server.
+
 ## Known limitations
 - **No JS unit tests:** the repository has no JS toolchain. The UI is
   checked through Rust tests (assets, headers, imports, and the SQL it
-  generates) and with browser scripts outside the repository.
-- **Browsers:** only Chromium on macOS was tried. Firefox, Safari, other
-  operating systems, a real screen reader, touch and zoom were not.
+  generates) and in a browser. The browser tests do not try opening and saving
+  files, find and replace, macros, formatting, auto complete, the scratch pad,
+  moving tabs between strips, or what the Graph Visualiser draws.
+- **Browsers:** only Chromium is tested. Firefox, Safari, a real screen
+  reader and touch were not tried.
+- **Not run:** the systemd unit, the image and the compose service were
+  written on a machine without systemd and Docker.
+- **At a zoom of 200 %** in a window of 1440×900 every control can be reached, but
+  the panels of the Query Tool are low: they scroll or have to be maximised, and
+  the find panel covers most of the editor while it is open.
 - **Field borders** are as light as in the reference and miss the contrast
   that WCAG 1.4.11 asks for; the high contrast theme has strong ones.
 - **Attribute keys:** the number at a key counts all rows of the segments

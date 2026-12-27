@@ -20,9 +20,9 @@
 // run, each a "Label: text" line that belongs to one of the steps. A line, or
 // a phrase in a line, that is new to this parser is kept on the step it names.
 
-const ORDER = ['Limit', 'Sort', 'Aggregate', 'Project', 'Filter'];
-const ICONS = { Limit: 'limit', Sort: 'sort', Aggregate: 'aggregate', Project: 'project', Filter: 'filter', Scan: 'scan' };
-const MAIN = { Limit: 'Limit', Sort: 'Sort Key', Project: 'Output', Filter: 'Filter' };
+const ORDER = ['Limit', 'Sort', 'Having', 'Aggregate', 'Project', 'Filter'];
+const ICONS = { Limit: 'limit', Sort: 'sort', Having: 'filter', Aggregate: 'aggregate', Project: 'project', Filter: 'filter', Scan: 'scan' };
+const MAIN = { Limit: 'Limit', Sort: 'Sort Key', Project: 'Output', Having: 'Filter', Filter: 'Filter' };
 const LABEL = /^([A-Z][A-Za-z][A-Za-z -]{0,40}): ?([\s\S]*)$/;
 const DETAIL = /^([A-Za-z][^:]{0,60}): ?([\s\S]*)$/;
 
@@ -87,7 +87,7 @@ function splitSteps(lines, other) {
   return steps;
 }
 
-/** The table in FROM: the server's text says "logs" for system.query_log too. */
+/** The table in FROM: the text of an older server says "logs" for system.query_log too. */
 function readsQueryLog(sql) {
   const code = String(sql || '').replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--.*/g, ' ');
   return /\bfrom\s+system\s*\.\s*query_log\b/i.test(code);
@@ -251,6 +251,8 @@ export function parsePlan(text, sql, stats) {
 
   const planRules = {
     Approximate: v => put('Approximation', v, 'Aggregate'),
+    Exact: v => put('Exact', v, 'Aggregate'),
+    approx_top_k: v => put('Approximate Top-K', v, 'Aggregate'),
     Estimate: readEstimate,
     'Estimate vs actual': readComparison,
     Actual: readActual,
@@ -264,6 +266,7 @@ export function parsePlan(text, sql, stats) {
     Filter: v => put('Filter Order', v, 'Filter'),
     'Hash table': readHashTable,
     Presized: v => put('Presized', v, 'Aggregate'),
+    Spill: v => put('Spilled to Disk', v, 'Aggregate', 'Sort'),
     'Late materialization': v => scan.props.push(['Late Materialization', v]),
   };
 

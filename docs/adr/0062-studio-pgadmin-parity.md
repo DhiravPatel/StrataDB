@@ -135,7 +135,8 @@
   that every file is embedded and nothing else is loaded, the headers, that
   numbers pass through the studio unchanged, that only the known readers call
   `JSON.parse`, and the answer by which the UI knows that a server is gone.
-- **The UI itself has no automatic tests there,** because the repository has
+- **The UI itself has no automatic tests there** (it has since ADR-0075),
+  because the repository has
   no JavaScript toolchain (ADR-0041). It was checked with scripts in headless
   Chromium on macOS, at 1440×900, 1280×800 and 1024×768, against real
   servers, by comparing the numbers on the screen with the answers of the

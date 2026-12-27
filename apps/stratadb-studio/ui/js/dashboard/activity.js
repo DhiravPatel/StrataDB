@@ -5,6 +5,13 @@ import { cardRow, livePage } from './page.js';
 const rate = key => m => m.rates && m.rates[key];
 const rates = (...keys) => m => keys.map(k => rate(k)(m));
 const latency = (kind, q) => m => m.latency && m.latency.interval && m.latency.interval[kind] && m.latency.interval[kind][q];
+/** The query counter of the server has six outcomes: ok, invalid, timeout, error, rejected and cancelled. */
+const OUTCOMES = {
+  Queries: 'All queries that ended, whatever came of them.',
+  Errors: 'Invalid queries, timeouts, and queries that a failure or an overload of the server stopped.',
+  Refused: 'Queries over a limit: rows, memory or query slots.',
+  Cancelled: 'Queries that somebody stopped.',
+};
 const WIDE = 'The whole server: StrataDB has one database per server.';
 
 function sessionGraph(add, database) {
@@ -20,7 +27,7 @@ export const ACTIVITY = {
     const metrics = options => add.graph({ source: 'metrics', tip: ctx.scope === 'database' ? WIDE : undefined, ...options });
     return [
       cardRow(sessionGraph(add, ctx.scope === 'database'),
-        metrics({ title: 'Queries per second', series: ['Queries', 'Errors', 'Refused'], rate: 'queries', read: rates('queries_per_s', 'query_errors_per_s', 'query_rejections_per_s') })),
+        metrics({ title: 'Queries per second', series: Object.keys(OUTCOMES), about: Object.values(OUTCOMES), rate: 'queries', read: rates('queries_per_s', 'query_errors_per_s', 'query_rejections_per_s', 'query_cancellations_per_s') })),
       cardRow(metrics({ title: 'Events in', series: ['Events', 'Batches'], rate: 'events', read: rates('ingest_events_per_s', 'ingest_batches_per_s'), tip: 'Events and batches written per second.' }),
         metrics({ title: 'Rows out', series: ['Scanned'], rate: 'rows', read: rates('rows_scanned_per_s'), tip: 'Rows that queries scanned per second.' }),
         metrics({ title: 'Block I/O', series: ['Segment reads', 'WAL writes'], unit: 'bytes', rate: 'io', read: rates('segment_bytes_read_per_s', 'wal_bytes_per_s'), tip: 'Bytes per second.' })),

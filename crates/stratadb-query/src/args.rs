@@ -37,6 +37,8 @@ use stratadb_storage::scan::{str_hash, value_hash};
 use crate::ast::{ColumnRef, Expr};
 use crate::eval::Datum;
 use crate::exec::{eval_expr, Batch};
+use crate::kernels::attribute;
+use crate::values::CodeCache;
 
 /// One row's argument value, borrowed when the source allows.
 #[derive(Debug)]
@@ -137,6 +139,8 @@ pub(crate) enum ArgSrc<'b> {
         dict: &'b [String],
         codes: &'b [u32],
         hashes: Vec<Option<u64>>,
+        /// For aggregates that hold values ([`ArgSrc::with_code_cache`]).
+        seen: CodeCache,
     },
     Strs(&'b StrColumn),
     /// A string column or attribute key held as text.
@@ -170,18 +174,29 @@ impl<'b> ArgSrc<'b> {
                 ArgRef::Str(Severity::from_u8(v[i]).unwrap_or_default().as_str())
             }
             ArgSrc::Values(v) => v[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
-            ArgSrc::Map(m, k) => m[i].get(*k).map_or(ArgRef::Missing, ArgRef::Val),
+            ArgSrc::Map(m, k) => attribute(&m[i], k).map_or(ArgRef::Missing, ArgRef::Val),
             ArgSrc::Eval(e) => ArgRef::from_datum(eval_expr(e, b, i)?),
         })
     }
 
-    /// Heap held by the per-code hash cache (charged to the query while
+    /// Heap held by the per-code caches (charged to the query while
     /// its batch is processed).
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
-            ArgSrc::Dict { hashes, .. } => hashes.capacity() * std::mem::size_of::<Option<u64>>(),
+            ArgSrc::Dict { hashes, seen, .. } => {
+                hashes.capacity() * std::mem::size_of::<Option<u64>>() + seen.heap_bytes()
+            }
             _ => 0,
         }
+    }
+
+    /// Remember what was done with each code of a dictionary: for the
+    /// aggregates that hold the values themselves (`crate::values`).
+    pub(crate) fn with_code_cache(mut self) -> Self {
+        if let ArgSrc::Dict { dict, seen, .. } = &mut self {
+            *seen = CodeCache::new(dict.len());
+        }
+        self
     }
 
     /// Read in place (not evaluated per row).
@@ -197,7 +212,7 @@ impl<'b> ArgSrc<'b> {
             ArgSrc::Text(v) => v.get(i).is_some(),
             ArgSrc::Severity(_) => true,
             ArgSrc::Values(v) => countable(v[i].as_ref()),
-            ArgSrc::Map(m, k) => countable(m[i].get(*k)),
+            ArgSrc::Map(m, k) => countable(attribute(&m[i], k)),
             ArgSrc::Eval(e) => countable(eval_expr(e, b, i)?.as_ref()),
         })
     }
@@ -210,6 +225,7 @@ impl<'b> ArgSrc<'b> {
                 dict,
                 codes,
                 hashes,
+                ..
             } => {
                 let c = codes[i] as usize;
                 if c == 0 {
@@ -235,7 +251,7 @@ impl<'b> ArgSrc<'b> {
                 Severity::from_u8(v[i]).unwrap_or_default().as_str(),
             )),
             ArgSrc::Values(v) => v[i].as_ref().and_then(value_hash),
-            ArgSrc::Map(m, k) => m[i].get(*k).and_then(value_hash),
+            ArgSrc::Map(m, k) => attribute(&m[i], k).and_then(value_hash),
             ArgSrc::Eval(e) => eval_expr(e, b, i)?.as_ref().and_then(value_hash),
         })
     }
@@ -271,6 +287,7 @@ impl<'a> Batch<'a> {
                         } else {
                             Vec::new()
                         },
+                        seen: CodeCache::default(),
                     },
                     None => ArgSrc::Strs(v),
                 }),
@@ -278,8 +295,8 @@ impl<'a> Batch<'a> {
             };
         }
         Ok(match c {
-            ColumnRef::Attr(k) | ColumnRef::Resource(k) => {
-                let (scope, id) = if matches!(c, ColumnRef::Attr(_)) {
+            ColumnRef::Attr(k) | ColumnRef::Resource(k) | ColumnRef::Field(k, _) => {
+                let (scope, id) = if !matches!(c, ColumnRef::Resource(_)) {
                     (Scope::Attributes, ColumnId::Attributes)
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)

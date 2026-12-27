@@ -8,6 +8,7 @@ import { confirmDialog } from '../ui/dialog.js';
 import { commands } from '../shell/commands.js';
 import { servers } from '../shell/servers.js';
 import { workspace } from '../shell/workspace.js';
+import { hasEvents } from '../schema.js';
 import { selectFor } from '../panels/sql.js';
 import { isCollection } from './model.js';
 
@@ -57,7 +58,7 @@ export function contextItems(node) {
 
 /** which: 'all', 'first' or 'last' (100 rows). Opens a Query Tool and runs it. */
 export function viewData(node, which) {
-  const order = `ORDER BY event_time${which === 'last' ? ' DESC' : ''}`;
+  const order = hasEvents(node.data) ? `ORDER BY event_time${which === 'last' ? ' DESC' : ''}` : null;
   const sql = [`SELECT *`, `FROM ${node.table}`, order, which === 'all' ? null : 'LIMIT 100'].filter(Boolean).join('\n');
   return commands.run('query.open', { server: node.server, sql, run: true, object: node.table });
 }

@@ -11,12 +11,17 @@ pub mod audit;
 pub mod auth;
 pub mod blocking;
 pub mod config;
+#[cfg(test)]
+mod error_log_tests;
+mod ingest_request;
 pub mod json_out;
 pub mod lifecycle;
+pub mod logins;
 pub mod memory;
 pub mod net;
 pub mod plan_cache;
 pub mod query_log;
+mod systables;
 pub mod telemetry;
 pub mod tls;
 
@@ -38,7 +43,6 @@ use stratadb_common::{time, Error, ErrorKind};
 use stratadb_query::{
     execute_page_prepared, execute_prepared, Catalog, PageRequest, QueryOptions, Table,
 };
-use stratadb_schema::json::{events_from_document, events_from_ndjson};
 use stratadb_schema::Limits;
 use stratadb_storage::RetentionPolicy;
 use stratadb_storage::{Engine, IdempotencyKey};
@@ -54,8 +58,11 @@ pub struct ServerConfig {
     pub max_concurrent_queries: usize,
     pub max_query_timeout: Duration,
     pub max_query_rows: usize,
-    /// Failed authentication attempts allowed per second (global) before 429.
+    /// Failed logins per second that get an audit record of their own, all
+    /// clients together; the rest is counted.
     pub auth_failures_per_sec: u32,
+    /// Failed logins per second and client before 429 (ADR-0068).
+    pub auth_failures_per_client_per_sec: u32,
     pub limits: Limits,
     /// Maximum size of a request body after gzip decompression.
     pub max_decompressed_bytes: usize,
@@ -81,6 +88,11 @@ pub struct ServerConfig {
     /// Whole-query result cache bytes (0 disables it; queries opt in with
     /// `use_query_cache`; ADR-0046). Capped at the cache memory region.
     pub result_cache_bytes: usize,
+    /// Temporary disk space for a `GROUP BY` or `ORDER BY` that outgrows its
+    /// memory limit (0: the query fails instead; ADR-0066), and the same for
+    /// all running queries together.
+    pub spill_max_bytes_per_query: u64,
+    pub spill_max_bytes_total: u64,
     /// Client connection limits and timeouts, and the shutdown deadline.
     pub conn: net::ConnLimits,
 }
@@ -129,6 +141,7 @@ impl Default for ServerConfig {
             max_query_timeout: Duration::from_secs(60),
             max_query_rows: 100_000,
             auth_failures_per_sec: 50,
+            auth_failures_per_client_per_sec: 10,
             limits: Limits::default(),
             backup_root: None,
             max_decompressed_bytes: 32 * 1024 * 1024,
@@ -140,40 +153,11 @@ impl Default for ServerConfig {
             plan_cache_bytes: 64 << 20,
             partial_cache_bytes: 0,
             result_cache_bytes: 0,
+            spill_max_bytes_per_query: 0,
+            spill_max_bytes_total: 0,
             conn: net::ConnLimits::default(),
         }
     }
-}
-
-/// Counts events in windows of one second.
-struct RateWindow {
-    start: Instant,
-    count: u32,
-}
-
-impl RateWindow {
-    fn new() -> Self {
-        Self {
-            start: Instant::now(),
-            count: 0,
-        }
-    }
-
-    /// Count one event; true if it is over `limit` for this window.
-    fn over(&mut self, limit: u32) -> bool {
-        if self.start.elapsed() >= Duration::from_secs(1) {
-            *self = Self::new();
-        }
-        self.count = self.count.saturating_add(1);
-        self.count > limit
-    }
-}
-
-struct AuthLimiter {
-    /// Missing or bad tokens; over the limit they are answered 429.
-    failures: RateWindow,
-    /// Valid tokens lacking a permission; limits only their audit records.
-    denials: RateWindow,
 }
 
 #[derive(Clone)]
@@ -196,7 +180,9 @@ pub struct AppState {
     running: Arc<std::sync::Mutex<std::collections::HashMap<String, Running>>>,
     /// Queries not yet recorded ([`ActiveQuery`]).
     active_queries: Arc<std::sync::atomic::AtomicUsize>,
-    auth_limiter: Arc<std::sync::Mutex<AuthLimiter>>,
+    refusals: Arc<logins::Refusals>,
+    /// Counters of the connection limits, filled by `net::serve`.
+    conn_stats: Arc<net::ConnStats>,
     audit: Option<Arc<audit::Auditor>>,
     metrics: Arc<telemetry::ServerMetrics>,
     blk: Arc<blocking::BlockingPool>,
@@ -246,19 +232,22 @@ impl AppState {
     }
 
     /// Enforce the tenant's storage quota and ingestion rate for `n` events.
-    fn check_quota(&self, tenant: &TenantId, n: usize) -> stratadb_common::Result<()> {
+    fn check_quota(&self, tenant: &TenantId, n: usize) -> Result<(), ingest_request::Refused> {
         let q = self.cfg.quotas.for_tenant(tenant);
-        let reject = |msg: String| {
+        let reject = |msg: String, retry_after: Option<Duration>| {
             self.quota_rejections
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Err(Error::resource_exhausted(msg))
+            Err(ingest_request::Refused {
+                error: Error::resource_exhausted(msg),
+                retry_after,
+            })
         };
         if let Some(limit) = q.storage_bytes {
             let used = self.engine.tenant_usage(tenant).total_bytes();
             if used >= limit {
                 return reject(format!(
                     "storage quota exceeded ({used} of {limit} bytes); free space via retention or raise the quota"
-                ));
+                ), None);
             }
         }
         if let Some(rate) = q.ingest_events_per_sec.filter(|r| *r > 0.0) {
@@ -266,7 +255,8 @@ impl AppState {
             if n as f64 > burst {
                 return Err(Error::invalid_input(format!(
                     "batch of {n} events exceeds this tenant's burst limit of {burst}; split the batch"
-                )));
+                ))
+                .into());
             }
             let mut b = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -276,9 +266,12 @@ impl AppState {
             if *tokens < n as f64 {
                 let wait = (n as f64 - *tokens) / rate;
                 drop(b);
-                return reject(format!(
-                    "ingestion rate limit ({rate} events/s) exceeded; retry in {wait:.2} s"
-                ));
+                return reject(
+                    format!(
+                        "ingestion rate limit ({rate} events/s) exceeded; retry in {wait:.2} s"
+                    ),
+                    Some(Duration::from_secs_f64(wait.clamp(0.0, 86_400.0))),
+                );
             }
             *tokens -= n as f64;
         }
@@ -351,10 +344,11 @@ impl AppState {
             }),
             running: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             active_queries: Arc::default(),
-            auth_limiter: Arc::new(std::sync::Mutex::new(AuthLimiter {
-                failures: RateWindow::new(),
-                denials: RateWindow::new(),
-            })),
+            refusals: Arc::new(logins::Refusals::new(
+                cfg.auth_failures_per_client_per_sec,
+                cfg.auth_failures_per_sec,
+            )),
+            conn_stats: Arc::default(),
             blk: Arc::new(blocking::BlockingPool::start(
                 cfg.blocking_threads,
                 // Every admitted request fits, plus headroom for admin calls.
@@ -418,6 +412,11 @@ impl AppState {
         Arc::clone(&self.admission)
     }
 
+    /// Where the server's listener and connections count, for `/metrics`.
+    pub fn conn_stats(&self) -> Arc<net::ConnStats> {
+        Arc::clone(&self.conn_stats)
+    }
+
     /// Wait until every query, including those of closed connections, has
     /// ended and is recorded (used at shutdown).
     pub async fn queries_finished(&self) {
@@ -445,11 +444,14 @@ fn audit_entry(event: &str, p: Option<&Principal>, details: J) -> audit::Entry {
     )
 }
 
-/// The tables of one tenant: `logs` and, when enabled, `system.query_log`.
+/// The tables of one tenant: `logs`, `system.query_log` when it is enabled,
+/// and a system table built for the query ([`systables`]).
 struct TenantCatalog {
     tenant: TenantId,
     engine: Arc<Engine>,
     query_log: Option<Arc<query_log::QueryLog>>,
+    /// The right to read the built system table the query names.
+    system: Option<systables::Access>,
     /// Shown as the holder of the snapshots this query takes
     /// (`GET /api/v1/admin/snapshots`, STRATA-SYS-17-005).
     holder: Option<String>,
@@ -478,6 +480,10 @@ impl Catalog for TenantCatalog {
                 None => Err(Error::unsupported(
                     "system.query_log is disabled ([observability] query_log = false)",
                 )),
+            },
+            t => match &self.system {
+                Some(a) => a.snapshot(&self.tenant, t).map(Cow::Owned),
+                None => Err(Error::internal("system table read without a check")),
             },
         }
     }
@@ -610,14 +616,30 @@ fn status_of(k: ErrorKind) -> StatusCode {
     }
 }
 
+/// Errors whose message is for the server's log only.
+fn withheld(k: ErrorKind) -> bool {
+    matches!(
+        k,
+        ErrorKind::Corruption | ErrorKind::Io | ErrorKind::Internal
+    )
+}
+
+/// Logs what the client is not told: internal details (paths, OS errors) are
+/// for the server's log only (spec §18.9). Called once per failed request,
+/// where its answer is built; other errors are the client's and not logged.
+fn log_withheld(e: &Error) {
+    let k = e.kind();
+    if withheld(k) {
+        tracing::error!(component = "server", kind = k.as_str(), detail = %e, "internal error (details withheld from client)");
+    }
+}
+
 /// The JSON error object of [`error_response`] (also ends a stream that
-/// failed after rows were sent). Internal details (paths, OS errors) are
-/// logged server-side and replaced by a generic message (spec §18.9).
+/// failed after rows were sent), without internal details.
 fn error_body(e: &Error) -> J {
     let k = e.kind();
     let msg = match k {
         ErrorKind::Corruption | ErrorKind::Io | ErrorKind::Internal => {
-            tracing::error!(component = "server", kind = k.as_str(), detail = %e, "internal error (details withheld from client)");
             "internal storage error; see server logs".to_owned()
         }
         ErrorKind::Indeterminate => {
@@ -628,15 +650,30 @@ fn error_body(e: &Error) -> J {
     json!({"error": k.as_str(), "message": msg, "retryable": e.is_retryable()})
 }
 
-/// Convert an error into a response.
-fn error_response(e: &Error) -> Response {
-    let body = Json(error_body(e));
+/// Log an error and answer it with `body`, its status and, when a retry can
+/// help, `Retry-After`.
+fn failed_with(e: &Error, body: impl IntoResponse) -> Response {
+    log_withheld(e);
     let status = status_of(e.kind());
     if e.is_retryable() {
         (status, [(header::RETRY_AFTER, "1")], body).into_response()
     } else {
         (status, body).into_response()
     }
+}
+
+/// The answer to an administrative action that is not carried out because its
+/// audit record could not be written. Only the log says why: it names files.
+fn audit_unavailable(e: &Error) -> Response {
+    tracing::error!(component = "audit", error = %e, "an administrative action was refused: its audit record could not be written");
+    error_response(&Error::unavailable(
+        "audit log unavailable; the action was not carried out",
+    ))
+}
+
+/// Convert an error into a response.
+fn error_response(e: &Error) -> Response {
+    failed_with(e, Json(error_body(e)))
 }
 
 /// Response for a refused admission (spec STRATA-SYS-11-004):
@@ -718,32 +755,23 @@ fn authenticate_with(
         )),
     };
     let perm_name = perm.map_or("any", |p| p.as_str());
-    let limit = st.cfg.auth_failures_per_sec;
-    let limiter = || st.auth_limiter.lock().unwrap_or_else(|e| e.into_inner());
+    let address = net::current_client();
     match result {
-        Ok(p) => match perm {
-            None => Ok(p.clone()),
-            Some(perm) => p.require(perm).map(|()| p.clone()).map_err(|e| {
-                let over_limit = limiter().denials.over(limit);
-                st.audit(
-                    "permission_denied",
-                    Some(&p),
-                    json!({"permission": perm.as_str()}),
-                    over_limit,
-                );
-                error_response(&e)
-            }),
+        Ok(p) => match perm.map_or(Ok(()), |perm| require(st, &p, perm)) {
+            Ok(()) => Ok(p),
+            Err(e) => Err(error_response(&e)),
         },
         Err(e) => {
-            let limited = limiter().failures.over(limit);
-            // Never record the presented credential.
-            st.audit(
-                "auth_failure",
-                None,
-                json!({"permission": perm_name, "reason": e.kind().as_str()}),
-                limited,
-            );
-            if limited {
+            let client = address.map(net::ClientKey::of);
+            let verdict = st.refusals.failed_login(client);
+            if let Some(a) = &st.audit {
+                // Never record the presented credential.
+                let details = json!({"permission": perm_name, "reason": e.kind().as_str(), "client": address});
+                let entry = audit::Entry::new("auth_failure", None, details)
+                    .counted_for(client.map(|c| c.to_string()));
+                a.event(&st.blk, entry, verdict.count_only);
+            }
+            if verdict.limited {
                 return Err(error_response(&Error::resource_exhausted(
                     "too many failed authentication attempts",
                 )));
@@ -751,6 +779,15 @@ fn authenticate_with(
             Err(error_response(&e))
         }
     }
+}
+
+/// Require `perm` of an authenticated caller; a refusal is audited.
+fn require(st: &AppState, p: &Principal, perm: Permission) -> stratadb_common::Result<()> {
+    p.require(perm).inspect_err(|_| {
+        let over_limit = st.refusals.denied();
+        let details = json!({"permission": perm.as_str(), "client": net::current_client()});
+        st.audit("permission_denied", Some(p), details, over_limit);
+    })
 }
 
 /// The engine threads a server runs, checked against the budget
@@ -906,9 +943,21 @@ async fn version(State(st): State<AppState>) -> Json<J> {
     }))
 }
 
-/// A whole request body, at most `max_body_bytes` long and received within
-/// `body_timeout`.
-struct RequestBody(Bytes);
+/// A request body that has not been received: handlers check the
+/// credentials first, so a refused client does not get to send one
+/// (ADR-0068). See [`authorized_body`].
+struct RequestBody(axum::extract::Request);
+
+impl FromRequest<AppState> for RequestBody {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request(
+        req: axum::extract::Request,
+        _: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(req))
+    }
+}
 
 /// Why a [`RequestBody`] was refused; answered as the JSON error object.
 struct BodyRefused {
@@ -924,16 +973,13 @@ impl IntoResponse for BodyRefused {
     }
 }
 
-impl FromRequest<AppState> for RequestBody {
-    type Rejection = BodyRefused;
-
-    async fn from_request(
-        req: axum::extract::Request,
-        st: &AppState,
-    ) -> Result<Self, Self::Rejection> {
+impl RequestBody {
+    /// The whole body, at most `max_body_bytes` long and received within
+    /// `body_timeout`.
+    async fn read(self, st: &AppState) -> Result<Bytes, BodyRefused> {
         let limit = st.cfg.conn.body_timeout;
-        match tokio::time::timeout(limit, Bytes::from_request(req, st)).await {
-            Ok(Ok(b)) => Ok(Self(b)),
+        match tokio::time::timeout(limit, Bytes::from_request(self.0, st)).await {
+            Ok(Ok(b)) => Ok(b),
             Ok(Err(r)) => Err(BodyRefused {
                 status: r.status(),
                 error: Error::invalid_input(if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -942,49 +988,48 @@ impl FromRequest<AppState> for RequestBody {
                     format!("reading the request body: {}", r.body_text())
                 }),
             }),
-            Err(_) => Err(BodyRefused {
-                status: StatusCode::REQUEST_TIMEOUT,
-                error: Error::new(
-                    ErrorKind::Timeout,
-                    format!("the request body did not arrive within {limit:?}"),
-                ),
-            }),
+            Err(_) => {
+                st.conn_stats.timed_out(net::Timeout::Body);
+                Err(BodyRefused {
+                    status: StatusCode::REQUEST_TIMEOUT,
+                    error: Error::new(
+                        ErrorKind::Timeout,
+                        format!("the request body did not arrive within {limit:?}"),
+                    ),
+                })
+            }
         }
     }
 }
 
-/// Decode the request body: gzip (Content-Encoding) with a hard cap on the
-/// decompressed size (decompression-bomb protection), then UTF-8.
-#[allow(clippy::result_large_err)]
-fn decode_body(headers: &HeaderMap, body: Bytes, max: usize) -> Result<Bytes, Error> {
-    let enc = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("identity")
-        .trim()
-        .to_ascii_lowercase();
-    Ok(match enc.as_str() {
-        "identity" | "" => body,
-        "gzip" => {
-            use std::io::Read;
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(&body[..])
-                .take(max as u64 + 1)
-                .read_to_end(&mut out)
-                .map_err(|e| Error::invalid_input(format!("invalid gzip body: {e}")))?;
-            if out.len() > max {
-                // Not retryable: resending the same body cannot succeed.
-                return Err(Error::invalid_input(format!(
-                    "decompressed body exceeds {max} bytes"
-                )));
-            }
-            out.into()
-        }
-        other => {
-            return Err(Error::unsupported(format!(
-                "Content-Encoding {other:?} is not supported (use gzip)"
-            )))
-        }
+/// A request whose credentials were good before its body was received.
+struct Authorized {
+    principal: Principal,
+    body: Bytes,
+    /// What checking the credentials took before the body.
+    auth: Duration,
+}
+
+/// Check the credentials in the request head, then receive the body, whose
+/// errors `refuse` turns into a response.
+async fn authorized_body(
+    st: &AppState,
+    headers: &HeaderMap,
+    perm: Permission,
+    body: RequestBody,
+    refuse: impl FnOnce(BodyRefused) -> Response,
+) -> Result<Authorized, Response> {
+    let started = Instant::now();
+    authenticate(st, headers, perm)?;
+    let auth = started.elapsed();
+    let body = body.read(st).await.map_err(refuse)?;
+    // The check that counts: a token revoked or expired while the body
+    // arrived must not be good for longer than it is without a body.
+    let principal = authenticate(st, headers, perm)?;
+    Ok(Authorized {
+        principal,
+        body,
+        auth,
     })
 }
 
@@ -1018,9 +1063,10 @@ async fn commit(
     principal: &Principal,
     permit: tokio::sync::OwnedSemaphorePermit,
     events: Vec<stratadb_schema::Event>,
+    mem: stratadb_storage::IngestBudget,
     idem: Option<IdempotencyKey>,
     mut life: stratadb_common::state::Tracker<stratadb_common::state::InsertState>,
-) -> stratadb_common::Result<Committed> {
+) -> Result<Committed, ingest_request::Refused> {
     use stratadb_common::state::InsertState as I;
     let n = events.len();
     // A quota refusal has no spec transition: the entity ends in VALIDATED.
@@ -1034,7 +1080,7 @@ async fn commit(
             let waited = handed.elapsed();
             let _permit = permit;
             engine
-                .write_batch_idempotent(&tenant, events, idem)
+                .write_batch_reserved(&tenant, events, idem, mem.into_reservation())
                 .map(|r| (r, waited))
         })
         .await;
@@ -1049,7 +1095,7 @@ async fn commit(
                 life.to(I::Logged, "WAL append");
                 life.to(I::Failed, "WAL failed");
             }
-            return Err(e);
+            return Err(e.into());
         }
     };
     let t = receipt.timings;
@@ -1076,88 +1122,62 @@ async fn commit(
 }
 
 /// Ingest with acknowledgement-latency measurement (committed requests only).
-async fn ingest(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    RequestBody(body): RequestBody,
-) -> Response {
+async fn ingest(State(st): State<AppState>, headers: HeaderMap, body: RequestBody) -> Response {
+    let refuse = IntoResponse::into_response;
+    let a = match authorized_body(&st, &headers, Permission::Ingest, body, refuse).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    st.metrics
+        .insert_stage(telemetry::InsertStage::Auth, a.auth);
     let started = Instant::now();
-    let r = ingest_inner(State(st.clone()), headers, body).await;
+    let r = ingest_inner(State(st.clone()), a.principal, headers, a.body).await;
     if r.status().is_success() {
         st.metrics
-            .ingest_acked(telemetry::Endpoint::Ingest, started.elapsed());
+            .ingest_acked(telemetry::Endpoint::Ingest, a.auth + started.elapsed());
     }
     r
 }
 
-async fn ingest_inner(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn ingest_inner(
+    State(st): State<AppState>,
+    principal: Principal,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     use telemetry::InsertStage;
     let stage = Instant::now();
-    let principal = match authenticate(&st, &headers, Permission::Ingest) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    st.metrics.insert_stage(InsertStage::Auth, stage.elapsed());
-    let stage = Instant::now();
+    let refuse = |e: &Error, after| ingest_request::finish(error_response(e), e, after);
     let Ok(permit) = Arc::clone(&st.ingest_sem).try_acquire_owned() else {
-        return error_response(&Error::resource_exhausted(
-            "too many concurrent ingest requests",
-        ));
+        let e = Error::resource_exhausted("too many concurrent ingest requests");
+        return refuse(&e, None);
     };
     use stratadb_common::state::{InsertState as I, Tracker};
     // Insert lifecycle (spec IX.22.2) from admission on.
     let mut life = Tracker::new(I::Received);
-    let raw = match decode_body(&headers, body, st.cfg.max_decompressed_bytes) {
-        Ok(b) => b,
-        Err(e) => return error_response(&e),
-    };
-    let Ok(text) = std::str::from_utf8(&raw) else {
-        return error_response(&Error::invalid_input("request body is not UTF-8"));
-    };
-    life.to(I::Decoded, "body decoded");
-    let idem = match idempotency_key(&headers, &raw) {
-        Ok(k) => k,
-        Err(e) => return error_response(&e),
-    };
-    let is_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("application/json"));
-    st.metrics
-        .insert_stage(InsertStage::Decode, stage.elapsed());
-    let stage = Instant::now();
-    let now = time::now_unix_nanos();
-    /// Rejected records described in the response (all are counted).
-    const MAX_REPORTED_ERRORS: usize = 100;
-    let mut events = Vec::new();
-    let mut errors = Vec::new();
-    let mut rejected = 0usize;
-    let add = |r: stratadb_common::Result<stratadb_schema::Event>| match r {
-        Ok(ev) => events.push(ev),
-        Err(e) => {
-            if errors.len() < MAX_REPORTED_ERRORS {
-                let index = events.len() + rejected;
-                errors.push(
-                    json!({"index": index, "error": e.kind().as_str(), "message": e.to_string()}),
-                );
-            }
-            rejected += 1;
-        }
-    };
-    if is_json {
-        match events_from_document(text, &principal.tenant, now, &st.cfg.limits) {
-            Ok(records) => records.for_each(add),
-            Err(e) => {
-                life.to(I::Rejected, "not a JSON object or array");
-                return error_response(&e);
-            }
-        }
-    } else {
-        events_from_ndjson(text, &principal.tenant, now, &st.cfg.limits).for_each(add);
+    let mut m = ingest_request::Mapped::default();
+    let read = ingest_request::within_ingest_memory(&st.engine, |mem| {
+        ingest_request::read_json(&headers, &body, &principal.tenant, &st.cfg, mem, &mut m)
+    })
+    .await;
+    if let Some(at) = m.decoded {
+        life.to(I::Decoded, "body decoded");
+        st.metrics.insert_stage(InsertStage::Decode, at - stage);
     }
-    drop(raw);
-    st.metrics
-        .insert_stage(InsertStage::Validate, stage.elapsed());
+    let mem = match read {
+        Ok(((), mem)) => mem,
+        Err(e) => {
+            if m.decoded.is_some() {
+                life.to(I::Rejected, "not mapped to events");
+            }
+            return refuse(&e, None);
+        }
+    };
+    drop(body);
+    let (events, errors, rejected) = (m.events, m.errors, m.rejected);
+    if let Some(at) = m.decoded {
+        st.metrics.insert_stage(InsertStage::Validate, at.elapsed());
+    }
     if events.is_empty() {
         life.to(I::Rejected, "no valid events");
         let status = if rejected == 0 {
@@ -1167,12 +1187,13 @@ async fn ingest_inner(State(st): State<AppState>, headers: HeaderMap, body: Byte
         };
         return (
             status,
-            Json(json!({"accepted": 0, "rejected": rejected, "errors": errors, "message": "no valid events in request"})),
+            Json(json!({"error": "invalid_input", "retryable": false,
+                        "accepted": 0, "rejected": rejected, "errors": errors, "message": "no valid events in request"})),
         )
             .into_response();
     }
     life.to(I::Validated, "schema checks ok");
-    match commit(&st, &principal, permit, events, idem, life).await {
+    match commit(&st, &principal, permit, events, mem, m.idem, life).await {
         Ok(mut c) => {
             let stage = Instant::now();
             let r = Json(json!({
@@ -1190,11 +1211,13 @@ async fn ingest_inner(State(st): State<AppState>, headers: HeaderMap, body: Byte
             c.life.to(I::Acked, "response sent");
             r
         }
-        Err(e) => error_response(&e),
+        Err(r) => refuse(&r.error, r.retry_after),
     }
 }
 
-/// OTLP error body: `google.rpc.Status` (protobuf or JSON, matching the request).
+/// OTLP error: `google.rpc.Status` (protobuf or JSON, matching the request),
+/// with the status by which exporters decide on a retry
+/// ([`ingest_request::status`]).
 fn otlp_error(e: &Error, proto: bool) -> Response {
     let code = match e.kind() {
         ErrorKind::InvalidInput | ErrorKind::Unsupported => 3,
@@ -1208,64 +1231,65 @@ fn otlp_error(e: &Error, proto: bool) -> Response {
         ErrorKind::Unauthenticated => 16,
         ErrorKind::Corruption | ErrorKind::Io | ErrorKind::Internal => 13,
     };
-    let mut r = error_response(e);
     let msg = match e.kind() {
         ErrorKind::Corruption | ErrorKind::Io | ErrorKind::Internal => {
             "internal storage error".to_owned()
         }
         _ => e.to_string(),
     };
-    if proto {
-        *r.body_mut() =
-            axum::body::Body::from(stratadb_schema::otlp_proto::encode_status(code, &msg));
-        r.headers_mut().insert(
-            header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/x-protobuf"),
-        );
+    let r = if proto {
+        let status = stratadb_schema::otlp_proto::encode_status(code, &msg);
+        let ctype = [(header::CONTENT_TYPE, "application/x-protobuf")];
+        failed_with(e, (ctype, status))
     } else {
-        *r.body_mut() = axum::body::Body::from(json!({"code": code, "message": msg}).to_string());
-    }
-    r
+        failed_with(e, Json(json!({"code": code, "message": msg})))
+    };
+    ingest_request::finish(r, e, None)
+}
+
+/// Whether an OTLP request, and so its answer, is protobuf.
+fn otlp_proto(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"application/x-protobuf"))
 }
 
 /// `POST /v1/logs` — OTLP/HTTP logs, protobuf or JSON (spec §7.6, docs/api/otlp.md).
 /// OTLP/HTTP logs with acknowledgement-latency measurement.
-async fn otlp_logs(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    body: Result<RequestBody, BodyRefused>,
-) -> Response {
+async fn otlp_logs(State(st): State<AppState>, headers: HeaderMap, body: RequestBody) -> Response {
+    let refuse = |e: BodyRefused| {
+        let mut r = otlp_error(&e.error, otlp_proto(&headers));
+        // A body that came too slowly keeps its 503: exporters do not repeat
+        // a 408.
+        if !e.error.is_retryable() {
+            *r.status_mut() = e.status;
+        }
+        r
+    };
+    let a = match authorized_body(&st, &headers, Permission::Ingest, body, refuse).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let started = Instant::now();
-    let r = otlp_logs_inner(State(st.clone()), headers, body).await;
+    let r = otlp_logs_inner(State(st.clone()), a.principal, headers, a.body).await;
     if r.status().is_success() {
         st.metrics
-            .ingest_acked(telemetry::Endpoint::Otlp, started.elapsed());
+            .ingest_acked(telemetry::Endpoint::Otlp, a.auth + started.elapsed());
     }
     r
 }
 
 async fn otlp_logs_inner(
     State(st): State<AppState>,
+    principal: Principal,
     headers: HeaderMap,
-    body: Result<RequestBody, BodyRefused>,
+    body: Bytes,
 ) -> Response {
     let ctype = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let proto = ctype.starts_with("application/x-protobuf");
-    let body = match body {
-        Ok(RequestBody(b)) => b,
-        Err(e) => {
-            let mut r = otlp_error(&e.error, proto);
-            *r.status_mut() = e.status;
-            return r;
-        }
-    };
-    let principal = match authenticate(&st, &headers, Permission::Ingest) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let proto = otlp_proto(&headers);
     if !proto && !ctype.starts_with("application/json") {
         let e = Error::unsupported("OTLP/HTTP accepts application/x-protobuf or application/json");
         let mut r = otlp_error(&e, false);
@@ -1280,45 +1304,26 @@ async fn otlp_logs_inner(
     };
     use stratadb_common::state::{InsertState as I, Tracker};
     let mut life = Tracker::new(I::Received);
-    let raw = match decode_body(&headers, body, st.cfg.max_decompressed_bytes) {
-        Ok(t) => t,
-        Err(e) => return otlp_error(&e, proto),
-    };
-    life.to(I::Decoded, "body decoded");
-    let idem = match idempotency_key(&headers, &raw) {
-        Ok(k) => k,
-        Err(e) => return otlp_error(&e, proto),
-    };
-    let map = if proto {
-        stratadb_schema::otlp_proto::events_from_protobuf
-    } else {
-        stratadb_schema::otlp::events_from_json
-    };
-    let batch = match map(
-        &raw,
-        &principal.tenant,
-        time::now_unix_nanos(),
-        &st.cfg.limits,
-    ) {
-        Ok(b) => b,
+    let mut m = ingest_request::Mapped::default();
+    let read = ingest_request::within_ingest_memory(&st.engine, |mem| {
+        let tenant = &principal.tenant;
+        ingest_request::read_otlp(&headers, &body, proto, tenant, &st.cfg, mem, &mut m)
+    })
+    .await;
+    if m.decoded.is_some() {
+        life.to(I::Decoded, "body decoded");
+    }
+    let mem = match read {
+        Ok(((), mem)) => mem,
         Err(e) => {
-            life.to(I::Rejected, "invalid export request");
+            if m.decoded.is_some() {
+                life.to(I::Rejected, "not mapped to events");
+            }
             return otlp_error(&e, proto);
         }
     };
-    drop(raw);
-    let mut events = Vec::new();
-    let mut rejected = 0usize;
-    let mut first_error: Option<String> = None;
-    for r in batch.records {
-        match r {
-            Ok(e) => events.push(e),
-            Err(e) => {
-                rejected += 1;
-                first_error.get_or_insert_with(|| e.to_string());
-            }
-        }
-    }
+    drop(body);
+    let (events, rejected, first_error) = (m.events, m.rejected, m.first_error);
     let respond = |extra: Vec<(&'static str, String)>,
                    rejected: usize,
                    msg: Option<String>|
@@ -1349,7 +1354,7 @@ async fn otlp_logs_inner(
         return respond(Vec::new(), rejected, first_error);
     }
     life.to(I::Validated, "schema checks ok");
-    match commit(&st, &principal, permit, events, idem, life).await {
+    match commit(&st, &principal, permit, events, mem, m.idem, life).await {
         Ok(mut c) => {
             let r = respond(
                 vec![
@@ -1364,7 +1369,7 @@ async fn otlp_logs_inner(
             c.life.to(I::Acked, "response sent");
             r
         }
-        Err(e) => otlp_error(&e, proto),
+        Err(r) => ingest_request::finish(otlp_error(&r.error, proto), &r.error, r.retry_after),
     }
 }
 
@@ -1493,21 +1498,23 @@ impl Drop for CancelOnDrop {
 /// Runs the query in its own task: when the client disconnects, this handler
 /// is dropped, and the task still ends the query, frees its slot and records
 /// it.
-async fn query(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    RequestBody(body): RequestBody,
-) -> Response {
+async fn query(State(st): State<AppState>, headers: HeaderMap, body: RequestBody) -> Response {
+    let refuse = IntoResponse::into_response;
+    let a = match authorized_body(&st, &headers, Permission::Query, body, refuse).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let mut client = CancelOnDrop {
         cancel: Arc::default(),
         answered: false,
     };
     let active = ActiveQuery::new(&st);
     let cancel = Arc::clone(&client.cancel);
-    let run = tokio::spawn(async move {
+    // It may still refuse a permission, which the audit log records with the client.
+    let run = tokio::spawn(net::same_client(async move {
         let _active = active;
-        query_measured(st, headers, body, cancel).await
-    });
+        query_measured(st, a.principal, a.body, cancel).await
+    }));
     let r = run
         .await
         .unwrap_or_else(|e| error_response(&Error::internal(format!("query task failed: {e}"))));
@@ -1515,21 +1522,16 @@ async fn query(
     r
 }
 
-/// Query with latency and outcome measurement. Unauthenticated/unauthorized
-/// requests are not counted (they are not queries).
+/// Query with latency and outcome measurement.
 async fn query_measured(
     st: AppState,
-    headers: HeaderMap,
+    principal: Principal,
     body: Bytes,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Response {
     let started = Instant::now();
-    let r = query_inner(st.clone(), headers, body, cancel).await;
-    let status = r.status();
-    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        return r;
-    }
-    if status.is_success() {
+    let r = query_inner(st.clone(), principal, body, cancel).await;
+    if r.status().is_success() {
         st.metrics.query_done("ok", started.elapsed());
         return r;
     }
@@ -1549,16 +1551,12 @@ async fn query_measured(
 
 async fn query_inner(
     st: AppState,
-    headers: HeaderMap,
+    principal: Principal,
     body: Bytes,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Response {
     use stratadb_common::state::{QueryState as Q, Tracker};
     let arrived = Instant::now();
-    let principal = match authenticate(&st, &headers, Permission::Query) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
     // Query lifecycle (spec IX.22.1). Unauthenticated requests are not
     // queries. Shared with the worker that runs it.
     let life = Arc::new(std::sync::Mutex::new(Tracker::new(Q::Received)));
@@ -1595,7 +1593,7 @@ async fn query_inner(
     };
     // From here every outcome is a query: it is recorded in system.query_log
     // (STRATA-SYS-13-009) and its response carries the timing headers.
-    let fp = stratadb_query::fingerprint(&req.query);
+    let (fp, plan_key) = stratadb_query::identify(&req.query);
     let arrived_ns = time::now_unix_nanos();
     // The plan-time estimate (rows, CPU ms), once made.
     let estimate: std::sync::OnceLock<(u64, f64)> = std::sync::OnceLock::new();
@@ -1651,7 +1649,7 @@ async fn query_inner(
     };
     // Parse and plan before admission: malformed queries fail without
     // taking a slot.
-    let cached = st.plan_cache.get(&req.query, &fp);
+    let cached = st.plan_cache.get(&req.query, plan_key.as_ref(), &fp);
     let plan_cache_hit = cached.is_some();
     let prepared = match cached {
         Some(p) => {
@@ -1677,8 +1675,20 @@ async fn query_inner(
                 }
             };
             step(Q::Planned, "plan ok");
-            st.plan_cache.insert(&req.query, &prepared);
+            if let Some(key) = plan_key {
+                st.plan_cache.insert(&req.query, key, &prepared);
+            }
             prepared
+        }
+    };
+    // Waiting for a slot is QUEUED; anything refused from here on is
+    // QUEUED -> REJECTED.
+    step(Q::Queued, "admission");
+    let system = match systables::Access::of(&st, &principal, prepared.table()) {
+        Ok(a) => a,
+        Err(e) => {
+            step(Q::Rejected, "permission denied");
+            return fail(&e, None);
         }
     };
     // Classify from the plan-time estimate (metadata only, STRATA-SYS-11-003).
@@ -1686,14 +1696,15 @@ async fn query_inner(
         tenant: principal.tenant.clone(),
         engine: Arc::clone(&st.engine),
         query_log: st.query_log.clone(),
+        system,
         holder: Some(format!("query:{query_id}")),
     };
-    // Waiting for a slot is QUEUED; anything refused from here on is
-    // QUEUED -> REJECTED.
-    step(Q::Queued, "admission");
     let est = match prepared.estimate(&catalog) {
         Ok(e) => {
-            let _ = estimate.set((e.rows + e.memory_rows, e.est_cpu_ms));
+            // Built system tables have no estimate, and must not count as bad ones.
+            if !prepared.table().is_built() {
+                let _ = estimate.set((e.rows + e.memory_rows, e.est_cpu_ms));
+            }
             e.est_cpu_ms
         }
         Err(e) => {
@@ -1776,6 +1787,11 @@ async fn query_inner(
     let worker_life = Arc::clone(&life);
     let partial_cache = st.partial_cache.clone();
     let result_cache = st.result_cache.clone();
+    let (most, total) = (
+        st.cfg.spill_max_bytes_per_query,
+        st.cfg.spill_max_bytes_total,
+    );
+    let spill = (most > 0).then(|| st.engine.spill_area().query(most, total));
     let result_cache_ttl = req.use_query_cache.unwrap_or(false).then(|| {
         req.query_cache_ttl_ms
             .map_or(RESULT_CACHE_DEFAULT_TTL, Duration::from_millis)
@@ -1846,6 +1862,7 @@ async fn query_inner(
                 partial_cache: partial_cache.clone(),
                 result_cache: result_cache.clone(),
                 result_cache_ttl,
+                spill,
                 ..QueryOptions::default()
             };
             if let Some((parent, limit, wait)) = memory {
@@ -2073,9 +2090,7 @@ impl QueryDone {
         ran_class: stratadb_common::workload::WorkClass,
     ) -> J {
         self.st.metrics.query_work(s);
-        let q_error = self
-            .estimate
-            .map(|(rows, _)| telemetry::q_error(rows, s.rows_scanned));
+        let q_error = self.estimate.and_then(|(rows, _)| s.scan_q_error(rows));
         if let Some(q) = q_error {
             self.st.metrics.estimate(q);
         }
@@ -2149,6 +2164,17 @@ impl QueryDone {
         // 0 means every value is exact.
         v["quantile_estimated"] = json!(s.quantile_estimated);
         v["quantile_folded"] = json!(s.quantile_folded);
+        // Rows read in full by late materialization (ADR-0063).
+        v["rows_materialized"] = json!(s.rows_materialized);
+        // Values held by count(DISTINCT x) (ADR-0064), and approx_top_k
+        // results that are estimates (ADR-0065; 0 = all exact).
+        v["distinct_values_held"] = json!(s.distinct_values_held);
+        v["top_k_estimated"] = json!(s.top_k_estimated);
+        // Temporary files of a query over its memory limit (ADR-0066).
+        v["spill_bytes"] = json!(s.spill_bytes);
+        v["spill_partitions"] = json!(s.spill_partitions);
+        v["spill_runs"] = json!(s.spill_runs);
+        v["spill_ms"] = json!(s.spill_time.as_secs_f64() * 1000.0);
         v
     }
 
@@ -2363,6 +2389,7 @@ impl QueryDone {
                 }
                 Ok((queued, _, Err(e))) => {
                     self.failed(&e, Some(queued));
+                    log_withheld(&e);
                     format!(
                         "],\"error\":{},\"partial\":true,\"stats\":null}}",
                         error_body(&e)
@@ -2370,6 +2397,7 @@ impl QueryDone {
                 }
                 Err(e) => {
                     self.failed(&e, None);
+                    log_withheld(&e);
                     format!(
                         "],\"error\":{},\"partial\":true,\"stats\":null}}",
                         error_body(&e)
@@ -2393,10 +2421,63 @@ impl QueryDone {
     }
 }
 
+/// Temporary files of queries over their memory limit (ADR-0066).
+fn render_spill(out: &mut String, s: &stratadb_storage::SpillStats) {
+    for (name, kind, help, v) in [
+        (
+            "bytes_in_use",
+            "gauge",
+            "Bytes of temporary files of running queries.",
+            s.bytes_in_use,
+        ),
+        (
+            "files_open",
+            "gauge",
+            "Temporary files of running queries.",
+            s.files_open,
+        ),
+        (
+            "files_total",
+            "counter",
+            "Temporary files created.",
+            s.files_created,
+        ),
+        (
+            "written_bytes_total",
+            "counter",
+            "Bytes written to temporary files.",
+            s.bytes_written,
+        ),
+        (
+            "read_bytes_total",
+            "counter",
+            "Bytes read from temporary files.",
+            s.bytes_read,
+        ),
+        (
+            "rejections_total",
+            "counter",
+            "Writes refused by a spill limit or the disk reserve.",
+            s.rejections,
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP strata_spill_{name} {help}\n# TYPE strata_spill_{name} {kind}\nstrata_spill_{name} {v}\n"
+        ));
+    }
+}
+
 async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(r) = authenticate(&st, &headers, Permission::ClusterRead) {
         return r;
     }
+    let kind = [(header::CONTENT_TYPE, "text/plain; version=0.0.4")];
+    (StatusCode::OK, kind, metrics_text(&st)).into_response()
+}
+
+/// Every metric in the Prometheus text format, for `GET /api/v1/metrics` and
+/// `system.metrics`. No label may name a tenant or a path.
+fn metrics_text(st: &AppState) -> String {
     let s = st.engine.stats();
     let mut out = String::new();
     let mut m = |name: &str, kind: &str, help: &str, v: f64| {
@@ -2431,7 +2512,7 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
     m(
         "write_stalls_total",
         "counter",
-        "Writes that waited for flush backlog.",
+        "Writes that waited for a flush or for ingest memory.",
         s.write_stalls as f64,
     );
     m(
@@ -2521,6 +2602,10 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
         "Median device write bandwidth measured from flushes (0 = not measured yet).",
         mt.device_write_bandwidth as f64,
     );
+    // Budgets, and postponed, split and paused maintenance (ADR-0071).
+    for (name, kind, help, v) in s.maintenance.series() {
+        m(name, kind, help, v);
+    }
     m(
         "segments_deleted_total",
         "counter",
@@ -2629,6 +2714,8 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
         true,
     );
     st.metrics.render(&mut out);
+    st.conn_stats.render(&mut out);
+    st.refusals.render(&mut out);
     st.metrics.render_stages(&mut out, &s.insert_stages);
     {
         use stratadb_common::threads::{self, Role};
@@ -2966,6 +3053,9 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
             ));
         }
     }
+    if st.cfg.spill_max_bytes_per_query > 0 {
+        render_spill(&mut out, &st.engine.spill_area().stats());
+    }
     // Snapshots and retained obsolete segments (spec STRATA-SYS-17-005).
     let snaps = st.engine.snapshots();
     let oldest = snaps.open.iter().map(|s| s.age_ms).max().unwrap_or(0) as f64 / 1000.0;
@@ -3015,12 +3105,7 @@ async fn metrics(State(st): State<AppState>, headers: HeaderMap) -> Response {
             ));
         }
     }
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        out,
-    )
-        .into_response()
+    out
 }
 
 /// `GET /api/v1/admin/workload` — per-class slots, queue, arrival rate,
@@ -3125,28 +3210,14 @@ const SCHEMA_MAX_KEYS: usize = 500;
 /// the attribute / resource keys present in the tenant's segments with the
 /// rows of the segments holding them (from segment metadata, never a scan;
 /// memtable rows are not counted). At most 500 keys per scope, most common
-/// first.
+/// first. System tables that are built for a query have no keys; `enabled`
+/// is false for those the token may not read.
 async fn schema(State(st): State<AppState>, headers: HeaderMap) -> Response {
     let p = match authenticate(&st, &headers, Permission::Query) {
         Ok(p) => p,
         Err(r) => return r,
     };
-    let columns = json!([
-        {"name": "event_time", "type": "timestamp"},
-        {"name": "ingest_time", "type": "timestamp"},
-        {"name": "service", "type": "string"},
-        {"name": "severity", "type": "string"},
-        {"name": "severity_number", "type": "int"},
-        {"name": "severity_text", "type": "string"},
-        {"name": "body", "type": "value"},
-        {"name": "trace_id", "type": "string"},
-        {"name": "span_id", "type": "string"},
-        {"name": "event_id", "type": "string"},
-        {"name": "schema_version", "type": "int"},
-        {"name": "tenant_id", "type": "string"},
-        {"name": "attributes", "type": "map"},
-        {"name": "resource_attributes", "type": "map"},
-    ]);
+    let columns = systables::columns_json(Table::Logs);
     let keys_of = |engine: &Engine| {
         let (counts, mut truncated) = engine.snapshot(&p.tenant).attribute_key_rows();
         let mut keys: Vec<((&'static str, String), u64)> = counts.into_iter().collect();
@@ -3170,21 +3241,23 @@ async fn schema(State(st): State<AppState>, headers: HeaderMap) -> Response {
     };
     let (keys, truncated) = keys_of(&st.engine);
     let mut tables = vec![json!({
-        "name": "logs", "enabled": true, "columns": columns,
+        "name": "logs", "enabled": true, "description": Table::Logs.doc(), "columns": columns,
         "attribute_keys": keys, "attribute_keys_truncated": truncated,
     })];
+    let about = Table::QueryLog.doc();
     match &st.query_log {
         Some(q) => {
             let (keys, truncated) = keys_of(q.engine());
             tables.push(json!({
-                "name": "system.query_log", "enabled": true, "columns": columns,
+                "name": "system.query_log", "enabled": true, "description": about, "columns": columns,
                 "attribute_keys": keys, "attribute_keys_truncated": truncated,
             }));
         }
-        None => {
-            tables.push(json!({"name": "system.query_log", "enabled": false, "columns": columns}))
-        }
+        None => tables.push(json!({
+            "name": "system.query_log", "enabled": false, "description": about, "columns": columns,
+        })),
     }
+    tables.extend(systables::schema_json(&p));
     Json(json!({"tables": tables})).into_response()
 }
 
@@ -3480,12 +3553,14 @@ async fn admin_compaction_throttle(State(st): State<AppState>, headers: HeaderMa
 async fn admin_set_compaction_throttle(
     State(st): State<AppState>,
     headers: HeaderMap,
-    RequestBody(body): RequestBody,
+    body: RequestBody,
 ) -> Response {
-    let p = match authenticate(&st, &headers, Permission::ClusterAdmin) {
-        Ok(p) => p,
+    let refuse = IntoResponse::into_response;
+    let a = match authorized_body(&st, &headers, Permission::ClusterAdmin, body, refuse).await {
+        Ok(a) => a,
         Err(r) => return r,
     };
+    let (p, body) = (a.principal, a.body);
     let req: ThrottleRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => return error_response(&Error::invalid_input(format!("invalid body: {e}"))),
@@ -3501,7 +3576,7 @@ async fn admin_set_compaction_throttle(
         )
         .await
     {
-        return error_response(&Error::unavailable(format!("audit log unavailable: {e}")));
+        return audit_unavailable(&e);
     }
     st.engine.set_merge_write_rate(req.max_write_bytes_per_sec);
     Json(json!(st.engine.stats().merge_throttle)).into_response()
@@ -3516,26 +3591,28 @@ async fn admin_compaction(State(st): State<AppState>, headers: HeaderMap) -> Res
         .audit_required("admin_compaction", Some(&p), json!({}))
         .await
     {
-        return error_response(&Error::unavailable(format!("audit log unavailable: {e}")));
+        return audit_unavailable(&e);
     }
     let engine = Arc::clone(&st.engine);
     let res = st
         .blk
         .run(move || {
             let (mut groups, mut inputs, mut deleted) = (0, 0, 0);
+            let mut paused = false;
             // Bounded number of passes; each pass merges at most one group per tenant.
             for _ in 0..100 {
                 let r = engine.compact()?;
                 groups += r.groups;
                 inputs += r.inputs;
                 deleted += r.obsolete_deleted;
+                paused = r.paused;
                 if r.groups == 0 {
                     break;
                 }
             }
             Ok(
                 json!({"groups": groups, "inputs_merged": inputs, "obsolete_deleted": deleted,
-                  "segments_now": engine.stats().segments}),
+                  "paused": paused, "segments_now": engine.stats().segments}),
             )
         })
         .await;
@@ -3610,12 +3687,14 @@ async fn list_backups(State(st): State<AppState>, headers: HeaderMap) -> Respons
 async fn admin_backup(
     State(st): State<AppState>,
     headers: HeaderMap,
-    RequestBody(body): RequestBody,
+    body: RequestBody,
 ) -> Response {
-    let principal = match authenticate(&st, &headers, Permission::BackupCreate) {
-        Ok(p) => p,
+    let refuse = IntoResponse::into_response;
+    let a = match authorized_body(&st, &headers, Permission::BackupCreate, body, refuse).await {
+        Ok(a) => a,
         Err(r) => return r,
     };
+    let (principal, body) = (a.principal, a.body);
     let Some(root) = st.cfg.backup_root.clone() else {
         return error_response(&Error::unsupported(
             "HTTP backups are disabled; start the server with --backup-dir",
@@ -3637,13 +3716,11 @@ async fn admin_backup(
         .audit_required("backup_create", Some(&principal), json!({"name": req.name}))
         .await
     {
-        return error_response(&Error::unavailable(format!("audit log unavailable: {e}")));
+        return audit_unavailable(&e);
     }
     let engine = Arc::clone(&st.engine);
-    let res = st
-        .blk
-        .run(move || engine.backup(&root.join(&req.name)))
-        .await;
+    let dest = root.join(&req.name);
+    let res = st.blk.run(move || engine.backup(&dest)).await;
     match res {
         Ok(r) => Json(json!({
             "name": r.path.file_name().map(|n| n.to_string_lossy().into_owned()),
@@ -3652,7 +3729,23 @@ async fn admin_backup(
             "elapsed_ms": r.elapsed.as_millis() as u64,
         }))
         .into_response(),
-        Err(e) => error_response(&e),
+        Err(e) => {
+            let (kind, text) = (e.kind(), e.to_string());
+            if withheld(kind) {
+                return error_response(&e);
+            }
+            // Why, but not where on the server (spec §18.9): the log has that.
+            tracing::warn!(component = "server", detail = %e, "backup failed");
+            let text = text
+                .strip_prefix(&format!("{}: ", kind.as_str()))
+                .unwrap_or(&text)
+                .replace(&root.display().to_string(), "<backup directory>")
+                .replace(
+                    &st.engine.data_dir().display().to_string(),
+                    "<data directory>",
+                );
+            error_response(&Error::new(kind, text))
+        }
     }
 }
 
@@ -3681,12 +3774,14 @@ async fn get_retention(State(st): State<AppState>, headers: HeaderMap) -> Respon
 async fn put_retention(
     State(st): State<AppState>,
     headers: HeaderMap,
-    RequestBody(body): RequestBody,
+    body: RequestBody,
 ) -> Response {
-    let p = match authenticate(&st, &headers, Permission::RetentionManage) {
-        Ok(p) => p,
+    let refuse = IntoResponse::into_response;
+    let a = match authorized_body(&st, &headers, Permission::RetentionManage, body, refuse).await {
+        Ok(a) => a,
         Err(r) => return r,
     };
+    let (p, body) = (a.principal, a.body);
     let req: RetentionRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -3712,7 +3807,7 @@ async fn put_retention(
         )
         .await
     {
-        return error_response(&Error::unavailable(format!("audit log unavailable: {e}")));
+        return audit_unavailable(&e);
     }
     let engine = Arc::clone(&st.engine);
     let tenant = p.tenant.clone();
@@ -3743,7 +3838,7 @@ async fn delete_retention(State(st): State<AppState>, headers: HeaderMap) -> Res
         .audit_required("retention_clear", Some(&p), json!({}))
         .await
     {
-        return error_response(&Error::unavailable(format!("audit log unavailable: {e}")));
+        return audit_unavailable(&e);
     }
     let engine = Arc::clone(&st.engine);
     let tenant = p.tenant.clone();

@@ -99,7 +99,7 @@
   --ed-text: light-dark(#222222, #ffffff);
   --ed-selection: light-dark(#b7dcf0, #536270);
   --ed-gutter: light-dark(#f3f5f9, #333333);
-  --ed-gutter-text: light-dark(#6b7486, #a0a0a0);
+  --ed-gutter-text: light-dark(#646b82, #a0a0a0);
   --ed-line: light-dark(#edf9ff, #323e43);
   --ed-mark: #a5cbe2;                               /* underline of the query at the cursor */
   --tok-keyword: light-dark(#990088, #db7c74);

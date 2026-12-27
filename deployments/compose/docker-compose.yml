@@ -4,6 +4,12 @@
 # 1. Put cert.pem and key.pem in ./tls (e.g. from your CA, or mkcert for local dev).
 # 2. docker compose -f deployments/compose/docker-compose.yml up -d
 # 3. docker compose exec stratadb strata-server token create --data-dir /data --tenant acme --permissions ingest,query
+#
+# StrataStudio starts only when it is asked for:
+#   export STRATA_STUDIO_PASSWORD=…     (at least 12 characters)
+#   docker compose -f deployments/compose/docker-compose.yml --profile studio up -d
+# It answers at https://localhost:7171, on this host only. Its server is
+# https://stratadb:7070: the certificate has to name stratadb and localhost.
 services:
   stratadb:
     build:
@@ -26,5 +32,31 @@ services:
       resources:
         limits:
           memory: 2g
+  strata-studio:
+    profiles: [studio]
+    build:
+      context: ../..
+      dockerfile: deployments/docker/Dockerfile.studio
+    image: strata-studio:dev
+    ports:
+      - "127.0.0.1:7171:7171"  # this host only; put a proxy in front for others
+    environment:
+      # Empty: the studio says what is missing and does not start.
+      STRATA_STUDIO_PASSWORD: ${STRATA_STUDIO_PASSWORD:-}
+    volumes:
+      - studio-data:/data      # the connections, with their API tokens
+      - ./tls:/etc/strata-studio/tls:ro
+    read_only: true            # only /data is writable
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    stop_grace_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
 volumes:
   stratadb-data:
+  studio-data:

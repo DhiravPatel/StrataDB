@@ -17,7 +17,8 @@
 //! - **Memory:** at most `EXACT_MAX × 8` bytes (2 KiB) in the exact phase,
 //!   then 4 KiB. Growth is reported to the caller for accounting.
 
-use stratadb_common::hll;
+use stratadb_common::codec::{Decoder, Encoder};
+use stratadb_common::{hll, Error, Result};
 
 /// HyperLogLog precision of query-time sketches.
 pub const PRECISION: u32 = 12;
@@ -50,7 +51,16 @@ impl DistinctSketch {
     }
 
     /// Add one hash; returns the heap growth in bytes.
+    #[inline]
     pub(crate) fn insert(&mut self, h: u64) -> usize {
+        if let DistinctSketch::Hll(regs) = self {
+            hll::add(regs, PRECISION, h);
+            return 0;
+        }
+        self.insert_exact(h)
+    }
+
+    fn insert_exact(&mut self, h: u64) -> usize {
         match self {
             DistinctSketch::Exact(v) => match v.binary_search(&h) {
                 Ok(_) => 0,
@@ -135,6 +145,32 @@ impl DistinctSketch {
         }
     }
 
+    /// For a temporary spill file (ADR-0066); not a storage format.
+    pub(crate) fn encode(&self, e: &mut Encoder) {
+        match self {
+            DistinctSketch::Exact(v) => {
+                e.put_uvarint(v.len() as u64);
+                v.iter().for_each(|h| e.put_u64(*h));
+            }
+            DistinctSketch::Hll(r) => {
+                e.put_uvarint(EXACT_MAX as u64 + 1);
+                e.put_raw(r);
+            }
+        }
+    }
+
+    pub(crate) fn decode(d: &mut Decoder<'_>) -> Result<Self> {
+        let n = d.get_len(EXACT_MAX + 1, 8)?;
+        if n > EXACT_MAX {
+            return Ok(DistinctSketch::Hll(d.get_raw(REGISTERS)?.into()));
+        }
+        let v = (0..n).map(|_| d.get_u64()).collect::<Result<Vec<_>>>()?;
+        if v.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::corruption("distinct sketch", "hashes out of order"));
+        }
+        Ok(DistinctSketch::Exact(v))
+    }
+
     /// Past the exact phase: [`Self::count`] is an estimate.
     pub(crate) fn is_estimate(&self) -> bool {
         matches!(self, DistinctSketch::Hll(_))
@@ -172,6 +208,23 @@ mod tests {
             s.insert(mix(i ^ (salt << 48)));
         }
         s
+    }
+
+    #[test]
+    fn a_spilled_sketch_is_the_same_sketch() {
+        for n in [0u64, 1, 255, 256, 257, 10_000] {
+            let s = of(n, 7);
+            let mut e = Encoder::new();
+            s.encode(&mut e);
+            let b = e.into_inner();
+            let mut d = Decoder::new(&b, "sketch");
+            assert_eq!(DistinctSketch::decode(&mut d).unwrap(), s);
+            assert!(d.is_empty());
+            for cut in [0, b.len() / 2, b.len() - 1] {
+                let mut d = Decoder::new(&b[..cut], "sketch");
+                assert!(DistinctSketch::decode(&mut d).is_err(), "{n} cut at {cut}");
+            }
+        }
     }
 
     #[test]

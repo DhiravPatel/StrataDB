@@ -148,7 +148,8 @@ No StrataDB crate is a normal dependency: the studio uses only HTTP API v1.
   a blocking thread. The semaphore bounds this to
   `max_concurrent_upstream`, 32 by default.
 - **UI tests.** The UI has no JS unit tests: there is no JS toolchain in the
-  repository. The Rust integration tests check that:
+  repository. Since ADR-0075 it is tested in a headless browser. The Rust
+  integration tests check that:
   - the UI's assets are served, with the right headers and no external
     references;
   - every module import resolves;

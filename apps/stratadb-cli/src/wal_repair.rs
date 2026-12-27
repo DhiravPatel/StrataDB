@@ -92,7 +92,7 @@ pub fn truncate_damaged(
         let from = if tail.encrypted {
             stratadb_storage::ENCRYPTED_TAIL
         } else {
-            ".from-"
+            stratadb_storage::PLAINTEXT_TAIL
         };
         let saved = dir.join(format!(
             "{}{from}{}.{}",

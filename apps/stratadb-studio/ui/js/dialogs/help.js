@@ -80,11 +80,12 @@ export function findHelp(text) {
 
 /** Help > Help Topics: the articles in one window. */
 export function openHelp() {
-  const page = h('div', { class: 'dialog-help-page', tabindex: 0 });
+  const page = h('div', { class: 'dialog-help-page', tabindex: 0, role: 'region', 'aria-label': 'Topic' });
   const links = Object.values(ARTICLES).map(a => h('button', { class: 'dialog-help-link', type: 'button', onclick: () => open(a) }, a.title));
   function open(a) {
     links.forEach(b => b.setAttribute('aria-current', String(b.textContent === a.title)));
     replace(page, h('h3', {}, a.title), article(a));
+    page.setAttribute('aria-label', a.title);
     page.scrollTop = 0;
   }
   open(ARTICLES.server);

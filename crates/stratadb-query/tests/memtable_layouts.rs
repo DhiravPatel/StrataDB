@@ -224,3 +224,42 @@ fn pages_next_to_a_writer_are_one_snapshot() {
         }
     });
 }
+
+/// A query pays a fixed cost per memtable window (its columns, buffers and
+/// group arrays), so rows that came one per request are read in as many
+/// windows as the memtable has chunks, not in one per batch or per block.
+#[test]
+fn one_row_batches_are_read_in_few_windows() {
+    const BATCHES: usize = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = EngineOptions::new(dir.path());
+    o.background = false;
+    o.wal.durability = Durability::Async;
+    let e = Engine::open(o).unwrap();
+    // Chunks double from 64 rows, and a window holds at most 4096.
+    let bound = |rows: usize| rows.div_ceil(64).ilog2() as usize + 1 + rows / 4096;
+    let opts = QueryOptions {
+        enable_metadata_aggregates: false,
+        ..QueryOptions::default()
+    };
+    for i in 0..BATCHES {
+        e.write_batch(&tenant(), vec![event(i as i64)]).unwrap();
+        let rows = i + 1;
+        if ![1, 100, 1_000, 5_000, BATCHES].contains(&rows) {
+            continue;
+        }
+        let snap = e.snapshot(&tenant());
+        let windows = snap.memory_chunks(4096).count();
+        assert!(windows <= bound(rows), "{windows} windows for {rows} rows");
+        for (q, aggs) in [
+            ("SELECT max(trace_id) FROM logs", 1),
+            ("SELECT service, max(trace_id), count(body) FROM logs WHERE body IS NOT MISSING GROUP BY service", 2),
+        ] {
+            let s = execute(&snap, q, &opts).unwrap().stats;
+            assert_eq!(s.rows_scanned as usize, rows, "{q}");
+            assert_eq!(s.memory_rows_scanned as usize, rows, "{q}");
+            // Counted once per window and aggregate.
+            assert_eq!(s.args_in_place as usize, windows * aggs, "{q}: {rows} rows");
+        }
+    }
+}

@@ -1,0 +1,35 @@
+# StrataStudio image: web administration for StrataDB (docs/studio/README.md).
+# Build from the repository root:
+#   docker build -f deployments/docker/Dockerfile.studio -t strata-studio:dev .
+# The interface is part of the program: the build needs no JavaScript tools.
+# CI builds this image, checks the user and `strata-studio --version`, and asks
+# a container for its page over TLS.
+# Production deployments should pin both base images by digest.
+
+FROM rust:1.95-slim-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p stratadb-studio \
+ && strip target/release/strata-studio
+
+FROM debian:bookworm-slim
+# Non-root user with a fixed UID/GID; no shell login. The IDs are those of the
+# server's image, so that both can read the same TLS files.
+RUN groupadd --system --gid 10001 strata-studio \
+ && useradd --system --uid 10001 --gid strata-studio --home-dir /data --shell /usr/sbin/nologin strata-studio \
+ && mkdir -p /data /etc/strata-studio && chown strata-studio:strata-studio /data && chmod 0700 /data
+COPY --from=build /src/target/release/strata-studio /usr/local/bin/strata-studio
+COPY deployments/docker/studio.toml /etc/strata-studio/studio.toml
+USER 10001:10001
+# The registry with the API tokens of the servers.
+VOLUME ["/data"]
+EXPOSE 7171
+ENV STRATA_STUDIO_CONFIG=/etc/strata-studio/studio.toml
+# No secrets are baked in: the password comes from STRATA_STUDIO_PASSWORD, TLS
+# material is mounted read-only into /etc/strata-studio/tls.
+# Healthy = the port accepts connections; the studio has no state that can fail
+# while it does.
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7171"]
+ENTRYPOINT ["strata-studio"]
+CMD ["serve"]

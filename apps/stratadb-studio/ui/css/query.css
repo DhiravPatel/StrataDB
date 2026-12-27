@@ -98,7 +98,7 @@ button.status-item:hover { background: var(--btn-hover); color: var(--btn-hover-
 .history-bar { flex: none; padding: 4px; border-bottom: 1px solid var(--border); background: var(--bg-toolbar); }
 .history-switch { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
 .history-buttons { display: flex; gap: 4px; }
-.history-list { flex: 1; min-height: 0; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.history-list { flex: 1; min-height: 98px; margin: 0; padding: 0; overflow: auto; list-style: none; }
 .history-day { padding: 5px 8px; border-bottom: 1px solid var(--border); color: var(--text-muted); font: var(--fs)/20px var(--mono); letter-spacing: 0; }
 .history-entry { padding: 4px 8px; border: 1px solid transparent; border-width: 1px 0; border-bottom-color: var(--border); cursor: pointer; }
 .history-entry.failed { background: var(--bad-soft); }
@@ -114,7 +114,7 @@ button.status-item:hover { background: var(--btn-hover); color: var(--btn-hover-
 .history-sql { position: relative; margin-top: 8px; border: 1px solid var(--border); border-radius: var(--radius); }
 .history-sql pre { max-height: 45vh; padding: 28px 8px 8px; overflow: auto; line-height: 1.4; }
 .history-copy { position: absolute; top: -1px; left: -1px; display: flex; }
-.history-copy button { padding: 2px 8px; border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text); font-size: var(--fs-small); cursor: pointer; }
+.history-copy button { padding: 2px 8px; border: 1px solid var(--border); background: var(--bg-subtle); color: var(--text); font-size: var(--fs-small); white-space: nowrap; cursor: pointer; }
 .history-copy button + button { margin-left: -1px; border-radius: 0 0 var(--radius); }
 .history-copy button:first-child { border-top-left-radius: var(--radius); }
 .history-copy button:hover { background: var(--btn-hover); color: var(--btn-hover-text); }

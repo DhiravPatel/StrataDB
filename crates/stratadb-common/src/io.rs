@@ -312,7 +312,7 @@ pub fn atomic_write(
     f.sync(false)?;
     drop(f);
     crate::failpoint::hit(&format!("{failpoint_prefix}::before_rename"))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    crate::fsutil::rename(&tmp, path).map_err(|e| {
         Error::io(
             format!("renaming {} to {}", tmp.display(), path.display()),
             e,
@@ -642,22 +642,19 @@ impl FdCache {
         })
     }
 
-    /// Close least recently used files until at most `keep` remain.
+    /// Close the least recently used files so that at most `keep` remain.
+    /// Looks at every file once, however many it closes.
     fn evict_to(&mut self, keep: usize) -> u64 {
-        let mut n = 0;
-        while self.files.len() > keep {
-            let Some(victim) = self
-                .files
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.files.remove(&victim);
-            n += 1;
+        let excess = self.files.len().saturating_sub(keep);
+        if excess == 0 {
+            return 0;
         }
-        n
+        let mut used: Vec<u64> = self.files.values().map(|(_, used)| *used).collect();
+        // Every use has a tick of its own.
+        let (_, newest_closed, _) = used.select_nth_unstable(excess - 1);
+        let newest_closed = *newest_closed;
+        self.files.retain(|_, (_, used)| *used > newest_closed);
+        excess as u64
     }
 }
 
@@ -738,8 +735,14 @@ impl PreadEngine {
         c.tick += 1;
         let t = c.tick;
         c.files.insert(r.clone(), (f, t));
+        // Over the budget, make room for several files at once: finding the
+        // oldest takes a pass over all of them.
         let max = self.max_open;
-        let n = c.evict_to(max);
+        let n = if c.files.len() > max {
+            c.evict_to(max - max / 16)
+        } else {
+            0
+        };
         self.stats.evictions.fetch_add(n, Ordering::Relaxed);
     }
 
@@ -880,7 +883,9 @@ impl WriteFile for PwriteFile {
     fn write_at(&self, data: &[u8], offset: u64) -> Result<usize> {
         let _permit = self.gates.acquire(&self.gate);
         loop {
-            match Gate::timed(&self.gate.write, || self.f.write_at(data, offset)) {
+            match Gate::timed(&self.gate.write, || {
+                crate::fsutil::write_at(&self.f, &self.path, data, offset)
+            }) {
                 Ok(n) => {
                     self.stats.writes.fetch_add(1, Ordering::Relaxed);
                     self.stats
@@ -905,8 +910,7 @@ impl WriteFile for PwriteFile {
     }
 
     fn set_len(&self, len: u64) -> Result<()> {
-        self.f
-            .set_len(len)
+        crate::fsutil::set_len(&self.f, &self.path, len)
             .map_err(|e| Error::io(format!("truncating {}", self.path.display()), e))
     }
 
@@ -1879,6 +1883,34 @@ mod tests {
         // A new reference to the new file works.
         let fresh = io.open(&p0).unwrap();
         assert_eq!(read_exact_at(&io, &fresh, 0, 64).unwrap(), vec![99u8; 64]);
+    }
+
+    /// Going over the budget closes several files at once, the least recently
+    /// used, and leaves room for as many opens.
+    #[test]
+    fn fd_eviction_closes_the_oldest_in_batches() {
+        let d = tempfile::tempdir().unwrap();
+        let io = PreadEngine::new(64);
+        let open = |i: usize| {
+            let p = d.path().join(format!("{i}"));
+            std::fs::write(&p, [i as u8]).unwrap();
+            io.open(&p).unwrap()
+        };
+        let refs: Vec<FileRef> = (0..64).map(open).collect();
+        assert_eq!((io.stats().files_open, io.stats().evictions), (64, 0));
+        // The first two are used again, so 2..7 are now the oldest.
+        for r in &refs[..2] {
+            read_exact_at(&io, r, 0, 1).unwrap();
+        }
+        open(64);
+        assert_eq!((io.stats().files_open, io.stats().evictions), (60, 5));
+        let opens = io.stats().opens;
+        for (i, r) in refs.iter().enumerate().filter(|(i, _)| !(2..7).contains(i)) {
+            assert_eq!(read_exact_at(&io, r, 0, 1).unwrap(), [i as u8]);
+        }
+        assert_eq!(io.stats().opens, opens, "none of these was closed");
+        read_exact_at(&io, &refs[2], 0, 1).unwrap();
+        assert_eq!(io.stats().opens, opens + 1);
     }
 
     #[test]

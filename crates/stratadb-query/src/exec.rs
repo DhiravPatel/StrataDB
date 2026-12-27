@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use stratadb_common::codec::Encoder;
-use stratadb_common::memory::{Accountant, MemoryTracker, DEFAULT_BATCH_BYTES};
+use stratadb_common::memory::{Accountant, MemoryTracker, Reservation, DEFAULT_BATCH_BYTES};
 use stratadb_common::{Error, ErrorKind, Result, TenantId};
 use stratadb_schema::column::{ColumnData, ColumnId, RawValues, Scope, StrColumn};
 use stratadb_schema::text::TextColumn;
@@ -21,12 +21,17 @@ use stratadb_storage::scan::{ColumnRequest, Pruned, ReadHint, ScanSource};
 use stratadb_storage::Snapshot;
 
 use crate::args::ArgRef;
-use crate::ast::{AggFunc, CmpOp, ColumnRef, ExplainMode, Expr, Table};
+use crate::ast::{AggFunc, CmpOp, ColumnRef, ExplainMode, Expr, Slot, Table};
 use crate::eval::{self, Datum, Truth};
+use crate::having;
 use crate::page::{self, Cursor};
 use crate::plan::{OutputSource, Plan, SortSource};
 
+mod coded;
+mod fold;
+mod held;
 mod late;
+mod spill;
 
 /// Per-query resource budget and switches. Defaults are conservative.
 #[derive(Debug, Clone)]
@@ -138,6 +143,10 @@ pub struct QueryOptions {
     /// tasks so a demotion applies at their next morsel boundary. `None`:
     /// `normal`.
     pub class: Option<Arc<stratadb_common::workload::ClassCell>>,
+    /// Where a `GROUP BY` or `ORDER BY` that outgrows its memory limit
+    /// continues on disk (ADR-0066). `None`: it fails with the limit error.
+    /// Never changes results.
+    pub spill: Option<Arc<dyn stratadb_common::spill::SpillStore>>,
 }
 
 impl Default for QueryOptions {
@@ -174,6 +183,7 @@ impl Default for QueryOptions {
             parallelism: stratadb_common::threads::effective_cpus().min(8),
             target_ms_per_worker: TARGET_MS_PER_WORKER,
             class: None,
+            spill: None,
         }
     }
 }
@@ -274,7 +284,7 @@ pub struct QueryStats {
     pub rows_from_cache: u64,
     /// The whole result came from the result cache (ADR-0046); the age of
     /// the cached result. `rows_from_cache` then counts the rows its
-    /// original execution scanned.
+    /// original execution scanned or took from cached partials.
     pub result_from_cache: bool,
     pub result_cache_age: Duration,
     /// Rows handed to [`QueryOptions::stream`] during the scan (not in
@@ -317,6 +327,12 @@ pub struct QueryStats {
     /// (ADR-0056). 0 means every value returned is exact.
     pub quantile_estimated: u64,
     pub quantile_folded: u64,
+    /// Different values held by the `count(DISTINCT x)` results, summed over
+    /// groups and functions (ADR-0064).
+    pub distinct_values_held: u64,
+    /// `approx_top_k` results that are estimates: groups with more different
+    /// values than counters (ADR-0065). 0 means every count is exact.
+    pub top_k_estimated: u64,
     /// Aggregate arguments read in place, per batch and aggregate
     /// (ADR-0051/0052): column arguments of any aggregate, without
     /// evaluating each row into an owned value.
@@ -328,6 +344,20 @@ pub struct QueryStats {
     /// hold, those left after the filter and the top-k test. 0 when every
     /// source was read in one go.
     pub rows_materialized: u64,
+    /// Planned only (`EXPLAIN` without `ANALYZE`): there are no actual
+    /// counts to compare an estimate with.
+    pub not_run: bool,
+    /// Bytes written to temporary files (ADR-0066), and the time spent
+    /// writing and reading them, summed over the workers. 0: in memory.
+    pub spill_bytes: u64,
+    pub spill_time: Duration,
+    /// Partitions of groups aggregated from disk, and how many partitions
+    /// had to be split again to fit.
+    pub spill_partitions: u64,
+    pub spill_splits: u64,
+    /// Sorted runs written, and merges of runs before the last one.
+    pub spill_runs: u64,
+    pub spill_merge_passes: u64,
 }
 
 impl QueryStats {
@@ -341,7 +371,8 @@ impl QueryStats {
             || self.sources_skipped_by_bound > 0
             || self.topk_rows_skipped > 0
             || self.partials_from_cache > 0
-            || self.result_from_cache;
+            || self.result_from_cache
+            || self.not_run;
         if cut {
             return (None, None);
         }
@@ -351,6 +382,15 @@ impl QueryStats {
             .zip(self.group_table.as_ref())
             .map(|(e, h)| q_error(e, h.groups as u64));
         (filter, groups)
+    }
+
+    /// Q-error of the plan-time estimate of the rows to scan
+    /// ([`Estimate::rows`] plus [`Estimate::memory_rows`]) against those it
+    /// scanned or a cache had scanned for it. `None` when the query was only
+    /// planned.
+    pub fn scan_q_error(&self, estimated: u64) -> Option<f64> {
+        let actual = self.rows_scanned + self.rows_from_cache;
+        (!self.not_run).then(|| q_error(estimated, actual))
     }
 
     /// Segments skipped from metadata before reading, for any reason.
@@ -367,6 +407,9 @@ impl QueryStats {
 
 /// Rows per block handed to a [`StreamSink`].
 pub const STREAM_BLOCK_ROWS: usize = 4096;
+
+/// Memtable rows scanned as one source at most.
+const MEMORY_WINDOW_ROWS: usize = 4096;
 
 /// Receives blocks of result rows while a query runs (see
 /// [`QueryOptions::stream`]).
@@ -400,7 +443,8 @@ pub struct QueryOutput {
 }
 
 /// Resolves the tables a query names to tenant-scoped snapshots (spec §17).
-/// A bare [`Snapshot`] is a catalog holding only `logs`.
+/// A bare [`Snapshot`] is a catalog of `logs` and of the system tables that
+/// need no server.
 pub trait Catalog {
     /// The tenant every resolved snapshot must belong to.
     fn tenant(&self) -> &TenantId;
@@ -414,10 +458,16 @@ impl Catalog for Snapshot {
     }
 
     fn snapshot(&self, table: Table) -> Result<std::borrow::Cow<'_, Snapshot>> {
+        use std::borrow::Cow;
         match table {
-            Table::Logs => Ok(std::borrow::Cow::Borrowed(self)),
+            Table::Logs => Ok(Cow::Borrowed(self)),
+            Table::BuildInfo => crate::systable::build_info(self.tenant()).map(Cow::Owned),
+            Table::Columns => crate::systable::columns(self.tenant()).map(Cow::Owned),
+            Table::Parts => {
+                crate::systable::parts(self.tenant(), &[(Table::Logs, self)]).map(Cow::Owned)
+            }
             t => Err(Error::unsupported(format!(
-                "table {} is not available here",
+                "{} needs a running server: query it over HTTP or in Studio",
                 t.name()
             ))),
         }
@@ -440,7 +490,7 @@ fn resolve<'c, C: Catalog + ?Sized>(
 }
 
 /// Parse, plan, and run `sql` against the tables of `catalog` (a
-/// [`Snapshot`] for `logs` only).
+/// [`Snapshot`] when there is no server).
 pub fn execute<C: Catalog + ?Sized>(
     catalog: &C,
     sql: &str,
@@ -485,9 +535,12 @@ impl Prepared {
 
     /// This prepared query as served from a plan cache: the lookup is its
     /// parse time, it took no planning or parse CPU (spec STRATA-SYS-16-004).
-    pub fn cached(&self, lookup: Duration) -> Prepared {
+    /// `sql` is the text that was looked up, which may differ from the one
+    /// that was planned in white space, comments and keyword case: pagination
+    /// cursors are bound to the text of the request.
+    pub fn cached(&self, sql: &str, lookup: Duration) -> Prepared {
         Prepared {
-            sql: self.sql.clone(),
+            sql: sql.to_owned(),
             plan: Arc::clone(&self.plan),
             parse: lookup,
             plan_time: Duration::ZERO,
@@ -506,22 +559,41 @@ impl Prepared {
         self.plan.table
     }
 
+    /// The plan it runs.
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
     /// Plan-time cost estimate from metadata only (STRATA-SYS-11-003): the
-    /// rows of segments that survive pruning plus the visible memtable
-    /// rows, times the plan's per-row cost. Reads no column data; used to
-    /// classify the query before admission.
+    /// rows of the segments and memtable windows that survive pruning and
+    /// that metadata does not answer, times the plan's per-row cost. Reads
+    /// no column data; used to classify the query before admission.
     pub fn estimate(&self, catalog: &dyn Catalog) -> Result<Estimate> {
+        if self.plan.table.is_built() {
+            // A small query, and its rows are built once: when it runs.
+            return Ok(Estimate::default());
+        }
         let snapshot = catalog.snapshot(self.plan.table)?;
         let mut e = Estimate::default();
+        let meta = MetaPlan::of(&self.plan, &QueryOptions::default(), false);
+        let answered = |src: &dyn ScanSource| {
+            meta.as_ref()
+                .is_some_and(|m| m.matched(src, src.event_time_bounds()).is_some())
+        };
         for seg in snapshot.sources() {
             if seg.prune(&self.plan.pruning).is_some() {
                 e.segments_pruned += 1;
-            } else {
+            } else if !answered(&*seg) {
                 e.segments += 1;
                 e.rows += seg.rows();
             }
         }
-        e.memory_rows = snapshot.memory_chunks(1 << 16).map(|c| c.rows()).sum();
+        // The windows the scan will see.
+        for c in snapshot.memory_chunks(MEMORY_WINDOW_ROWS) {
+            if c.prune(&self.plan.pruning).is_none() && !answered(&c) {
+                e.memory_rows += c.rows();
+            }
+        }
         e.est_cpu_ms = (e.rows + e.memory_rows) as f64 * est_ns_per_row(&self.plan) / 1e6;
         Ok(e)
     }
@@ -530,12 +602,12 @@ impl Prepared {
 /// A query's estimated work (see [`Prepared::estimate`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Estimate {
-    /// Segments to scan after pruning.
+    /// Segments to scan: neither pruned nor answered from metadata.
     pub segments: usize,
     pub segments_pruned: usize,
     /// Rows in those segments.
     pub rows: u64,
-    /// Visible memtable rows (not pruned by the estimate).
+    /// Rows in the memtable windows to scan.
     pub memory_rows: u64,
     /// Estimated single-core CPU milliseconds.
     pub est_cpu_ms: f64,
@@ -582,7 +654,9 @@ pub fn execute_prepared<C: Catalog + ?Sized>(
     let snapshot = resolve(catalog, plan)?;
     // Whole-result cache (opt-in per query; spec STRATA-ARCH-09-001).
     let cached = match (&opts.result_cache, opts.result_cache_ttl) {
-        (Some(cache), Some(ttl)) if plan.explain == crate::ast::ExplainMode::None => {
+        (Some(cache), Some(ttl))
+            if plan.explain == crate::ast::ExplainMode::None && !plan.table.is_built() =>
+        {
             let key: Arc<str> = Arc::from(format!(
                 "v1|{}|{}|{:?}",
                 catalog.tenant().as_str(),
@@ -600,13 +674,12 @@ pub fn execute_prepared<C: Catalog + ?Sized>(
                 let stats = QueryStats {
                     result_from_cache: true,
                     result_cache_age: hit.age,
-                    rows_from_cache: hit.rows_scanned,
                     parse: prepared.parse,
                     plan: prepared.plan_time,
                     elapsed: started.elapsed(),
                     cpu: prepared.cpu + stratadb_common::cpu::thread_cpu_time().saturating_sub(cpu),
                     table: plan.table.name(),
-                    ..QueryStats::default()
+                    ..hit.stats
                 };
                 return Ok(QueryOutput {
                     columns: hit.columns,
@@ -645,7 +718,7 @@ pub fn execute_prepared<C: Catalog + ?Sized>(
             identity,
             &res.output.columns,
             &res.output.rows,
-            res.output.stats.rows_scanned,
+            &res.output.stats,
         );
     }
     Ok(res.output)
@@ -781,7 +854,8 @@ pub fn execute_page_prepared<C: Catalog + ?Sized>(
             Cursor {
                 fingerprint: fp,
                 as_of_seq: as_of,
-                returned: returned + res.rows.len() as u64,
+                // Saturating: a forged cursor can claim any count.
+                returned: returned.saturating_add(res.rows.len() as u64),
                 keys: last.keys.clone(),
                 seq: last.id.0,
                 idx: last.id.1,
@@ -902,6 +976,30 @@ fn top_k<T>(
     }
     t.sort_unstable_by(total);
     t.into_iter().map(|(_, x)| x)
+}
+
+/// The expression of sort key `s` of a row query.
+fn sort_expr<'p>(plan: &'p Plan, s: &'p SortSource) -> Result<&'p Expr> {
+    match s {
+        SortSource::Hidden(e) => Ok(e),
+        SortSource::Output(k) => match &plan.outputs[*k] {
+            OutputSource::Row(e) => Ok(e),
+            _ => Err(Error::internal("non-row output in row query")),
+        },
+    }
+}
+
+/// Aggregate `i` of the groups `of`, when it is a count.
+fn group_counts(
+    groups: &crate::groups::GroupTable<AggState>,
+    of: impl Iterator<Item = usize>,
+    i: usize,
+) -> Option<Vec<i64>> {
+    of.map(|g| match groups.group(g).1.get(i) {
+        Some(AggState::Count(n)) => Some(*n as i64),
+        _ => None,
+    })
+    .collect()
 }
 
 /// Raw result of [`run`] before rows are reduced to output values.
@@ -1072,22 +1170,16 @@ impl TimeBuckets {
     const ROW_BYTES: usize = std::mem::size_of::<u32>();
 
     /// The bucket of each of `times`' rows, or of those in `kept` (the
-    /// others have code 0). Rows are nearly in time order, so most are in
-    /// the bucket of the row before.
+    /// others have code 0). Rows are nearly in time order, so a bucket's
+    /// rows come in long runs.
     fn of(times: &[i64], width: i64, kept: Option<&[u32]>) -> Option<Self> {
         let mut out = Self {
             encoded: Vec::new(),
             codes: vec![0; times.len()],
         };
         let mut known: HashMap<i64, u32> = HashMap::new();
-        let mut last: Option<(i64, u32)> = None;
-        // `seen`: rows coded before this one.
-        let mut code = |seen: usize, t: i64| {
-            if let Some((start, code)) = last {
-                if t >= start && (t.wrapping_sub(start) as u64) < width as u64 {
-                    return Some(code);
-                }
-            }
+        // The start and the code of `t`'s bucket; `seen`: rows coded before.
+        let mut bucket = |seen: usize, t: i64| {
             // Overflow (a time next to `i64::MIN`): evaluated per row.
             let start = t.div_euclid(width).checked_mul(width)?;
             let code = match known.get(&start) {
@@ -1106,19 +1198,29 @@ impl TimeBuckets {
                     c
                 }
             };
-            last = Some((start, code));
-            Some(code)
+            Some((start, code))
         };
+        let within =
+            |start: i64, t: i64| t >= start && (t.wrapping_sub(start) as u64) < width as u64;
+        let mut at = 0;
         match kept {
             Some(kept) => {
-                for (seen, i) in kept.iter().enumerate() {
-                    let i = *i as usize;
-                    out.codes[i] = code(seen, times[i])?;
+                while let Some(i) = kept.get(at) {
+                    let (start, code) = bucket(at, times[*i as usize])?;
+                    let run = kept[at..].iter().map(|i| *i as usize);
+                    for i in run.take_while(|i| within(start, times[*i])) {
+                        out.codes[i] = code;
+                        at += 1;
+                    }
                 }
             }
             None => {
-                for (seen, (c, t)) in out.codes.iter_mut().zip(times).enumerate() {
-                    *c = code(seen, *t)?;
+                while let Some(t) = times.get(at) {
+                    let (start, code) = bucket(at, *t)?;
+                    let run = times[at..].iter().take_while(|t| within(start, **t));
+                    let end = at + run.count();
+                    out.codes[at..end].fill(code);
+                    at = end;
                 }
             }
         }
@@ -1145,13 +1247,20 @@ impl KeySrc<'_> {
         }
     }
 
-    /// Row `i`'s code (only for [`KeySrc::domain`] sources).
-    fn code(&self, i: usize) -> usize {
+    /// The `eval::group_key_bytes` encoding of row `i`, where it exists.
+    #[inline]
+    fn encoded(&self, i: usize) -> Option<&[u8]> {
+        const MISSING: &[u8] = &[eval::MISSING_KEY_TAG];
         match self {
-            KeySrc::Dict(_, codes) => codes[i] as usize,
-            KeySrc::Byte(_, codes) => usize::from(codes[i]),
-            KeySrc::Bucket(b) => b.codes[i] as usize,
-            _ => usize::MAX,
+            KeySrc::Dict(encoded, codes) => encoded.get(codes[i] as usize).map(Vec::as_slice),
+            KeySrc::Byte(encoded, codes) => encoded.get(codes[i] as usize).map(Vec::as_slice),
+            KeySrc::Bucket(b) => b.encoded.get(b.codes[i] as usize).map(Vec::as_slice),
+            KeySrc::Text(v) => match v.span(i) {
+                Some(_) => v.encoded(i),
+                None => Some(MISSING),
+            },
+            KeySrc::Raw(r) => Some(r.bytes(i).unwrap_or(MISSING)),
+            _ => None,
         }
     }
 
@@ -1179,7 +1288,7 @@ impl KeySrc<'_> {
                 Some(bytes) => enc.put_raw(bytes),
                 None => enc.put_u8(eval::MISSING_KEY_TAG),
             },
-            KeySrc::Map(m, k) => val(enc, m[i].get(*k)),
+            KeySrc::Map(m, k) => val(enc, crate::kernels::attribute(&m[i], k)),
             // Encoded from the borrowed value: a string (the tenant, say)
             // is not copied into a `Value` first.
             KeySrc::Eval(e) => match eval_ref(e, b, i)? {
@@ -1283,8 +1392,8 @@ impl Batch<'_> {
                     _ => return Err(Error::internal("expected string column")),
                 }
             }
-            ColumnRef::Attr(k) | ColumnRef::Resource(k) => {
-                let (scope, id) = if matches!(c, ColumnRef::Attr(_)) {
+            ColumnRef::Attr(k) | ColumnRef::Resource(k) | ColumnRef::Field(k, _) => {
+                let (scope, id) = if !matches!(c, ColumnRef::Resource(_)) {
                     (Scope::Attributes, ColumnId::Attributes)
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
@@ -1386,8 +1495,8 @@ impl Batch<'_> {
             ColumnRef::ResourceAttributes => {
                 owned(Value::Map(maps(ColumnId::ResourceAttributes)?.clone()))
             }
-            ColumnRef::Attr(k) | ColumnRef::Resource(k) => {
-                let (scope, id) = if matches!(c, ColumnRef::Attr(_)) {
+            ColumnRef::Attr(k) | ColumnRef::Resource(k) | ColumnRef::Field(k, _) => {
+                let (scope, id) = if !matches!(c, ColumnRef::Resource(_)) {
                     (Scope::Attributes, ColumnId::Attributes)
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
@@ -1398,7 +1507,9 @@ impl Batch<'_> {
                 match (self.shredded.get(scope, k), self.raw.get(scope, k)) {
                     (Some(col), _) => col[i].as_ref().map_or(ArgRef::Missing, ArgRef::Val),
                     (None, Some(r)) => ArgRef::from_datum(r.value(i)?),
-                    (None, None) => maps(id)?.get(k).map_or(ArgRef::Missing, ArgRef::Val),
+                    (None, None) => {
+                        crate::kernels::attribute(maps(id)?, k).map_or(ArgRef::Missing, ArgRef::Val)
+                    }
                 }
             }
         })
@@ -1409,15 +1520,34 @@ fn truth_datum(t: Truth) -> Datum {
     Some(t.map_or(Value::Null, Value::Bool))
 }
 
-pub(crate) fn eval_expr(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Datum> {
+/// Where an expression gets its values from: the rows of a batch, or a
+/// finished group (`crate::having`).
+pub(crate) trait Leaves {
+    fn column<'s>(&'s self, c: &'s ColumnRef, i: usize) -> Result<ArgRef<'s>>;
+    fn computed(&self, from: Slot) -> Result<ArgRef<'_>>;
+}
+
+impl Leaves for Batch<'_> {
+    #[inline]
+    fn column<'s>(&'s self, c: &'s ColumnRef, i: usize) -> Result<ArgRef<'s>> {
+        self.datum_ref(c, i)
+    }
+
+    fn computed(&self, _: Slot) -> Result<ArgRef<'_>> {
+        Err(Error::internal("value of a group read per row"))
+    }
+}
+
+pub(crate) fn eval_expr<B: Leaves>(e: &Expr, b: &B, i: usize) -> Result<Datum> {
     Ok(eval_ref(e, b, i)?.into_value())
 }
 
 /// [`eval_expr`], borrowing column values and literals instead of copying
 /// them (ADR-0053); predicates are evaluated on the borrowed values.
-pub(crate) fn eval_ref<'s>(e: &'s Expr, b: &'s Batch<'_>, i: usize) -> Result<ArgRef<'s>> {
+pub(crate) fn eval_ref<'s, B: Leaves>(e: &'s Expr, b: &'s B, i: usize) -> Result<ArgRef<'s>> {
     Ok(match e {
-        Expr::Column(c) => b.datum_ref(c, i)?,
+        Expr::Column(c) => b.column(c, i)?,
+        Expr::Computed { from, .. } => b.computed(*from)?,
         Expr::Literal(v) => ArgRef::Val(v),
         Expr::TimeBucket { width_ns, expr } => match eval_ref(expr, b, i)? {
             ArgRef::Missing => ArgRef::Missing,
@@ -1433,7 +1563,7 @@ pub(crate) fn eval_ref<'s>(e: &'s Expr, b: &'s Batch<'_>, i: usize) -> Result<Ar
     })
 }
 
-pub(crate) fn eval_truth(e: &Expr, b: &Batch<'_>, i: usize) -> Result<Truth> {
+pub(crate) fn eval_truth<B: Leaves>(e: &Expr, b: &B, i: usize) -> Result<Truth> {
     Ok(match e {
         Expr::Cmp(l, op, r) => {
             let ord = crate::args::compare(&eval_ref(l, b, i)?, &eval_ref(r, b, i)?);
@@ -1537,6 +1667,10 @@ pub(crate) enum AggState {
     Distinct(crate::distinct::DistinctSketch),
     /// `approx_quantile(x, q)`: `q` and the values' sketch (ADR-0056).
     Quantile(f64, crate::quantile::QuantileSketch),
+    /// `count(DISTINCT x)`: the values themselves (ADR-0064).
+    Values(crate::values::DistinctSet),
+    /// `approx_top_k(x, k)`: values with their counters (ADR-0065).
+    TopK(crate::topk::TopK),
 }
 
 impl AggState {
@@ -1546,6 +1680,8 @@ impl AggState {
         match self {
             AggState::Distinct(s) => s.heap_bytes(),
             AggState::Quantile(_, s) => s.heap_bytes(),
+            AggState::Values(s) => s.heap_bytes(),
+            AggState::TopK(s) => s.heap_bytes(),
             _ => 0,
         }
     }
@@ -1574,6 +1710,8 @@ impl AggState {
             AggFunc::Max => AggState::Max(None),
             AggFunc::ApproxCountDistinct => AggState::Distinct(Default::default()),
             AggFunc::ApproxQuantile(q) => AggState::Quantile(q.get(), Default::default()),
+            AggFunc::CountDistinct => AggState::Values(Default::default()),
+            AggFunc::ApproxTopK(k) => AggState::TopK(crate::topk::TopK::new(k)),
         }
     }
 
@@ -1644,6 +1782,9 @@ impl AggState {
                 };
                 return Ok(s.insert(x));
             }
+            AggState::Values(_) | AggState::TopK(_) => {
+                return Ok(self.hold(&a, &mut |_| Ok(()))?.0);
+            }
         }
         Ok(0)
     }
@@ -1663,8 +1804,9 @@ impl AggState {
         }
     }
 
-    /// Combine a partial state of the same function (parallel scans).
-    fn merge(&mut self, other: &AggState) -> Result<()> {
+    /// Combine a partial state of the same function (parallel scans). `room`
+    /// is asked before a state that holds values grows.
+    fn merge(&mut self, other: &AggState, room: &mut crate::values::Room<'_>) -> Result<()> {
         match (self, other) {
             (AggState::Count(a), AggState::Count(b)) => *a += b,
             (
@@ -1702,12 +1844,14 @@ impl AggState {
             }
             (AggState::Distinct(a), AggState::Distinct(b)) => a.merge(b),
             (AggState::Quantile(_, a), AggState::Quantile(_, b)) => a.merge(b),
+            (AggState::Values(a), AggState::Values(b)) => a.merge(b, room)?,
+            (AggState::TopK(a), AggState::TopK(b)) => a.merge(b, room)?,
             _ => return Err(Error::internal("merging different aggregate states")),
         }
         Ok(())
     }
 
-    fn finish(&self) -> Datum {
+    pub(crate) fn finish(&self) -> Datum {
         Some(match self {
             AggState::Count(n) => Value::Int(*n as i64),
             AggState::Sum { any: false, .. } => Value::Null,
@@ -1732,6 +1876,8 @@ impl AggState {
             AggState::Min(d) | AggState::Max(d) => return d.clone().or(Some(Value::Null)),
             AggState::Distinct(s) => Value::Int(i64::try_from(s.count()).unwrap_or(i64::MAX)),
             AggState::Quantile(q, s) => s.quantile(*q).map_or(Value::Null, Value::Float),
+            AggState::Values(s) => Value::Int(i64::try_from(s.count()).unwrap_or(i64::MAX)),
+            AggState::TopK(s) => s.finish(),
         })
     }
 }
@@ -1809,6 +1955,20 @@ impl GroupHint {
     }
 }
 
+/// See [`Ctx::memory_error`].
+fn memory_error(opts: &QueryOptions, e: Error) -> Error {
+    let msg = format!(
+        "{} (query limit {} bytes)",
+        e.to_string().trim_start_matches("resource_exhausted: "),
+        opts.max_memory_bytes
+    );
+    if e.is_retryable() {
+        Error::resource_exhausted(msg)
+    } else {
+        Error::limit_exceeded(msg)
+    }
+}
+
 struct Ctx<'a> {
     plan: &'a Plan,
     opts: &'a QueryOptions,
@@ -1853,9 +2013,13 @@ struct Ctx<'a> {
     group_hint: Option<GroupHint>,
     /// Scratch: the rows of a chunk and their groups.
     at: Vec<(u32, u32)>,
+    /// Scratch: the combined key codes of a chunk's rows.
+    codes: Vec<u32>,
     /// Per output, the attribute maps of the batch being processed when
     /// they can be moved into the result ([`Ctx::take_maps`]).
     maps: Vec<Option<Vec<BTreeMap<String, Value>>>>,
+    /// State that does not fit in memory goes to disk (`None`: it fails).
+    spill: Option<spill::Local>,
 }
 
 /// A global aggregate answerable from source metadata: every aggregate is
@@ -1899,6 +2063,32 @@ impl MetaPlan {
             filter: crate::plan::MetaFilter::of(plan.filter.as_ref())?,
             aggs,
         })
+    }
+
+    /// The rows of `src` that pass the filter, when its metadata alone gives
+    /// its contribution: all its times lie inside the filter's bounds
+    /// (`times` covers them), and with a severity filter its exact
+    /// per-severity counts are known. `min`/`max(event_time)` need every row
+    /// to match or none.
+    fn matched(&self, src: &dyn ScanSource, times: (i64, i64)) -> Option<u64> {
+        let rows = src.rows();
+        if rows == 0 {
+            return Some(0);
+        }
+        if !self.filter.covers_time(times) {
+            return None;
+        }
+        let Some(set) = &self.filter.severities else {
+            return Some(rows);
+        };
+        let counts = src.severity_counts()?;
+        let n = counts
+            .iter()
+            .filter(|(k, _)| set.contains(k))
+            .map(|(_, n)| n)
+            .sum();
+        let any = n == 0 || n == rows || self.aggs.iter().all(|a| *a == MetaAgg::Count);
+        any.then_some(n)
     }
 }
 
@@ -1980,6 +2170,7 @@ impl<'a> Ctx<'a> {
             vfilter,
             late: None,
             at: Vec::new(),
+            codes: Vec::new(),
             maps: Vec::new(),
             acct: Accountant::new(
                 Some(Arc::clone(&budget.tracker)),
@@ -1995,6 +2186,73 @@ impl<'a> Ctx<'a> {
             meta: None,
             pos_base: None,
             group_hint: None,
+            spill: None,
+        }
+    }
+}
+
+fn check_cancel(opts: &QueryOptions) -> Result<()> {
+    let set = |c: &Arc<AtomicBool>| c.load(AtomicOrdering::Relaxed);
+    if opts.cancel.as_ref().is_some_and(set) {
+        return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
+    }
+    Ok(())
+}
+
+fn check_deadline(opts: &QueryOptions, deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(Error::new(
+            ErrorKind::Timeout,
+            format!("query exceeded its {:?} time limit", opts.timeout),
+        ));
+    }
+    Ok(())
+}
+
+/// A state may not grow; whoever asked for the room knows what to do.
+fn no_room() -> Error {
+    Error::internal("no room for a value")
+}
+
+fn worker_failed() -> Error {
+    Error::new(ErrorKind::Cancelled, "another scan worker failed")
+}
+
+/// The group [`Ctx::group_index`] returned; `None` for a row that was put
+/// aside for the disk.
+fn held_group(g: usize) -> Result<Option<u32>> {
+    if g == spill::NOT_HELD {
+        return Ok(None);
+    }
+    let g = u32::try_from(g).map_err(|_| Error::internal("too many groups"))?;
+    Ok(Some(g))
+}
+
+/// Count the groups' results that are estimates, and the values held by
+/// `count(DISTINCT x)`: of all groups, also those `HAVING` drops.
+fn note_estimates(s: &mut QueryStats, plan: &Plan, groups: &crate::groups::GroupTable<AggState>) {
+    let states = || (0..groups.len()).flat_map(|g| groups.group(g).1);
+    let uses = |f: fn(&AggFunc) -> bool| plan.aggregates.iter().any(|(a, _)| f(a));
+    if uses(|f| *f == AggFunc::ApproxCountDistinct) {
+        s.distinct_estimated += states().filter(|s| s.is_estimate()).count() as u64;
+    }
+    if uses(|f| matches!(f, AggFunc::ApproxQuantile(_))) {
+        for st in states() {
+            if st.is_quantile_estimate() {
+                s.quantile_estimated += 1;
+            }
+            if matches!(st, AggState::Quantile(_, q) if q.collapsed()) {
+                s.quantile_folded += 1;
+            }
+        }
+    }
+    if uses(held::holds_values) {
+        for st in states() {
+            match st {
+                AggState::Values(v) => s.distinct_values_held += v.count(),
+                AggState::TopK(t) => s.top_k_estimated += u64::from(t.is_estimate()),
+                _ => {}
+            }
         }
     }
 }
@@ -2014,7 +2272,10 @@ impl Ctx<'_> {
         if n < PRESIZE_MIN_GROUPS {
             return;
         }
-        let cap = self.opts.max_memory_bytes / PRESIZE_MEMORY_SHARE;
+        let mut cap = self.opts.max_memory_bytes / PRESIZE_MEMORY_SHARE;
+        if let Some(s) = &self.spill {
+            cap = cap.min(s.presize_cap());
+        }
         let bytes = self.groups.reserve_bytes(n);
         if bytes > cap {
             n = (n as u128 * cap as u128 / bytes as u128) as usize;
@@ -2036,26 +2297,11 @@ impl Ctx<'_> {
     }
 
     fn check_budget(&mut self) -> Result<()> {
-        if self
-            .opts
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(AtomicOrdering::Relaxed))
-        {
-            return Err(Error::new(ErrorKind::Cancelled, "query cancelled"));
-        }
+        check_cancel(self.opts)?;
         if self.budget.stop.load(AtomicOrdering::Relaxed) {
-            return Err(Error::new(
-                ErrorKind::Cancelled,
-                "another scan worker failed",
-            ));
+            return Err(worker_failed());
         }
-        if Instant::now() >= self.deadline {
-            return Err(Error::new(
-                ErrorKind::Timeout,
-                format!("query exceeded its {:?} time limit", self.opts.timeout),
-            ));
-        }
+        check_deadline(self.opts, self.deadline)?;
         let b = &self.budget;
         let rows = b.rows.fetch_add(
             self.stats.rows_scanned - self.reported_rows,
@@ -2078,6 +2324,9 @@ impl Ctx<'_> {
     /// Reserve this worker's operator state plus the batch it holds on the
     /// query tracker (and so on every ancestor pool).
     fn reserve_batch(&mut self) -> Result<()> {
+        if self.spill.is_some() {
+            self.fit_batch()?;
+        }
         self.acct
             .set_usage(self.mem as u64 + self.batch_mem)
             .map_err(|e| self.memory_error(e))
@@ -2086,49 +2335,22 @@ impl Ctx<'_> {
     /// A reservation failure, with the query's own limit spelled out;
     /// retryable when the memory is held by others.
     fn memory_error(&self, e: Error) -> Error {
-        let msg = format!(
-            "{} (query limit {} bytes)",
-            e.to_string().trim_start_matches("resource_exhausted: "),
-            self.opts.max_memory_bytes
-        );
-        if e.is_retryable() {
-            Error::resource_exhausted(msg)
-        } else {
-            Error::limit_exceeded(msg)
-        }
+        memory_error(self.opts, e)
     }
 
-    /// Add `src`'s contribution from its metadata alone, when the plan
-    /// allows it and the filter provably covers the source: its time range
-    /// lies inside the filter's bounds, and with a severity filter its exact
-    /// per-severity counts are known. `min`/`max(event_time)` need every row
-    /// to match. Returns false when the source must be read.
+    /// Add `src`'s contribution from its metadata alone, when that gives it
+    /// ([`MetaPlan::matched`]). Returns false when the source must be read.
     fn answer_from_metadata(&mut self, src: &dyn ScanSource) -> Result<bool> {
         let Some(m) = &self.meta else {
             return Ok(false);
         };
-        let rows = src.rows();
-        if rows == 0 {
+        if src.rows() == 0 {
             return Ok(true);
         }
         let range = src.event_time_range();
-        if !m.filter.covers_time(range) {
+        let Some(n) = m.matched(src, range) else {
             return Ok(false);
-        }
-        let n = match &m.filter.severities {
-            None => rows,
-            Some(set) => match src.severity_counts() {
-                Some(c) => c
-                    .iter()
-                    .filter(|(k, _)| set.contains(k))
-                    .map(|(_, n)| n)
-                    .sum(),
-                None => return Ok(false),
-            },
         };
-        if n > 0 && n < rows && m.aggs.iter().any(|a| *a != MetaAgg::Count) {
-            return Ok(false); // min/max over a subset: unknown
-        }
         let aggs = m.aggs.clone();
         self.stats.sources_from_metadata += 1;
         self.stats.rows_matched += n;
@@ -2426,8 +2648,9 @@ impl Ctx<'_> {
     }
 
     /// Whether row `i` of `b` sorts strictly after the top-k `bound`, by
-    /// [`cmp_position`]'s order with the row's keys read in place. Every key
-    /// is evaluated, as when they were collected, so a key that fails to
+    /// [`cmp_position`]'s order with the row's keys read in place (`srcs`:
+    /// where the key columns are in `b`, if resolved). Every key is
+    /// evaluated, as when they were collected, so a key that fails to
     /// evaluate fails the query whichever key decides the order.
     fn after_bound(
         &self,
@@ -2435,17 +2658,14 @@ impl Ctx<'_> {
         i: usize,
         id: (u64, u32),
         bound: &(Vec<Datum>, (u64, u32)),
+        srcs: &[Option<crate::args::ArgSrc<'_>>],
     ) -> Result<bool> {
         let mut ord = std::cmp::Ordering::Equal;
         for (j, (s, desc)) in self.plan.order.iter().enumerate() {
-            let e = match s {
-                SortSource::Hidden(e) => e,
-                SortSource::Output(k) => match &self.plan.outputs[*k] {
-                    OutputSource::Row(e) => e,
-                    _ => return Err(Error::internal("non-row output in row query")),
-                },
+            let key = match srcs.get(j) {
+                Some(Some(src)) if src.in_place() => src.get(b, i)?,
+                _ => eval_ref(sort_expr(self.plan, s)?, b, i)?,
             };
-            let key = eval_ref(e, b, i)?;
             if ord.is_eq() {
                 let bk = bound
                     .0
@@ -2544,12 +2764,7 @@ impl Ctx<'_> {
         };
         if let (None, Some(t)) = (&self.page, &truth) {
             // Common case: vectorized filter, no page bound.
-            sel.extend(
-                t.iter()
-                    .enumerate()
-                    .filter(|(_, v)| **v == Some(true))
-                    .map(|(j, _)| (start + j) as u32),
-            );
+            crate::kernels::push_true(t, start, sel);
             return Ok(());
         }
         for i in start..end {
@@ -2587,9 +2802,19 @@ impl Ctx<'_> {
     /// batch, are hashed and probed.
     #[inline]
     fn group_index(&mut self, b: &Batch<'_>, i: usize, key_srcs: &[KeySrc<'_>]) -> Result<usize> {
+        if let [src] = key_srcs {
+            // A key that is there in its encoded form is looked up as it is.
+            if let Some(g) = src.encoded(i).and_then(|k| self.groups.find_single(k)) {
+                return Ok(g);
+            }
+        }
         // Per key a u32 length then its group_key_bytes.
         let mut enc = Encoder::from_vec(std::mem::take(&mut self.key_buf));
         for src in key_srcs {
+            if let Some(k) = src.encoded(i) {
+                enc.put_bytes_u32(k);
+                continue;
+            }
             let at = enc.len();
             enc.put_u32(0);
             src.encode(b, i, &mut enc)?;
@@ -2602,32 +2827,40 @@ impl Ctx<'_> {
         let h = self.groups.hash(&kb);
         let idx = match self.groups.find(h, &kb) {
             Some(g) => g,
-            None => {
-                // New group: only its key bytes are stored; key values are
-                // decoded from them once, at output. Growth of the table or
-                // its arrays is reserved before it is allocated
-                // (STRATA-SYS-09-002); then the actual heap change is
-                // charged, plus the states' own heap (estimated).
-                let grow = self.groups.growth_bytes(kb.len());
-                let states = self.plan.aggregates.iter().map(|(f, _)| AggState::new(*f));
-                self.mem += STATE_HEAP_BYTES * self.plan.aggregates.len();
-                if grow > 0 {
-                    self.acct
-                        .set_usage(self.mem as u64 + grow as u64 + self.batch_mem)
-                        .map_err(|e| self.memory_error(e))?;
-                    let before = self.groups.heap_bytes();
-                    let g = self.groups.insert(h, &kb, states);
-                    self.mem += self.groups.heap_bytes().saturating_sub(before);
-                    g
-                } else {
-                    // Fits what is allocated: the heap does not change.
-                    self.groups.insert(h, &kb, states)
-                }
-            }
+            None => self.new_group(i, h, &kb)?,
         };
         kb.clear();
         self.key_buf = kb;
         Ok(idx)
+    }
+
+    /// Add the group of row `i`, whose key bytes are `kb`, or put the row aside
+    /// for the disk ([`spill::NOT_HELD`]).
+    ///
+    /// Only the key bytes are stored; key values are decoded from them once, at
+    /// output. Growth of the table or its arrays is reserved before it is
+    /// allocated (STRATA-SYS-09-002); then the actual heap change is charged,
+    /// plus the states' own heap (estimated).
+    #[inline]
+    fn new_group(&mut self, i: usize, h: u64, kb: &[u8]) -> Result<usize> {
+        let grow = self.groups.growth_bytes(kb.len());
+        if self.spill.is_some() && !self.admits_group(grow)? {
+            self.hold_row(i, h, kb);
+            return Ok(spill::NOT_HELD);
+        }
+        let states = self.plan.aggregates.iter().map(|(f, _)| AggState::new(*f));
+        self.mem += STATE_HEAP_BYTES * self.plan.aggregates.len();
+        if grow == 0 {
+            // Fits what is allocated: the heap does not change.
+            return Ok(self.groups.insert(h, kb, states));
+        }
+        self.acct
+            .set_usage(self.mem as u64 + grow as u64 + self.batch_mem)
+            .map_err(|e| self.memory_error(e))?;
+        let before = self.groups.heap_bytes();
+        let g = self.groups.insert(h, kb, states);
+        self.mem += self.groups.heap_bytes().saturating_sub(before);
+        Ok(g)
     }
 
     /// Process the rows of `b`: those in `kept` (already filtered, counted as
@@ -2689,15 +2922,26 @@ impl Ctx<'_> {
                     .iter()
                     .map(|(f, a)| match (f, a) {
                         (AggFunc::ApproxCountDistinct, Some(a)) => b.arg_source(a, true).map(Some),
+                        (AggFunc::CountDistinct | AggFunc::ApproxTopK(_), Some(a)) => {
+                            b.arg_source(a, false).map(|s| Some(s.with_code_cache()))
+                        }
                         (_, Some(a)) => b.arg_source(a, false).map(Some),
                         (_, None) => Ok(None),
                     })
                     .collect::<Result<_>>()?
+            } else if self.uses_bound() && self.opts.enable_arg_refs {
+                // The sort keys, compared with the bound for every row.
+                plan.order
+                    .iter()
+                    .map(|(s, _)| b.arg_source(sort_expr(plan, s)?, false).map(Some))
+                    .collect::<Result<_>>()?
             } else {
                 Vec::new()
             };
-        self.stats.args_in_place +=
-            arg_srcs.iter().flatten().filter(|a| a.in_place()).count() as u64;
+        if plan.aggregate {
+            self.stats.args_in_place +=
+                arg_srcs.iter().flatten().filter(|a| a.in_place()).count() as u64;
+        }
         // The hash caches live for this batch: charged while it runs.
         let arg_bytes: usize = arg_srcs.iter().flatten().map(|a| a.heap_bytes()).sum();
         self.mem += arg_bytes;
@@ -2738,6 +2982,9 @@ impl Ctx<'_> {
         let count_only = self.count_only();
         if let Some(kept) = kept {
             for rows in kept.chunks(crate::vector::CHUNK) {
+                if self.spill.is_some() {
+                    self.make_room(dense_group, dense_count)?;
+                }
                 self.check_budget()?;
                 self.refresh_bound();
                 self.emit_ready()?;
@@ -2761,6 +3008,9 @@ impl Ctx<'_> {
         let mut start = 0usize;
         while start < b.len {
             let end = (start + crate::vector::CHUNK).min(b.len);
+            if self.spill.is_some() {
+                self.make_room(dense_group, dense_count)?;
+            }
             self.check_budget()?;
             self.refresh_bound();
             self.emit_ready()?;
@@ -2841,46 +3091,38 @@ impl Ctx<'_> {
     ) -> Result<()> {
         let mut at = std::mem::take(&mut self.at);
         at.clear();
-        for i in rows {
-            self.stats.rows_matched += 1;
-            let mut dense_at = None;
-            if let Some(doms) = domains {
-                let mut c = 0usize;
-                let mut inside = true;
-                for (k, d) in key_srcs.iter().zip(doms) {
-                    let code = k.code(i);
-                    if code >= *d {
-                        inside = false; // let the regular path report it
-                        break;
-                    }
-                    c = c * d + code;
-                }
-                if inside {
-                    dense_at = Some(c);
-                }
-            }
-            let g = match (dense_at, at.last()) {
-                (Some(c), _) if dense_group[c] != u32::MAX => dense_group[c],
-                // Without keys every row is in the one group.
-                (None, Some((_, g))) if key_srcs.is_empty() => *g,
-                _ => {
-                    let g = u32::try_from(self.group_index(b, i, key_srcs)?)
-                        .map_err(|_| Error::internal("too many groups"))?;
-                    if let Some(c) = dense_at {
-                        dense_group[c] = g;
-                    }
-                    g
-                }
-            };
-            match dense_at {
-                Some(c) if !dense_count.is_empty() => dense_count[c] += 1,
-                _ => at.push((i as u32, g)),
+        let mut codes = std::mem::take(&mut self.codes);
+        if domains.is_some_and(|d| coded::combine(key_srcs, d, &rows, &mut codes)) {
+            self.group_codes(
+                b,
+                key_srcs,
+                &rows,
+                &codes,
+                dense_group,
+                dense_count,
+                &mut at,
+            )?;
+        } else {
+            for i in rows {
+                self.stats.rows_matched += 1;
+                let g = match at.last() {
+                    // Without keys every row is in the one group.
+                    Some((_, g)) if key_srcs.is_empty() => *g,
+                    _ => match held_group(self.group_index(b, i, key_srcs)?)? {
+                        Some(g) => g,
+                        None => continue,
+                    },
+                };
+                at.push((i as u32, g));
             }
         }
+        self.codes = codes;
         // The first error in row order is the query's: once an aggregate
         // failed, the others are folded only up to that row.
         let mut rows = &at[..];
         let mut failed = None;
+        // Set when a state has no room for a value and may go to disk instead.
+        let (spills, mut full) = (self.spill.is_some(), false);
         for (j, (f, arg)) in self.plan.aggregates.iter().enumerate() {
             use crate::args::ArgSrc;
             let src = arg_srcs.get_mut(j).and_then(Option::as_mut);
@@ -2894,32 +3136,46 @@ impl Ctx<'_> {
                     st.update_count(1);
                     Ok(0)
                 }),
-                (AggFunc::Count, Some(src), _) => fold.each(|st, i| {
-                    if src.present(b, i)? {
-                        st.update_count(1);
-                    }
-                    Ok(0)
-                }),
-                (AggFunc::ApproxCountDistinct, Some(src), _) => {
-                    fold.each(|st, i| Ok(src.hash(b, i)?.map_or(0, |h| st.insert_hash(h))))
+                (AggFunc::Count, Some(src), _) => fold.count(b, src),
+                (AggFunc::ApproxCountDistinct, Some(src), _) => fold.distinct(b, src),
+                (AggFunc::CountDistinct | AggFunc::ApproxTopK(_), src, Some(a)) => {
+                    let used = self.mem as u64 + self.batch_mem;
+                    let (acct, opts) = (&mut self.acct, self.opts);
+                    fold.hold(b, src, a, &mut |n| {
+                        let usage = used + n as u64;
+                        if spills {
+                            full = !acct.try_set_usage(usage);
+                            return if full { Err(no_room()) } else { Ok(()) };
+                        }
+                        acct.set_usage(usage).map_err(|e| memory_error(opts, e))
+                    })
                 }
                 // Borrowed; cloned only into a new min/max.
-                (_, Some(ArgSrc::Values(v)), _) => fold.each(|st, i| {
-                    v[i].as_ref()
-                        .map_or(Ok(0), |v| st.update_ref(ArgRef::Val(v)))
-                }),
+                (_, Some(ArgSrc::Values(v)), _) => fold.values(|i| v[i].as_ref()),
+                (_, Some(ArgSrc::Map(m, k)), _) => {
+                    fold.values(|i| crate::kernels::attribute(&m[i], k))
+                }
+                (AggFunc::Min | AggFunc::Max, Some(src), _) => fold.extreme(b, src),
                 (_, Some(src), _) => fold.each(|st, i| st.update_ref(src.get(b, i)?)),
                 (_, None, Some(a)) => fold.each(|st, i| st.update(false, eval_expr(a, b, i)?)),
                 (_, None, None) => fold.each(|st, _| st.update(true, None)),
             };
             self.mem += grown;
             if let Some((n, e)) = err {
+                if full {
+                    self.put_aside(rows, n, j)?;
+                    dense_group.fill(u32::MAX);
+                    break;
+                }
+                failed = Some((rows[n].0, e));
                 rows = &rows[..n];
-                failed = Some(e);
             }
         }
         self.at = at;
-        failed.map_or(Ok(()), Err)
+        if self.spill.is_some() {
+            return self.spill_rows(b, arg_srcs, failed);
+        }
+        failed.map_or(Ok(()), |(_, e)| Err(e))
     }
 
     /// Fold `rows` into the query's groups or result rows. Returns the row
@@ -2964,7 +3220,7 @@ impl Ctx<'_> {
                 // ties, so its outputs are never built. The keys
                 // are read in place (ADR-0054): most rows lose to
                 // the bound and are never copied.
-                if self.after_bound(b, i, id, bound)? {
+                if self.after_bound(b, i, id, bound, arg_srcs)? {
                     self.stats.topk_rows_skipped += 1;
                     continue;
                 }
@@ -3023,8 +3279,9 @@ impl Fold<'_> {
         mut f: impl FnMut(&mut AggState, usize) -> Result<usize>,
     ) -> (usize, Option<(usize, Error)>) {
         let mut grown = 0;
+        let (states, n_aggs) = self.groups.all_states_mut();
         for (n, (i, g)) in self.rows.iter().enumerate() {
-            let st = &mut self.groups.states_mut(*g as usize)[self.j];
+            let st = &mut states[*g as usize * n_aggs + self.j];
             match f(st, *i as usize) {
                 Ok(x) => grown += x,
                 Err(e) => return (grown, Some((n, e))),
@@ -3127,6 +3384,16 @@ enum Selected<'a> {
     Rows(std::slice::Iter<'a, u32>),
 }
 
+impl Selected<'_> {
+    /// The `n`-th of the rows. Panics if there are no more than `n`.
+    fn row(&self, n: usize) -> usize {
+        match self {
+            Selected::Dense(r) => r.start + n,
+            Selected::Rows(it) => it.as_slice()[n] as usize,
+        }
+    }
+}
+
 impl Iterator for Selected<'_> {
     type Item = usize;
 
@@ -3206,6 +3473,8 @@ struct ScanShared {
     positions: Option<Vec<u64>>,
     /// The query's partial cache key, when its partials can be cached.
     partial_key: Option<PartialKey>,
+    /// With the place of the first of `segs` in scan order.
+    spill: Option<(Arc<spill::Spill>, u64)>,
     /// Next segment index to claim.
     next: std::sync::atomic::AtomicUsize,
     /// Workers that claimed at least one segment.
@@ -3315,6 +3584,9 @@ impl ScanShared {
         p.pos_base = self.positions.as_ref().and_then(|v| v.get(i).copied());
         p.groups =
             crate::groups::GroupTable::with_hasher(self.plan.aggregates.len(), self.hasher.clone());
+        if let Some((s, first)) = &self.spill {
+            p.join_spill(s, first + i as u64);
+        }
         if let Some(h) = self.group_hint {
             p.presize_groups(h.for_rows(seg.rows()));
         }
@@ -3341,11 +3613,12 @@ impl ScanShared {
         // what it uses (1 MiB of slack per parked partial would exhaust the
         // query limit over ~256 segments).
         p.batch_mem = 0;
+        let spilled = p.finish_partial()?;
         p.acct.trim(p.mem as u64);
         let empty = crate::groups::GroupTable::new(0);
-        if let Some((cache, key, time, uid)) = cacheable {
+        if let Some((cache, key, time, uid)) = cacheable.filter(|_| !spilled) {
             // Partials answered from metadata are cheaper than a cache hit.
-            if p.stats.sources_from_metadata == 0 {
+            if p.stats.sources_from_metadata == 0 && cache.accepts(&key.canon, &p.groups) {
                 if let Some(frozen) = p.groups.freeze() {
                     cache.put(&key.canon, time, uid, frozen, p.stats.rows_scanned);
                 }
@@ -3468,7 +3741,7 @@ fn scan_ordered(
     };
     let k = ctx.keep.unwrap_or(usize::MAX);
     let mut chunks = Vec::new();
-    for chunk in snapshot.memory_chunks(4096) {
+    for chunk in snapshot.memory_chunks(MEMORY_WINDOW_ROWS) {
         if !chunk.owned_by(tenant) {
             return Err(Error::internal("snapshot contains another tenant's row"));
         }
@@ -3651,6 +3924,7 @@ fn scan_parallel(
 ) -> Result<()> {
     let n = segs.len();
     let shared = Arc::new(ScanShared {
+        spill: ctx.begin_scan()?,
         partial_key: PartialKey::of(ctx.plan, ctx.opts, ctx.page.is_some(), tenant),
         positions: positions.map(<[u64]>::to_vec),
         plan: ctx.plan.clone(),
@@ -3758,8 +4032,8 @@ fn scan_parallel(
         ctx.sort_keep();
         runs.push(std::mem::take(&mut ctx.rows));
     }
-    for p in results.into_iter().flatten() {
-        let p = p?;
+    for (i, p) in results.into_iter().flatten().enumerate() {
+        let mut p = p?;
         let s = &mut ctx.stats;
         s.segments_scanned += p.stats.segments_scanned;
         s.sources_from_metadata += p.stats.sources_from_metadata;
@@ -3779,6 +4053,9 @@ fn scan_parallel(
         s.shredded_reads += p.stats.shredded_reads;
         s.cpu += p.stats.cpu;
         s.peak_memory_bytes = s.peak_memory_bytes.max(p.stats.peak_memory_bytes);
+        if ctx.spill_partial(i, &mut p)? {
+            continue;
+        }
         ctx.mem += p.mem;
         ctx.acct.absorb(p.acct);
         if merge {
@@ -3791,12 +4068,28 @@ fn scan_parallel(
         }
         // Partial groups in their first-seen order → global first-seen order.
         // A merged distinct sketch can outgrow both inputs (two exact lists
-        // becoming a HyperLogLog): account the growth.
-        let mut grown = 0usize;
+        // becoming a HyperLogLog): account the growth. The heap of a state
+        // merged into another one is gone.
+        let (mut grown, mut freed) = (0usize, 0usize);
+        // A query that spills has reserved all this already.
+        let ready = ctx.spill.is_some();
+        let (used, opts, acct) = (ctx.mem, ctx.opts, &mut ctx.acct);
+        if p.cached.is_some() && !ready {
+            // No worker reserved what is about to be copied out of the cache.
+            acct.set_usage(used as u64)
+                .map_err(|e| memory_error(opts, e))?;
+        }
         let mut merge_state = |a: &mut AggState, b: &AggState| -> Result<()> {
             let before = a.heap_bytes();
-            a.merge(b)?;
+            a.merge(b, &mut |n| {
+                if ready {
+                    return Ok(());
+                }
+                acct.set_usage((used + grown + n).saturating_sub(freed) as u64)
+                    .map_err(|e| memory_error(opts, e))
+            })?;
             grown += a.heap_bytes().saturating_sub(before);
+            freed += b.heap_bytes();
             Ok(())
         };
         match &p.cached {
@@ -3805,8 +4098,10 @@ fn scan_parallel(
                 .groups
                 .merge_into(&mut ctx.groups, |a, b| merge_state(a, &b))?,
         }
-        ctx.mem += grown;
+        ctx.mem = (ctx.mem + grown).saturating_sub(freed);
+        ctx.merged_partial(i)?;
     }
+    ctx.segments_done(n)?;
     if merge && !runs.is_empty() {
         // Row queries only (aggregates hold groups, not rows).
         ctx.stats.sort_runs_merged += runs.len() as u64;
@@ -3837,6 +4132,24 @@ fn run(
     opts: &QueryOptions,
     page: Option<PageCtx>,
 ) -> Result<RunResult> {
+    let spill = std::cell::OnceCell::new();
+    let r = run_with(snapshot, plan, opts, page, &spill);
+    let Some(spill) = spill.get() else {
+        return r;
+    };
+    let r = r.map_err(|e| spill.earlier_error(plan, opts, e));
+    spill.clear();
+    r
+}
+
+/// [`run`]; `spilling` is set when the query may continue on disk.
+fn run_with(
+    snapshot: &Snapshot,
+    plan: &Plan,
+    opts: &QueryOptions,
+    page: Option<PageCtx>,
+    spilling: &std::cell::OnceCell<Arc<spill::Spill>>,
+) -> Result<RunResult> {
     let started = Instant::now();
     let keep = match &page {
         Some(p) => Some(p.k),
@@ -3858,6 +4171,11 @@ fn run(
     ctx.late = late;
     ctx.stats.table = plan.table.name();
     ctx.meta = MetaPlan::of(plan, opts, ctx.page.is_some());
+    // The rows of a built system table count against the query's memory.
+    let built = snapshot.built_bytes();
+    let _built = (built > 0)
+        .then(|| Reservation::new(&ctx.budget.tracker, built, opts.memory_wait))
+        .transpose()?;
     let tenant = snapshot.tenant();
     let sources = snapshot.sources();
     let mut to_scan = Vec::new();
@@ -3896,25 +4214,32 @@ fn run(
         }
     }
     // Segments the metadata answers are never read (STRATA-SYS-09-006/007).
+    let mut answered_rows = 0;
     if ctx.meta.is_some() {
         let mut rest = Vec::with_capacity(to_scan.len());
         for seg in to_scan {
-            if !ctx.answer_from_metadata(&**seg)? {
+            if ctx.answer_from_metadata(&**seg)? {
+                answered_rows += seg.rows();
+            } else {
                 rest.push(seg);
             }
         }
         to_scan = rest;
     }
-    if opts.enable_estimates {
+    // A built table has no statistics to estimate from.
+    if opts.enable_estimates && !plan.table.is_built() {
         let t = Instant::now();
         let chunks: Vec<_> = snapshot
-            .memory_chunks(4096)
+            .memory_chunks(MEMORY_WINDOW_ROWS)
             .filter(|c| !(opts.enable_pruning && c.prune(&plan.pruning).is_some()))
             .collect();
         let srcs: Vec<&dyn ScanSource> = to_scan.iter().map(|s| &***s).collect();
         let mem: Vec<&dyn ScanSource> = chunks.iter().map(|c| c as &dyn ScanSource).collect();
         let est = crate::estimate::estimate(plan, &srcs, &mem);
-        ctx.stats.est_rows_matched = Some(est.rows_matched.round() as u64);
+        // The matching rows of the segments answered above are counted, not
+        // estimated.
+        ctx.stats.est_rows_matched =
+            Some((est.rows_matched.round() as u64).saturating_add(ctx.stats.rows_matched));
         ctx.stats.est_groups = est.groups.map(|g| g.round() as u64);
         if let Some(g) = est.groups {
             ctx.group_hint = Some(GroupHint {
@@ -3923,7 +4248,12 @@ fn run(
                 scanned: est.rows_scanned as f64,
             });
         }
-        ctx.stats.est_coverage = est.coverage;
+        let (scan, known) = (est.rows_scanned as f64, answered_rows as f64);
+        ctx.stats.est_coverage = if known > 0.0 {
+            (est.coverage * scan + known) / (scan + known)
+        } else {
+            est.coverage
+        };
         if opts.enable_filter_priors {
             if let Some(f) = ctx.vfilter.as_mut() {
                 f.set_priors(&est.conjuncts);
@@ -3935,6 +4265,7 @@ fn run(
         ctx.stats.estimate_time = t.elapsed();
     }
     if plan.explain == ExplainMode::Plan {
+        ctx.stats.not_run = true;
         ctx.stats.elapsed = started.elapsed();
         let late = ctx.late.as_ref();
         let text = explain_text(plan, snapshot, &ctx.stats, late, to_scan.len(), false);
@@ -3963,16 +4294,25 @@ fn run(
     // classes yield to it at their morsel boundaries (spec VIII.11.1).
     let _executing = pool.enter(query_class(opts));
     let idle = pool.free_slots().saturating_sub(pool.workers());
-    let (workers, est_ms) = scan_dop(plan, &to_scan, opts, idle);
+    let (dop, est_ms) = scan_dop(plan, &to_scan, opts, idle);
     ctx.stats.est_cpu_ms = est_ms;
+    let workers = ctx.enable_spill(&to_scan, &needed, dop);
+    if let Some(s) = ctx.spill_shared() {
+        let _ = spilling.set(s);
+    }
     let ordered = opts.enable_ordered_scan
         && !plan.aggregate
         && ctx.page.is_none()
         && ctx.keep.is_some()
         && first_sort_field(plan).is_some();
+    // As without spilling, which may take workers away but never changes how
+    // partial results are cut.
+    let parallel = dop > 1 || opts.partial_cache.is_some();
     if ordered {
         scan_ordered(&mut ctx, snapshot, &to_scan, &needed, tenant, workers, pool)?;
-    } else if (workers > 1 && (plan.aggregate || ctx.sorted()))
+    } else if held::in_waves(plan, parallel) && !to_scan.is_empty() {
+        held::scan_waves(&mut ctx, &to_scan, &needed, tenant, workers, pool)?;
+    } else if (dop > 1 && (plan.aggregate || ctx.sorted()))
         || (plan.aggregate && opts.partial_cache.is_some() && !to_scan.is_empty())
     {
         scan_parallel(&mut ctx, &to_scan, &needed, tenant, workers, pool, None)?;
@@ -4002,7 +4342,10 @@ fn run(
             }
         }
     }
-    for chunk in snapshot.memory_chunks(4096).filter(|_| !ordered) {
+    for chunk in snapshot
+        .memory_chunks(MEMORY_WINDOW_ROWS)
+        .filter(|_| !ordered)
+    {
         if ctx.limit_reached() {
             ctx.stats.early_stop = true;
             break;
@@ -4022,7 +4365,8 @@ fn run(
     ctx.check_budget()?;
     ctx.stats.filter_reorders += ctx.filter_reorders();
 
-    if plan.aggregate {
+    let spilled = ctx.finish_spilled()?;
+    if plan.aggregate && !spilled {
         if ctx.groups.is_empty() && plan.group_by.is_empty() {
             let states = plan.aggregates.iter().map(|(f, _)| AggState::new(*f));
             let h = ctx.groups.hash(&[]);
@@ -4042,30 +4386,7 @@ fn run(
             dense_batches: ctx.stats.dense_group_batches,
         });
         let groups = std::mem::replace(&mut ctx.groups, crate::groups::GroupTable::new(0));
-        if plan
-            .aggregates
-            .iter()
-            .any(|(f, _)| *f == AggFunc::ApproxCountDistinct)
-        {
-            ctx.stats.distinct_estimated = (0..groups.len())
-                .flat_map(|g| groups.group(g).1)
-                .filter(|s| s.is_estimate())
-                .count() as u64;
-        }
-        if plan
-            .aggregates
-            .iter()
-            .any(|(f, _)| matches!(f, AggFunc::ApproxQuantile(_)))
-        {
-            for st in (0..groups.len()).flat_map(|g| groups.group(g).1) {
-                if st.is_quantile_estimate() {
-                    ctx.stats.quantile_estimated += 1;
-                }
-                if matches!(st, AggState::Quantile(_, s) if s.collapsed()) {
-                    ctx.stats.quantile_folded += 1;
-                }
-            }
-        }
+        note_estimates(&mut ctx.stats, plan, &groups);
         let sort_keys = |out: &[Datum]| -> Vec<Datum> {
             plan.order
                 .iter()
@@ -4087,6 +4408,20 @@ fn run(
                 })
                 .collect()
         };
+        // HAVING: only these groups take part in the sort and the LIMIT.
+        let kept = match &plan.having {
+            Some(h) => {
+                let lists = held::having_bytes(plan, &groups);
+                ctx.mem = ctx.mem.saturating_add(lists);
+                let check = || ctx.check_budget();
+                let kept = having::kept(h, &groups, plan.group_by.len(), check)?;
+                ctx.mem -= lists;
+                Some(kept)
+            }
+            None => None,
+        };
+        let n_groups = kept.as_ref().map_or(groups.len(), Vec::len);
+        let nth = |n: usize| kept.as_ref().map_or(n, |k| k[n]);
         // Top-k by aggregate values only (e.g. `ORDER BY count(*) DESC LIMIT
         // 10`): rank groups on their states, then decode keys and build rows
         // only for the k selected — not for every group.
@@ -4094,13 +4429,27 @@ fn run(
             SortSource::Output(j) => !matches!(plan.outputs[*j], OutputSource::Group(_)),
             SortSource::Hidden(_) => true,
         });
-        let selected: Vec<usize> = match ctx.keep {
-            Some(k) if ctx.sorted() && by_aggs_only && k < groups.len() => {
+        let counts = match plan.order.as_slice() {
+            [(SortSource::Output(j), desc)] if ctx.keep.is_some() => match plan.outputs.get(*j) {
+                Some(OutputSource::Agg(i)) => {
+                    group_counts(&groups, (0..n_groups).map(nth), *i).map(|c| (c, *desc))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let selected: Vec<usize> = match (ctx.keep, counts) {
+            (Some(k), Some((counts, desc))) if k < n_groups => {
+                let first = crate::sort::first_k(&counts, desc, k);
+                first.into_iter().map(nth).collect()
+            }
+            (Some(k), _) if ctx.sorted() && by_aggs_only && k < n_groups => {
+                held::reserve_lists(&mut ctx, &groups, (0..n_groups).map(nth), false)?;
                 // The groups' sort keys side by side: no row is built to
                 // rank one.
                 let width = plan.order.len();
-                let mut keys: Vec<Datum> = Vec::with_capacity(groups.len() * width);
-                for g in 0..groups.len() {
+                let mut keys: Vec<Datum> = Vec::with_capacity(n_groups * width);
+                for g in (0..n_groups).map(nth) {
                     let states = groups.group(g).1;
                     keys.extend(plan.order.iter().map(|(s, _)| match s {
                         SortSource::Output(j) => match &plan.outputs[*j] {
@@ -4111,14 +4460,15 @@ fn run(
                     }));
                 }
                 let of = |g: u32| (&keys[g as usize * width..][..width], (0, 0));
-                top_k((0..groups.len() as u32).collect(), k, |a, b| {
+                top_k((0..n_groups as u32).collect(), k, |a, b| {
                     cmp_position(&plan.order, of(*a), of(*b))
                 })
-                .map(|g| g as usize)
+                .map(|n| nth(n as usize))
                 .collect()
             }
-            _ => (0..groups.len()).collect(),
+            _ => (0..n_groups).map(nth).collect(),
         };
+        held::reserve_lists(&mut ctx, &groups, selected.iter().copied(), true)?;
         for g in selected {
             let keys = crate::groups::decode_keys(groups.group(g).0, plan.group_by.len())?;
             let out = output(g, &keys);
@@ -4130,7 +4480,7 @@ fn run(
             });
         }
     }
-    if ctx.sorted() {
+    if ctx.sorted() && !spilled {
         ctx.sort_keep();
     }
     if let Some(k) = ctx.keep {
@@ -4207,6 +4557,9 @@ fn explain_text(
             if plan.limit.is_some() { " (top-k)" } else { "" }
         );
     }
+    if let Some(h) = &plan.having {
+        let _ = writeln!(t, "Having: {h}");
+    }
     if plan.aggregate {
         let g: Vec<String> = plan.group_by.iter().map(ToString::to_string).collect();
         let a: Vec<String> = plan
@@ -4231,11 +4584,16 @@ fn explain_text(
     if let Some(f) = &plan.filter {
         let _ = writeln!(t, "Filter: {f}");
     }
-    let cols: Vec<&str> = plan.columns.iter().map(|c| c.name()).collect();
-    let _ = writeln!(t, "Scan: logs (tenant scoped by authentication)");
+    let cols: Vec<&str> = if plan.table.is_built() {
+        plan.attr_keys.iter().map(String::as_str).collect()
+    } else {
+        plan.columns.iter().map(|c| c.name()).collect()
+    };
+    let table = plan.table.name();
+    let _ = writeln!(t, "Scan: {table} (tenant scoped by authentication)");
     let _ = writeln!(t, "  columns read: [{}]", cols.join(", "));
     if let Some(l) = late {
-        let _ = writeln!(t, "  read in stages: {}", l.describe());
+        let _ = writeln!(t, "  read in stages: {}", l.describe(plan.table.is_built()));
     }
     let p = &plan.pruning;
     let _ = writeln!(
@@ -4340,6 +4698,7 @@ fn explain_text(
         }
         t.push('\n');
     }
+    held::explain(plan, s, analyzed, &mut t);
     if let Some(m) = s.est_rows_matched {
         let groups = s
             .est_groups
@@ -4402,6 +4761,9 @@ fn explain_text(
                 s.sort_runs_merged, s.topk_rows_skipped, s.sources_skipped_by_bound
             );
         }
+        if let Some(line) = spill::describe(s) {
+            let _ = writeln!(t, "{line}");
+        }
         if s.filter_reorders > 0 {
             let _ = writeln!(
                 t,
@@ -4412,8 +4774,8 @@ fn explain_text(
         if let Some(h) = &s.group_table {
             let _ = writeln!(
                 t,
-                "Hash table: {}, {} group(s), capacity {}, {} resize(s), ~{} B, {} dense batch(es), 0 spilled partitions",
-                h.variant, h.groups, h.capacity, h.resizes, h.bytes, h.dense_batches
+                "Hash table: {}, {} group(s), capacity {}, {} resize(s), ~{} B, {} dense batch(es), {} spilled partitions",
+                h.variant, h.groups, h.capacity, h.resizes, h.bytes, h.dense_batches, s.spill_partitions
             );
             if s.groups_presized > 0 {
                 // ADR-0055: compare with the groups found above.
@@ -4977,8 +5339,8 @@ mod eval_ref_tests {
             ColumnRef::ResourceAttributes => {
                 Some(Value::Map(maps(ColumnId::ResourceAttributes)?.clone()))
             }
-            ColumnRef::Attr(k) | ColumnRef::Resource(k) => {
-                let (scope, id) = if matches!(c, ColumnRef::Attr(_)) {
+            ColumnRef::Attr(k) | ColumnRef::Resource(k) | ColumnRef::Field(k, _) => {
+                let (scope, id) = if !matches!(c, ColumnRef::Resource(_)) {
                     (Scope::Attributes, ColumnId::Attributes)
                 } else {
                     (Scope::Resource, ColumnId::ResourceAttributes)
@@ -5458,8 +5820,8 @@ mod bucket_tests {
                 let mut enc = Encoder::new();
                 src.encode(&b, i, &mut enc).unwrap();
                 let want = eval::group_key_bytes(&eval_expr(&e, &b, i).unwrap());
-                prop_assert_eq!(enc.into_inner(), want);
-                prop_assert!(src.code(i) < src.domain().unwrap());
+                prop_assert_eq!(enc.into_inner(), want.clone());
+                prop_assert_eq!(src.encoded(i), Some(want.as_slice()));
             }
         }
     }

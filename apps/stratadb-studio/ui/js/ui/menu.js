@@ -67,14 +67,14 @@ function menuItem(it, done) {
   return btn;
 }
 
-function buildMenu(items, done) {
-  const ul = h('ul', { class: 'menu', role: 'menu', tabindex: -1 });
+function buildMenu(items, done, name) {
+  const ul = h('ul', { class: 'menu', role: 'menu', 'aria-label': name, tabindex: -1 });
   let openSub = null;
   const closeSub = () => { if (openSub) { openSub.menu.remove(); openSub.btn.setAttribute('aria-expanded', 'false'); openSub = null; } };
   const showSub = (li, btn, it, focus) => {
     if (openSub && openSub.btn === btn) { if (focus) focusItem(openSub.menu, 0); return; }
     closeSub();
-    const menu = buildMenu(listOf(it.children), done);
+    const menu = buildMenu(listOf(it.children), done, it.label);
     menu.classList.add('submenu');
     li.append(menu);
     placeNear(menu, btn.getBoundingClientRect(), { side: 'right' });
@@ -141,7 +141,8 @@ export function openMenu(items, { x, y, anchor, onClose, returnFocus } = {}) {
     if (onClose) onClose();
   };
   const refocus = () => { if (back && back.isConnected && back.focus) back.focus({ preventScroll: true }); };
-  const menu = buildMenu(listOf(items), () => { close(); refocus(); });
+  const name = anchor ? anchor.getAttribute('aria-label') || anchor.textContent.trim() : 'Context menu';
+  const menu = buildMenu(listOf(items), () => { close(); refocus(); }, name);
   host.append(menu);
   floatHost(anchor || back).append(host);
   const r = anchor ? anchor.getBoundingClientRect() : { left: x, right: x, top: y, bottom: y, width: 0, height: 0 };

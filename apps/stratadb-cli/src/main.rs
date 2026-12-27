@@ -15,6 +15,7 @@ mod doctor_host;
 mod doctor_storage;
 mod export;
 mod hostcheck;
+mod keys;
 #[cfg(feature = "parquet")]
 mod parquet_io;
 mod shell;
@@ -22,12 +23,13 @@ mod wal_repair;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map};
-use stratadb_common::{time, Error, Result, TenantId};
+use stratadb_common::{time, Error, ErrorKind, Result, TenantId};
 use stratadb_query::{execute, Datum, QueryOptions};
-use stratadb_schema::json::{event_from_json, event_from_str};
+use stratadb_schema::json::event_from_str;
 use stratadb_schema::{Limits, Value};
 use stratadb_storage::{
-    Durability, Engine, EngineOptions, IdempotencyKey, OfflineSegments, RetentionPolicy,
+    idempotency, Durability, Engine, EngineOptions, IdempotencyKey, OfflineSegments,
+    RetentionPolicy,
 };
 
 #[derive(Parser)]
@@ -203,7 +205,7 @@ enum Cmd {
     /// Manage encryption-at-rest keys (ADR-0024).
     Keys {
         #[command(subcommand)]
-        cmd: KeysCmd,
+        cmd: keys::KeysCmd,
     },
     /// Repair a write-ahead log that recovery refuses to open.
     Wal {
@@ -258,8 +260,15 @@ enum BackupCmd {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Check a backup without restoring it: every file against its size and
+    /// SHA-256, the manifest, and every row of every segment. An encrypted one
+    /// needs its key.
     Verify {
         path: PathBuf,
+        /// Check only what needs no key: that every file is as it was written.
+        /// The output lists what was not checked.
+        #[arg(long)]
+        without_key: bool,
     },
     /// Restore into a new (absent or empty) data directory.
     Restore {
@@ -316,33 +325,6 @@ enum IndexCmd {
         data_dir: PathBuf,
         #[arg(long)]
         dry_run: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum KeysCmd {
-    /// Create a new random 256-bit key file (mode 0600; never overwrites).
-    Generate {
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Show whether a data directory is encrypted and with which keys.
-    Status {
-        #[arg(long)]
-        data_dir: PathBuf,
-    },
-    /// Re-wrap the data keys with a new key-encryption key (no data rewrite).
-    /// Keep the old key until backups made with it have expired.
-    RotateKek {
-        #[arg(long)]
-        data_dir: PathBuf,
-        #[arg(long)]
-        new_key_file: PathBuf,
-    },
-    /// Start a new data key for new files; compaction moves old segments to it.
-    RotateDek {
-        #[arg(long)]
-        data_dir: PathBuf,
     },
 }
 
@@ -405,6 +387,9 @@ fn open_with(
     o.wal.durability = Durability::GroupCommit {
         max_delay: Duration::from_millis(1),
     };
+    // A merge here keeps every key that the server's settings may ask for.
+    o.idempotency_window = idempotency::MAX_WINDOW;
+    o.idempotency_max_keys = idempotency::MAX_KEYS;
     o.encryption = key;
     Engine::open(o)
 }
@@ -477,13 +462,16 @@ struct Importer<'e> {
 }
 
 impl Importer<'_> {
-    /// One input record (1-based `line`; `raw` feeds the batch digest).
+    /// One input record (1-based `line`; `raw` feeds the batch digest, which
+    /// only an import with an id has).
     fn add(&mut self, line: usize, ev: Result<stratadb_schema::Event>, raw: &[u8]) -> Result<()> {
         use sha2::Digest;
         match ev {
             Ok(ev) => {
-                self.digest.update(raw);
-                self.digest.update(b"\n");
+                if self.import_id.is_some() {
+                    self.digest.update(raw);
+                    self.digest.update(b"\n");
+                }
                 self.batch.push(ev);
                 if self.batch.len() >= self.batch_size.max(1) {
                     self.flush()?;
@@ -580,11 +568,13 @@ fn ingest(
     };
     if parquet {
         #[cfg(feature = "parquet")]
-        parquet_io::read_rows(&file, |i, row| {
-            let raw = row.as_ref().map(|v| v.to_string()).unwrap_or_default();
-            let ev = row
-                .and_then(|v| event_from_json(&v, &imp.tenant, time::now_unix_nanos(), &imp.lim));
-            imp.add(i + 1, ev, raw.as_bytes())
+        parquet_io::read_rows(&file, |i, mut row| {
+            let raw = match &mut row {
+                Ok(r) if imp.import_id.is_some() => r.to_json(),
+                _ => Vec::new(),
+            };
+            let ev = row.and_then(|r| r.into_event(&imp.tenant, time::now_unix_nanos(), &imp.lim));
+            imp.add(i + 1, ev, &raw)
         })?;
         #[cfg(not(feature = "parquet"))]
         return Err(Error::unsupported("this build has no Parquet support"));
@@ -856,13 +846,21 @@ fn run(cli: Cli) -> Result<bool> {
                     "{}",
                     json!({"segments_dropped": r.segments_dropped, "segments_rewritten": r.segments_rewritten,
                                       "rows_deleted": r.rows_deleted, "tenants_on_hold": r.tenants_on_hold,
-                                      "obsolete_deleted": r.obsolete_deleted})
+                                      "obsolete_deleted": r.obsolete_deleted, "segments_failed": r.failed})
                 );
                 e.close()?;
+                if let Some(why) = r.first_error {
+                    return Err(Error::internal(format!(
+                        "expired rows of {} segment(s) could not be deleted: {why}",
+                        r.failed
+                    )));
+                }
             }
         },
         Cmd::Backup { cmd } => match cmd {
             BackupCmd::Create { data_dir, output } => {
+                // Opening the directory already changes it.
+                stratadb_storage::check_backup_destination(&output, &data_dir)?;
                 let e = open(data_dir, false)?;
                 let r = e.backup(&output)?;
                 println!(
@@ -873,15 +871,7 @@ fn run(cli: Cli) -> Result<bool> {
                 );
                 e.close()?;
             }
-            BackupCmd::Verify { path } => {
-                let m = stratadb_storage::verify_backup(&path, key_provider().as_deref())?;
-                println!(
-                    "{}",
-                    json!({"result": "ok", "manifest_version": m.manifest_version,
-                                      "flushed_through_seq": m.flushed_through_seq, "segments": m.segments,
-                                      "rows": m.rows, "files": m.files.len()})
-                );
-            }
+            BackupCmd::Verify { path, without_key } => verify_backup(&path, without_key)?,
             BackupCmd::Restore { path, data_dir } => {
                 let r = stratadb_storage::restore_backup(&path, &data_dir, key_provider())?;
                 println!(
@@ -907,7 +897,7 @@ fn run(cli: Cli) -> Result<bool> {
             }
             return upgrade(data_dir, dry_run, backup_to);
         }
-        Cmd::Keys { cmd } => return keys(cmd),
+        Cmd::Keys { cmd } => return keys::run(cmd),
         Cmd::Indexes { cmd } => return indexes(cmd),
         Cmd::Doctor {
             sub:
@@ -1029,6 +1019,76 @@ fn plaintext_warning(left: &[PathBuf]) -> String {
     )
 }
 
+/// `strata backup verify`.
+fn verify_backup(path: &Path, without_key: bool) -> Result<()> {
+    let key = key_provider().filter(|_| !without_key);
+    if key.is_none() && !without_key && stratadb_crypto::Keyring::exists(path) {
+        // Fails, after a check of the files.
+        stratadb_storage::verify_backup(path, None).map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => Error::new(
+                e.kind(),
+                format!(
+                    "{} is encrypted: pass --key-file. Its files match their checksums; \
+                     --without-key checks only that",
+                    path.display()
+                ),
+            ),
+            _ => e,
+        })?;
+    }
+    let c = stratadb_storage::check_backup(path, key.as_deref())?;
+    let mut not_checked = Vec::new();
+    if !c.contents_checked {
+        not_checked.push(
+            "what is in the encrypted files: whether the key decrypts them, the manifest, and \
+             the rows and checksums of the segments"
+                .to_owned(),
+        );
+    }
+    if !c.encrypted || c.plaintext_segments > 0 || !c.contents_checked {
+        not_checked.push(
+            "whether files were changed on purpose: the checksums find damage, but whoever \
+             changes a file can change its checksum too"
+                .to_owned(),
+        );
+    }
+    if !c.unlisted.is_empty() {
+        let shown: Vec<_> = c
+            .unlisted
+            .iter()
+            .take(MAX_PLAINTEXT_SHOWN)
+            .map(|p| p.display().to_string())
+            .collect();
+        not_checked.push(format!(
+            "{} file(s) that are not part of the backup: {}{}",
+            c.unlisted.len(),
+            shown.join(", "),
+            if c.unlisted.len() > shown.len() {
+                ", ..."
+            } else {
+                ""
+            }
+        ));
+    }
+    not_checked.push(
+        "index filters and column statistics against the rows (`strata doctor --deep` on a \
+         restored copy does that)"
+            .to_owned(),
+    );
+    let m = c.manifest;
+    println!(
+        "{}",
+        json!({"result": if c.contents_checked { "ok" } else { "files ok, contents not checked" },
+               "manifest_version": m.manifest_version,
+               "flushed_through_seq": m.flushed_through_seq, "segments": m.segments,
+               "rows": m.rows, "files": m.files.len(),
+               "encrypted": c.encrypted, "plaintext_segments": c.plaintext_segments,
+               "contents_checked": c.contents_checked, "not_checked": not_checked,
+               "note": "API tokens, the audit log and the query log are not part of a backup"})
+    );
+    Ok(())
+}
+
 /// `strata upgrade`. `false` (exit code 3): done, but files stay in the clear
 /// although encryption is on.
 fn upgrade(data_dir: PathBuf, dry_run: bool, backup_to: Option<PathBuf>) -> Result<bool> {
@@ -1038,16 +1098,16 @@ fn upgrade(data_dir: PathBuf, dry_run: bool, backup_to: Option<PathBuf>) -> Resu
         true if dry_run && !stratadb_crypto::Keyring::exists(&data_dir) => "would be turned on",
         true => "on",
     };
+    // Before the key turns encryption on, which cannot be undone.
+    if let Some(dir) = &backup_to {
+        stratadb_storage::check_backup_destination(dir, &data_dir)?;
+    }
     let mut backup = None;
     let (mut wal_removed, mut query_log_segments) = (0, 0);
     let (plan, done) = if dry_run {
         let plan = open_offline(data_dir.clone())?.upgrade_plan();
         (plan.clone(), plan)
     } else {
-        // Before the key turns encryption on, which cannot be undone.
-        if let Some(dir) = &backup_to {
-            stratadb_storage::check_backup_destination(dir)?;
-        }
         let e = open(data_dir.clone(), false)?;
         let wal_segments = e.stats().wal.segments;
         let plan = e.upgrade_segments(true)?;
@@ -1160,118 +1220,6 @@ fn indexes(cmd: IndexCmd) -> Result<bool> {
             Ok(true)
         }
     }
-}
-
-/// Re-wrap the keyring of `data_dir`, and the one its query log has under the
-/// same key, with a new key; returns its id. A keyring that has the new key
-/// already is left alone: repeating an interrupted rotation finishes it.
-fn rotate_kek(
-    data_dir: &Path,
-    old: &dyn stratadb_crypto::KeyProvider,
-    new: &dyn stratadb_crypto::KeyProvider,
-) -> Result<String> {
-    use stratadb_crypto::Keyring;
-    let query_log = stratadb_server::query_log::dir(data_dir);
-    let (mut locks, mut rings, mut to_rotate) = (Vec::new(), Vec::new(), 0);
-    // Every key is checked before anything changes.
-    for dir in [data_dir, &query_log] {
-        if !Keyring::exists(dir) {
-            continue;
-        }
-        locks.push(stratadb_storage::acquire_lock(dir)?);
-        if let Ok(Some(ring)) = Keyring::load(dir, new) {
-            // The process that rotated it may have died before this.
-            stratadb_common::fsutil::fsync_dir(dir)?;
-            rings.push((dir, ring, true));
-        } else {
-            let ring =
-                Keyring::load(dir, old)?.ok_or_else(|| Error::internal("KEYRING disappeared"))?;
-            rings.push((dir, ring, false));
-            to_rotate += 1;
-        }
-    }
-    if to_rotate == 0 {
-        return Err(Error::invalid_input("the new key is the current key"));
-    }
-    for (dir, ring, done) in &mut rings {
-        if !*done {
-            ring.rotate_kek(dir, new)?;
-        }
-    }
-    Ok(rings
-        .first()
-        .map_or_else(String::new, |(_, ring, _)| ring.kek_id().to_owned()))
-}
-
-fn keys(cmd: KeysCmd) -> Result<bool> {
-    use stratadb_crypto::{FileKeyProvider, Keyring};
-    let need_key = || {
-        key_provider().ok_or_else(|| {
-            Error::invalid_input("this command needs the current key: pass --key-file")
-        })
-    };
-    let require_encrypted = |dir: &std::path::Path| {
-        if Keyring::exists(dir) {
-            Ok(())
-        } else {
-            Err(Error::invalid_input(
-                "the data directory is not encrypted (no KEYRING); open it once with --key-file to enable encryption",
-            ))
-        }
-    };
-    match cmd {
-        KeysCmd::Generate { output } => {
-            let k = stratadb_crypto::generate_key_file(&output)?;
-            println!(
-                "{}",
-                json!({"key_file": output, "key_id": k.fingerprint(),
-                       "note": "store this file outside the data directory and back it up separately; without it encrypted data and backups cannot be read"})
-            );
-        }
-        KeysCmd::Status { data_dir } => {
-            if !Keyring::exists(&data_dir) {
-                println!("{}", json!({"encrypted": false}));
-                return Ok(true);
-            }
-            let p = need_key()?;
-            let k = Keyring::load(&data_dir, p.as_ref())?
-                .ok_or_else(|| Error::internal("KEYRING disappeared"))?;
-            println!(
-                "{}",
-                json!({"encrypted": true, "key_id": k.kek_id(), "data_keys": k.dek_ids(),
-                       "active_data_key": k.active().0})
-            );
-        }
-        KeysCmd::RotateKek {
-            data_dir,
-            new_key_file,
-        } => {
-            require_encrypted(&data_dir)?;
-            let p = need_key()?;
-            let new = FileKeyProvider::new(&new_key_file);
-            let key_id = rotate_kek(&data_dir, p.as_ref(), &new)?;
-            println!(
-                "{}",
-                json!({"rotated": "key-encryption key", "key_id": key_id,
-                       "note": "use the new key file from now on; keep the old one for older backups"})
-            );
-        }
-        KeysCmd::RotateDek { data_dir } => {
-            require_encrypted(&data_dir)?;
-            let p = need_key()?;
-            let e = open(data_dir.clone(), false)?;
-            let mut k = Keyring::load(&data_dir, p.as_ref())?
-                .ok_or_else(|| Error::internal("KEYRING disappeared"))?;
-            let id = k.rotate_dek(&data_dir)?;
-            e.close()?;
-            println!(
-                "{}",
-                json!({"rotated": "data key", "active_data_key": id,
-                       "note": "new files use the new data key; older segments keep theirs until compaction rewrites them"})
-            );
-        }
-    }
-    Ok(true)
 }
 
 fn main() -> ExitCode {

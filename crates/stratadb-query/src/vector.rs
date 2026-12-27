@@ -24,6 +24,7 @@ use stratadb_schema::{Severity, Value};
 use crate::ast::{CmpOp, ColumnRef, Expr};
 use crate::eval::{self, LikePattern, Truth};
 use crate::exec::{eval_truth, Batch};
+use crate::kernels::{self, IntRange};
 
 /// Rows evaluated per call; matches the executor's budget-check interval.
 pub(crate) const CHUNK: usize = 1024;
@@ -173,7 +174,9 @@ fn source(e: &Expr) -> Option<Source> {
         ColumnRef::EventId => Source::Other(Access::Strs(ColumnId::EventId)),
         ColumnRef::Body => Source::Other(Access::Body),
         ColumnRef::TenantId => Source::Other(Access::Tenant),
-        ColumnRef::Attr(k) => Source::Other(Access::Attr(Scope::Attributes, k.clone())),
+        ColumnRef::Attr(k) | ColumnRef::Field(k, _) => {
+            Source::Other(Access::Attr(Scope::Attributes, k.clone()))
+        }
         ColumnRef::Resource(k) => Source::Other(Access::Attr(Scope::Resource, k.clone())),
         // Whole maps would need a cloned `Value::Map` per row: scalar path.
         ColumnRef::Attributes | ColumnRef::ResourceAttributes => return None,
@@ -399,42 +402,47 @@ impl Node {
                 let Ok(ColumnData::U8s(v)) = b.col(ColumnId::Severity) else {
                     return Err(not_loaded(ColumnId::Severity));
                 };
-                for &i in rows {
-                    out[i - base] = t[usize::from(v[i])];
-                }
+                kernels::map_rows(v, rows, base, out, |c| t[usize::from(c)]);
             }
             Node::And(c) => {
-                for &i in rows {
-                    out[i - base] = Some(true);
+                // The rows not rejected so far, and a conjunct's truth of
+                // them. The first conjunct decides `out` itself.
+                let mut rest: Vec<usize> = Vec::new();
+                let mut tmp: Vec<Truth> = Vec::new();
+                if c.order.is_empty() {
+                    rows.iter().for_each(|i| out[*i - base] = Some(true));
                 }
-                let mut rest: Vec<usize> = rows.to_vec();
-                let mut tmp = vec![None; out.len()];
                 for k in 0..c.order.len() {
-                    if rest.is_empty() {
+                    let left = if k == 0 { rows.len() } else { rest.len() };
+                    if left == 0 {
                         break;
                     }
                     let cj = &mut c.conj[c.order[k]];
                     let t = std::time::Instant::now();
-                    cj.node.eval(b, &rest, base, &mut tmp, buf)?;
-                    let ns = t.elapsed().as_nanos() as f64 / rest.len() as f64;
+                    if k == 0 {
+                        cj.node.eval(b, rows, base, out, buf)?;
+                    } else {
+                        tmp.resize(out.len(), None);
+                        cj.node.eval(b, &rest, base, &mut tmp, buf)?;
+                    }
+                    let ns = t.elapsed().as_nanos() as f64 / left as f64;
                     cj.ns_per_row = if cj.evaluated == 0 {
                         ns
                     } else {
                         0.75 * cj.ns_per_row + 0.25 * ns
                     };
-                    cj.evaluated += rest.len() as u64;
+                    cj.evaluated += left as u64;
                     // Rows rejected here are decided (false); the rest go on.
-                    let mut kept = 0usize;
-                    for j in 0..rest.len() {
-                        let i = rest[j];
-                        out[i - base] = eval::and(out[i - base], tmp[i - base]);
-                        if out[i - base] != Some(false) {
-                            rest[kept] = i;
-                            kept += 1;
-                        }
+                    if k == 0 {
+                        kernels::not_rejected(rows, base, out, &mut rest);
+                    } else {
+                        rest.retain(|&i| {
+                            let t = eval::and(out[i - base], tmp[i - base]);
+                            out[i - base] = t;
+                            t != Some(false)
+                        });
                     }
-                    cj.kept += kept as u64;
-                    rest.truncate(kept);
+                    cj.kept += rest.len() as u64;
                 }
                 c.evals += 1;
                 if c.adaptive && c.evals.is_multiple_of(REORDER_EVERY) {
@@ -491,6 +499,12 @@ fn leaf_eval(
             let Ok(ColumnData::Ints(v)) = b.col(*id) else {
                 return Err(not_loaded(*id));
             };
+            if let Pred::Cmp { op, lit, flip } = pred {
+                if let Some(range) = IntRange::of(*op, lit, *flip, *ts) {
+                    kernels::map_rows(v, rows, base, out, |x| Some(range.test(x)));
+                    return Ok(());
+                }
+            }
             for &i in rows {
                 let val = if *ts {
                     Value::Timestamp(v[i])
@@ -518,9 +532,7 @@ fn leaf_eval(
                     for s in dict {
                         table.push(pred.eval(VRef::Str(s), buf));
                     }
-                    for &i in rows {
-                        out[i - base] = table[codes[i] as usize];
-                    }
+                    kernels::map_rows(codes, rows, base, out, |c| table[c as usize]);
                 }
                 // No missing rows (null_count 0, no bitmap): no presence
                 // checks (spec STRATA-SYS-08-011), chosen once per batch.
@@ -573,7 +585,7 @@ fn leaf_eval(
                     return Err(not_loaded(id));
                 };
                 for &i in rows {
-                    let r = v[i].get(key).map_or(VRef::Missing, VRef::V);
+                    let r = kernels::attribute(&v[i], key).map_or(VRef::Missing, VRef::V);
                     out[i - base] = pred.eval(r, buf);
                 }
             }

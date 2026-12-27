@@ -17,7 +17,9 @@
 
 pub mod bloom;
 mod columns;
+mod copy;
 pub mod index_input;
+pub mod index_memory;
 pub mod ngram;
 mod rows;
 pub mod select;
@@ -33,6 +35,7 @@ use stratadb_common::{failpoint, fsutil, Error, IoResultExt, Result, TenantId};
 use stratadb_schema::{Event, Severity, Value};
 
 pub use columns::{ColumnData, ColumnId, Encoding, RawValues};
+pub use copy::CopiedSegment;
 pub use rows::SegmentRows;
 
 pub const MAGIC: [u8; 8] = *b"STRSEG\r\n";
@@ -90,6 +93,9 @@ pub const HEADER_LEN: usize = 16;
 pub const TRAILER_LEN: usize = 16;
 /// Upper bound on footer size accepted by the reader.
 pub const MAX_FOOTER_BYTES: usize = 64 * 1024 * 1024;
+/// Read at once from the end of a segment when it is opened: usually all of
+/// the footer and trailer, and all of a small segment.
+const OPEN_READ_BYTES: u64 = 64 * 1024;
 /// Distinct attribute keys recorded in the footer before giving up (overflow).
 pub const MAX_TRACKED_KEYS: usize = 1024;
 
@@ -908,7 +914,7 @@ pub fn write_segment_throttled(
     f.sync(false)?;
     io_time += started.elapsed();
     drop(f);
-    std::fs::rename(&tmp, path).ctx(|| format!("renaming {}", tmp.display()))?;
+    fsutil::rename(&tmp, path).ctx(|| format!("renaming {}", tmp.display()))?;
     let parent = path
         .parent()
         .ok_or_else(|| Error::internal("segment path has no parent"))?;
@@ -933,11 +939,12 @@ enum Source {
 }
 
 impl Source {
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+    /// Logical (plaintext) length.
+    fn len(&self) -> u64 {
         use stratadb_common::io::RandomRead;
         match self {
-            Source::Plain(f) => f.read_exact_at(buf, offset),
-            Source::Sealed(s) => s.read_exact_at(buf, offset),
+            Source::Plain(f) => f.len(),
+            Source::Sealed(s) => s.len(),
         }
     }
 
@@ -1008,6 +1015,18 @@ pub struct SegmentReader {
     footer_crc: u32,
 }
 
+/// The start of a file of `len` bytes: all of a small one, else the header.
+/// Also the header alone if the rest cannot be read: whether an open needs that
+/// part is not known yet, and rows that are damaged must not prevent it.
+fn read_start(len: u64, read: impl Fn(u64, usize) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    if len <= OPEN_READ_BYTES {
+        if let Ok(all) = read(0, len as usize) {
+            return Ok(all);
+        }
+    }
+    read(0, len.min(HEADER_LEN as u64) as usize)
+}
+
 impl SegmentReader {
     /// Open a plaintext segment (a sealed one needs [`SegmentReader::open_with`]).
     pub fn open(path: &Path) -> Result<Self> {
@@ -1029,34 +1048,26 @@ impl SegmentReader {
         use stratadb_common::io::{IoFile, RandomRead};
         let loc = path.display().to_string();
         let raw = IoFile::open(io, path)?;
-        let mut magic = [0u8; 8];
-        let sealed = raw.len() >= 8
-            && raw.read_exact_at(&mut magic, 0).is_ok()
-            && stratadb_crypto::container::is_sealed(&magic);
-        let file = if sealed {
+        let mut head = read_start(raw.len(), |at, n| raw.read_vec(at, n))?;
+        let file = if stratadb_crypto::container::is_sealed(&head) {
             let keys = keys.ok_or_else(|| {
                 Error::new(
                     stratadb_common::ErrorKind::PermissionDenied,
                     format!("{loc} is encrypted; configure the data directory's key"),
                 )
             })?;
-            Source::Sealed(Box::new(stratadb_crypto::container::SealedFile::open(
-                Box::new(raw),
-                keys,
-                path,
-            )?))
+            let sealed = stratadb_crypto::container::SealedFile::open(Box::new(raw), keys, path)?;
+            let file = Source::Sealed(Box::new(sealed));
+            head = read_start(file.len(), |at, n| file.read_vec(at, n))?;
+            file
         } else {
             Source::Plain(raw)
         };
-        let file_len = match &file {
-            Source::Plain(f) => f.len(),
-            Source::Sealed(s) => s.len(),
-        };
+        let file_len = file.len();
         if file_len < (HEADER_LEN + TRAILER_LEN) as u64 {
             return Err(Error::corruption(&loc, "file too short to be a segment"));
         }
-        let mut header = [0u8; HEADER_LEN];
-        file.read_exact_at(&mut header, 0)?;
+        let header = &head[..HEADER_LEN];
         if header[0..8] != MAGIC {
             return Err(Error::corruption(&loc, "bad segment header magic"));
         }
@@ -1073,8 +1084,17 @@ impl SegmentReader {
                 "{loc}: unknown segment header flags"
             )));
         }
-        let mut trailer = [0u8; TRAILER_LEN];
-        file.read_exact_at(&mut trailer, file_len - TRAILER_LEN as u64)?;
+        let tail = if head.len() as u64 == file_len {
+            head
+        } else {
+            let n = file_len.min(OPEN_READ_BYTES);
+            match file.read_vec(file_len - n, n as usize) {
+                Ok(tail) => tail,
+                // As in `read_start`: the trailer, then exactly the footer.
+                Err(_) => file.read_vec(file_len - TRAILER_LEN as u64, TRAILER_LEN)?,
+            }
+        };
+        let (before, trailer) = tail.split_at(tail.len() - TRAILER_LEN);
         if trailer[8..16] != MAGIC {
             return Err(Error::corruption(
                 &loc,
@@ -1092,11 +1112,18 @@ impl SegmentReader {
             ));
         }
         let footer_off = file_len - (TRAILER_LEN + footer_len) as u64;
-        let fb = file.read_vec(footer_off, footer_len)?;
-        if crc32c(&fb) != footer_crc {
+        let long;
+        let fb = match before.len().checked_sub(footer_len) {
+            Some(start) => &before[start..],
+            None => {
+                long = file.read_vec(footer_off, footer_len)?;
+                &long[..]
+            }
+        };
+        if crc32c(fb) != footer_crc {
             return Err(Error::corruption(&loc, "footer checksum mismatch"));
         }
-        let footer = decode_footer(&fb, &loc, version)?;
+        let footer = decode_footer(fb, &loc, version)?;
         for c in &footer.columns {
             let end = c.offset.checked_add(c.len);
             if c.offset < HEADER_LEN as u64 || end.is_none_or(|e| e > footer_off) {

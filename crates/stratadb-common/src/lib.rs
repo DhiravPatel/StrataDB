@@ -18,9 +18,11 @@ pub mod ids;
 pub mod io;
 pub mod memory;
 pub mod metrics;
+pub mod ordered;
 pub mod ratelimit;
 #[cfg(feature = "simfs")]
 pub mod simfs;
+pub mod spill;
 pub mod state;
 pub mod threads;
 pub mod time;

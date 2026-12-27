@@ -132,6 +132,11 @@ async fn the_throttle_is_visible_and_settable_live() {
         "stratadb_merge_throttle_bypass_foreground_total 0".to_owned(),
         "stratadb_merge_throttle_bypass_close_total 0".to_owned(),
         "stratadb_device_write_bandwidth_bytes 0".to_owned(),
+        // Unlimited by default (ADR-0071).
+        "stratadb_merge_read_rate_bytes 0".to_owned(),
+        "stratadb_merge_cpu_limit_percent 0".to_owned(),
+        "stratadb_maintenance_paused_total 0".to_owned(),
+        "stratadb_retention_failures_total 0".to_owned(),
     ] {
         assert!(text.contains(&series), "missing {series}");
     }

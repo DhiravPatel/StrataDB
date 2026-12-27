@@ -1,9 +1,9 @@
 // The objects shown in the Object Explorer, built from the servers store.
 //
 //   Servers (n) › <server>
-//     Databases (1) › default › Tables (2) › logs | system.query_log
+//     Databases (1) › default › Tables (n) › logs | system.query_log | …
 //       Columns (14) › event_time …
-//       Attribute Keys (n) › attributes['k'] …          (GET /schema)
+//       Attribute Keys (n) › attributes['k'] …          (tables of events)
 //       Resource Attribute Keys (n) › …
 //     Login Roles (1) › <tenant>                        (GET /whoami)
 //     Retention                                         (GET /retention)
@@ -19,6 +19,7 @@
 // roles, role, retention, backups, backup, querylog, admin, placeholder.
 
 import { fmt, sqlString } from '../util.js';
+import { hasEvents } from '../schema.js';
 import { prefs } from '../shell/prefs.js';
 import { servers } from '../shell/servers.js';
 
@@ -32,7 +33,7 @@ prefs.define([
   { ...display, key: 'explorer.systemObjects', label: 'Show system objects?', help: 'If turned off, the tables of the server itself (system.*) are hidden from the Object Explorer.' },
 ]);
 
-/** Built-in column docs (the schema endpoint gives names and types). */
+/** Column docs, for servers whose schema endpoint gives only names and types. */
 const COLUMN_DOCS = {
   event_time: 'Event time (ns, UTC)',
   ingest_time: 'When the server accepted the event',
@@ -71,11 +72,11 @@ function keysNode(table, id, scope, label) {
 }
 
 function tableChildren(id, t) {
-  const cols = (t.columns || []).map(c => ({ ...c, doc: COLUMN_DOCS[c.name] }));
+  const cols = (t.columns || []).map(c => ({ ...c, doc: c.description || COLUMN_DOCS[c.name] }));
   const types = prefs.get('explorer.columnTypes');
   const columns = collection({ id: `${id}/cols`, kind: 'columns', icon: 'columns', table: t.name, label: 'Columns', data: cols }, cols,
     c => ({ id: `${id}/col:${c.name}`, kind: 'column', icon: 'column', table: t.name, label: c.name, extra: types ? c.type : null, data: c }));
-  if (t.enabled === false) return [columns];
+  if (t.enabled === false || !hasEvents(t)) return [columns];
   return [columns, keysNode(t, id, 'attributes', 'Attribute Keys'), keysNode(t, id, 'resource_attributes', 'Resource Attribute Keys')];
 }
 
@@ -83,7 +84,7 @@ function tableNode(base, t) {
   const id = `${base}/t:${t.name}`;
   return {
     id, kind: 'table', icon: isSystem(t) ? 'table-system' : 'table', table: t.name, label: t.name,
-    extra: t.enabled === false ? 'disabled' : null, data: t, children: () => tableChildren(id, t),
+    extra: t.enabled !== false ? null : t.requires ? `needs ${t.requires}` : 'disabled', data: t, children: () => tableChildren(id, t),
   };
 }
 

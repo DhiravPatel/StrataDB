@@ -1,6 +1,9 @@
 // StrataQL tables and columns (docs/query-language/grammar.md,
-// semantics.md; crates/stratadb-query/src/ast.rs). StrataDB has no schema
-// endpoint yet, so the shape is fixed here (see docs/studio/STATUS.md).
+// semantics.md; crates/stratadb-query/src/ast.rs), for as long as a server
+// has not answered GET /schema, which lists all its tables.
+//
+//   hasEvents(table)   its rows are events: they have event_time and keys
+//   whyClosed(table)   why a table with enabled: false cannot be read
 
 const EVENT_COLUMNS = [
   { name: 'event_time', type: 'timestamp', doc: 'Event time (ns, UTC)' },
@@ -24,9 +27,10 @@ const QUERY_LOG_ATTRIBUTES = [
   ['query_id', 'string'], ['fingerprint', 'string'], ['status', 'string'],
   ['queue_us', 'int'], ['elapsed_us', 'int'], ['serialize_us', 'int'], ['result_rows', 'int'],
   ['table', 'string'], ['parse_us', 'int'], ['plan_us', 'int'], ['exec_us', 'int'], ['cpu_us', 'int'],
-  ['rows_scanned', 'int'], ['rows_matched', 'int'], ['bytes_read', 'int'],
+  ['rows_scanned', 'int'], ['rows_matched', 'int'], ['rows_materialized', 'int'], ['bytes_read', 'int'],
   ['segments_total', 'int'], ['segments_scanned', 'int'], ['memory_rows_scanned', 'int'],
-  ['memory_peak', 'int'], ['scan_workers', 'int'],
+  ['memory_peak', 'int'], ['scan_workers', 'int'], ['distinct_values_held', 'int'], ['top_k_estimated', 'int'],
+  ['spill_bytes', 'int'], ['spill_partitions', 'int'], ['spill_runs', 'int'], ['spill_us', 'int'],
 ];
 
 export const TABLES = [
@@ -45,10 +49,15 @@ export const TABLES = [
   },
 ];
 
+/** The system tables that the server builds for a query have columns of their own (docs/query-language/system-tables.md). */
+export const hasEvents = table => (table.columns || []).some(c => c.name === 'event_time');
+
+export const whyClosed = table => (table.requires ? `This table needs the permission ${table.requires}, which the token lacks.` : 'This table is disabled on the server.');
+
 export const KEYWORDS = [
-  'SELECT', 'FROM', 'WHERE', 'GROUP', 'BY', 'ORDER', 'LIMIT', 'AS', 'ASC', 'DESC', 'AND', 'OR', 'NOT',
-  'IN', 'IS', 'NULL', 'MISSING', 'LIKE', 'ILIKE', 'TRUE', 'FALSE', 'TIMESTAMP', 'INTERVAL',
+  'SELECT', 'DISTINCT', 'FROM', 'WHERE', 'GROUP', 'BY', 'HAVING', 'ORDER', 'LIMIT', 'AS', 'ASC', 'DESC', 'AND', 'OR', 'NOT',
+  'BETWEEN', 'IN', 'IS', 'NULL', 'MISSING', 'LIKE', 'ILIKE', 'TRUE', 'FALSE', 'TIMESTAMP', 'INTERVAL',
   'EXPLAIN', 'ANALYZE',
 ];
 
-export const FUNCTIONS = ['COUNT', 'MIN', 'MAX', 'SUM', 'AVG', 'TIME_BUCKET', 'APPROX_COUNT_DISTINCT', 'APPROX_QUANTILE'];
+export const FUNCTIONS = ['COUNT', 'MIN', 'MAX', 'SUM', 'AVG', 'TIME_BUCKET', 'APPROX_COUNT_DISTINCT', 'APPROX_QUANTILE', 'APPROX_TOP_K'];

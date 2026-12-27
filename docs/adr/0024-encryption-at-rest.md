@@ -36,6 +36,8 @@ libraries, and pluggable key management.
 * **Rotation:** KEK rotation rewraps the KEYRING atomically (no data rewrite);
   DEK rotation adds a new active DEK; `strata upgrade` rewrites segments that
   are plaintext (or, by compaction, older DEKs). Offline (CLI) operations.
+  *Update 2026-12-26 (ADR-0070):* `strata keys rewrite` moves every file to the
+  active DEK and can then remove older ones; rotations cover the query log.
 * **Enabling:** configuring a key on an existing plaintext directory creates
   the KEYRING first; new files are encrypted, old ones remain readable until
   rewritten (`strata upgrade`). Disabling is not supported. An encrypted

@@ -10,6 +10,7 @@ import { icon } from '../icons.js';
 import { server } from '../api.js';
 import { createEditor } from '../editor.js';
 import { connectionLabel } from '../query.js';
+import { hasEvents } from '../schema.js';
 import { commands } from '../shell/commands.js';
 import { button, iconButton, setEnabled } from '../ui/button.js';
 import { openDialog, confirmDialog, infoDialog } from '../ui/dialog.js';
@@ -24,7 +25,7 @@ severity = 'ERROR' AND service = 'checkout'
 attributes['http.status'] >= 500
 event_time > TIMESTAMP '2026-01-01T00:00:00Z'
 
-The rows open in a Query Tool, sorted by event time.`;
+The rows open in a Query Tool, events sorted by their time.`;
 
 export function createFilterPanel({ apply, closed }) {
   const input = textInput({ type: 'search', id: 'explorer-filter', placeholder: 'Specify the name...' });
@@ -56,7 +57,7 @@ export async function checkFilter(name, before, filter, after) {
   try {
     await server(name).query({ query: EXPLAIN + before + filter + after, timeout_ms: CHECK_TIMEOUT_MS });
   } catch (e) {
-    throw new Error(e.message.replace(/at offset (\d+)/, (text, n) => (Number(n) >= start ? `at character ${Number(n) - start + 1}` : text)));
+    throw new Error(e.message.replace(/at offset (\d+)(?: \(line \d+, column \d+\))?/, (text, n) => (Number(n) >= start ? `at character ${Number(n) - start + 1}` : text)));
   }
 }
 
@@ -84,7 +85,7 @@ export function openDataFilter(node) {
     const filter = editor.value.trim();
     if (!filter || sending) return;
     const before = `SELECT *\nFROM ${node.table}\nWHERE `;
-    const after = '\nORDER BY event_time';
+    const after = hasEvents(node.data) ? '\nORDER BY event_time' : '';
     sending = true;
     update();
     const done = dlg.busy('Checking the filter...');

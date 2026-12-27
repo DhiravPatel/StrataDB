@@ -6,7 +6,7 @@ Status for the current tree (0.0.1, unreleased):
 
 ## Data correctness
 - [x] WAL framing and checksums validated — `stratadb-wal` tests
-- [~] Crash recovery tested at every transition — `crash.rs` (process killed at 16 points, and at each step of turning encryption on), `crash_concurrent.rs` (the same points and at random moments with six writers; killed backups), `power_loss_sim.rs`, `io_write_faults.rs`; power loss while a flush or compaction overlaps with writers is not simulated (crash-matrix.md)
+- [~] Crash recovery tested at every transition — `crash.rs` (process killed at 16 points, and at each step of turning encryption on), `crash_concurrent.rs` (the same points and at random moments with six writers; killed backups), `power_loss_sim.rs`, `power_cut.rs` (power loss while flushes, merges, retention and backups overlap with writers), `io_write_faults.rs`; a failed fsync followed by a power loss is not simulated (crash-matrix.md)
 - [x] Segment round trips pass
 - [x] Index results match scans — `optimized_equals_unoptimized_equals_reference`, `query/tests/{indexes,column_stats}.rs`
 - [x] Compaction preserves results — `storage/tests/maintenance.rs` (equivalence proptest)
@@ -28,8 +28,8 @@ Status for the current tree (0.0.1, unreleased):
 - [x] Authentication, permissions, tenant isolation — `apps/stratadb-server/tests/http.rs`
 - [x] TLS — `apps/stratadb-server/tests/tls.rs` (no mTLS)
 - [x] Encryption at rest — `storage/tests/encryption.rs`, encrypted power-loss simulation
-- [~] Audit log — hash chain tested; no rotation, and removed trailing records are not detected
-- [x] Fuzzing — 14 targets by mutation in every test run; the cargo-fuzz job in CI has never built, and its fix is not proven yet (see Release)
+- [~] Audit log — hash chain, rotation and repair tested (`audit_log.rs`, `audit_crash.rs`); removed trailing records are only detected against a hash noted elsewhere
+- [x] Fuzzing — 14 targets by mutation in every test run; the cargo-fuzz job in CI builds, but has not passed yet (see Release)
 - [ ] External security review — needs an independent reviewer
 - [ ] Private vulnerability reporting channel — owner
 
@@ -38,7 +38,7 @@ Status for the current tree (0.0.1, unreleased):
 - [x] Backup, verify, restore, drill — `storage/tests/backup.rs`, runbook
 - [x] Upgrade tool — `apps/stratadb-cli/tests/upgrade.rs`, runbook
 - [x] Configuration validation, `strata doctor`
-- [~] Docker, compose, systemd — CI builds the image and starts the binary; no container or unit has served traffic
+- [~] Docker, compose, systemd — CI builds the server's image and starts the binary; no container or unit has served traffic, and those of StrataStudio have not been run
 
 ## Performance
 - [~] Benchmarks — harness and 42 reports, all from a shared laptop (HW-REF-7); 18 have no committed raw data
@@ -47,6 +47,6 @@ Status for the current tree (0.0.1, unreleased):
 
 ## Release
 - [ ] License — owner (ADR-0016)
-- [ ] CI green — all 18 runs of the `ci` workflow failed up to `29ceb2e`. Fixes are in the tree but not proven by a CI run; one `stratadb-bench` timing test is still expected to fail on macOS (NEXT_SESSION.md, Known failures). 18 of the 19 nightly test runs of `29ceb2e` passed, the latest on 2026-12-25; the other failed on timing
-- [~] SBOM — a CI step after `cargo audit`; not reached in any run so far
+- [ ] CI green — run 51984137015 on `f817f26` passed every Linux job except `fuzz-smoke` (a cursor overflow, fixed since); the macOS job got no runner, and the changed workflows have not run (NEXT_SESSION.md)
+- [x] SBOM — made after `cargo audit` in the job `audit-and-sbom`, which passed in run 51984137015
 - [ ] Published packages or images

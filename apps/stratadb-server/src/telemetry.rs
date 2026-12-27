@@ -78,12 +78,7 @@ pub const Q_ERROR_BUCKETS: &[f64] = &[
     1.0, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0, 100.0, 1000.0, 10000.0,
 ];
 
-/// `max(est / actual, actual / est)`, each at least 1 (so empty scans and
-/// zero estimates stay finite).
-pub fn q_error(estimated: u64, actual: u64) -> f64 {
-    let (e, a) = (estimated.max(1) as f64, actual.max(1) as f64);
-    (e / a).max(a / e)
-}
+pub use stratadb_query::exec::q_error;
 
 impl Default for ServerMetrics {
     fn default() -> Self {

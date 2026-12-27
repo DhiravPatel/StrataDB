@@ -105,7 +105,12 @@ pub fn encode_map(e: &mut Encoder, m: &BTreeMap<String, Value>) {
     }
 }
 
+#[inline]
 pub fn decode_value(d: &mut Decoder<'_>, lim: &DecodeLimits) -> Result<Value> {
+    // Columns of measurements: no call per value.
+    if let Some(x) = d.get_tagged_f64(tag::FLOAT) {
+        return Ok(Value::Float(x));
+    }
     decode_value_depth(d, lim, 0)
 }
 

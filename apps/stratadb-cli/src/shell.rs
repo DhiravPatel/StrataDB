@@ -195,7 +195,7 @@ fn run_statement(engine: &Engine, tenant: &TenantId, st: &State, sql: &str) -> R
     Ok(s)
 }
 
-const HELP: &str = "Statements end with ';'. Meta commands:\n  \\q              quit\n  \\format F       output format: table | json | csv\n  \\timing         toggle execution statistics\n  \\rows N         display at most N rows of a row query (default 1000)\n  \\help           this text\nThe language is StrataQL (docs/query-language/grammar.md); FROM logs only.\n";
+const HELP: &str = "Statements end with ';'. Meta commands:\n  \\q              quit\n  \\format F       output format: table | json | csv\n  \\timing         toggle execution statistics\n  \\rows N         display at most N rows of a row query (default 1000)\n  \\help           this text\nThe language is StrataQL (docs/query-language/grammar.md). Tables: logs,\nsystem.parts, system.build_info, system.columns; other system tables need a server.\n";
 
 fn meta(st: &mut State, cmd: &str) -> std::result::Result<Option<String>, ()> {
     let mut it = cmd.split_whitespace();
@@ -282,7 +282,7 @@ pub fn run(
                     }
                     Err(e) => {
                         ok = false;
-                        let _ = writeln!(out, "ERROR: {}: {e}", e.kind().as_str());
+                        let _ = writeln!(out, "ERROR: {e}");
                     }
                 }
             }

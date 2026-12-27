@@ -5,29 +5,36 @@
   integration yet); rotation is offline (CLI, server stopped); the token store
   and audit log are not encrypted (no event data); one extra WAL segment per
   process start when encrypted; encryption cannot be disabled once enabled.
-  No command moves every old segment to a new data key: after `keys rotate-dek`
-  only a rewrite does (compaction for segments under 16 MiB, retention, a stale
-  index rebuild), and `strata upgrade` leaves current-format segments alone.
-  `keys rotate-dek` and `keys status` cover the main keyring only; the query log
-  keeps its own data key.
+  After an interrupted `rotate-kek` the server does not start until the command is
+  repeated. `keys rewrite --remove-old-keys` (ADR-0070) keeps every older key while a
+  file needs one or does not tell which, or a symbolic link lies in `wal/`,
+  `segments/` or `quarantine/`; files moved out of the data directory are not seen.
 - HTTP server (`strata-server`) has API-token auth, TLS (rustls), and an audit
-  log. No mTLS, no certificate hot-reload, no audit-log rotation, no gRPC;
+  log. No mTLS, no gRPC;
   SDKs are synchronous/blocking (Go uses contexts) and not published to a
   package registry.
-- HTTP connection limits (ADR-0018): no limit per client. A body is read before
-  the token is checked. The timeouts for heads, bodies and stalled readers are
-  not configurable, and a client that reads only tens of KB/s can be disconnected
-  by the 30 s one.
-- Audit log (ADR-0022): failed logins can still add about 50 records per second. A
-  crash can lose about a second of failed-login and denial records. A torn last
-  line after a crash blocks further audit records, and so admin actions, until it
-  is repaired by hand.
+- HTTP limits per client (ADR-0068) do not apply to loopback and trusted proxies. An
+  attacker with many addresses can still use all connections and the 50 audit
+  records per second. All users behind one address, or behind a proxy that is not
+  listed, count as one client. The stall limit for slow readers was measured on
+  macOS only. A refused client that stays connected can delay a shutdown by 10 s.
+- Audit log (ADR-0022, ADR-0069):
+  - Records removed from the end are only detected against a `last_seq` and
+    `last_hash` noted elsewhere. An end that is cut or overwritten with zeros looks
+    like a crash: it is moved aside and reported.
+  - Removing old files (`keep_files`, `keep_days`; off by default) also removes the
+    evidence in them.
+  - A crash can lose about a second of failed-login and denial records. A power loss
+    during a flood of them can make verification report an altered log.
+  - An idle server does not rotate. A reader that runs during a repair can report a
+    torn end that is gone; run it again.
 - In the Rust and Python SDKs a custom CA replaces the default roots; in Go it
   adds to them.
-- Deployment files: CI builds the image and checks its user and
+- Deployment files: CI builds the server's image and checks its user and
   `strata-server --version`. Serving traffic, TLS and the health check in a
-  container, the compose file and the systemd unit have never been run.
-  StrataStudio has no image or unit.
+  container, the compose file and the systemd units have never been run. The unit,
+  image and compose service of StrataStudio (ADR-0075) have not been run at all; CI
+  is set up to build the image and ask it for a session over TLS.
 - Permissions: `schema.read`, `schema.write`, `index.manage`, `backup.restore`,
   `user.manage` and `security.audit` can be granted, but no route checks them;
   tokens and the audit log are managed from the command line only.
@@ -35,36 +42,42 @@
   although every token belongs to one tenant (a backup holds all tenants' data).
 - OTLP: HTTP with protobuf or JSON (no gRPC transport); interop-tested with the official
   OpenTelemetry Go exporter, not with a Collector binary. Resource and scope
-  fields are copied into every record. One request may copy up to 1 GiB (more is
-  refused); that memory is not tied to the memory budget.
-- The auth-failure rate limit is a single global window (not per client/IP).
-  Per-tenant rate buckets are in memory (they reset on restart).
+  fields are copied into every record; the copies are reserved in the ingest region
+  first (ADR-0073).
+- Request bodies are received before memory is reserved for them, though only after
+  the token was checked: at most `max_body_bytes` each, bounded by `max_connections`.
+- Per-tenant rate buckets are in memory (they reset on restart).
 - Logs are JSON on stderr; no OpenTelemetry trace export yet.
 - Compaction is single-threaded with a simple size-tiered policy: it merges
   segments under 16 MiB up to about 64 MiB, one group per tenant per pass;
-  anything of 16 MiB or more is never merged again.
+  anything of 16 MiB or more is never merged again. A tenant that stores 1 GiB per
+  day has 5,800–23,400 segments after a year (computed, not measured); every start
+  opens each of them (ADR-0071). A damaged small segment makes the merges of its own
+  tenant fail.
 - Retention is applied periodically (default 60 s) at segment granularity; expired
   rows stay queryable until the next run. Age in whole days is the only way to
   delete data: there is no per-row delete, no update and no way to drop a tenant.
-- Retention rewrites all fully expired segments of a tenant in one step and
-  reserves memory for them. If that does not fit the background memory region (a
-  large backlog, for example after a first policy), the pass ends, later tenants
-  are skipped, and the same plan is retried after 60 s (found by reading, not
-  reproduced).
+- A segment with some expired rows that needs more memory than the background region
+  is not rewritten: these rows stay, and can be queried, until all its rows are
+  expired (`stratadb_maintenance_deferred_memory_total`; raise `merge_memory_ratio`). A segment
+  at the edge of the retention period is rewritten at every pass that finds expired
+  rows in it (ADR-0071).
 - Backups are full (no incremental), encrypted only when the database is
   (ADR-0024), and must be copied to another
   failure domain by the operator. Restore is offline only. They hold segments,
   the manifest and the keyring, not the API tokens, the audit log or the query log.
-  A destination that is a symlink, or ends in `/.`, fails only after everything
-  was copied, and leaves `<name>.tmp` behind.
+  A destination that is an empty mount point is not detected before copying (read
+  from the code, not tried).
 - Indexes: footer statistics + per-segment Bloom filters for id fields and
   selected string attributes; trigram filters prune `LIKE`/`ILIKE` segments
   (literal runs ≥ 3 characters, top-level conjuncts only). No exact-match
   postings (deferred: no row groups) and no token/phrase/prefix search
   operators. Changing Bloom or ngram settings affects only new segments.
-- Idempotency is bounded (24 h / 100 000 keys; not configurable in the server);
-  retries outside that bound, or retries without a key, are at-least-once. All
-  tenants share the 100 000 keys, so a busy tenant can push out another's.
+- Idempotency is bounded (24 h / 100 000 keys by default, configurable); retries
+  outside that bound, or without a key, are at-least-once. Tenants share the keys
+  fairly (ADR-0073). Keys of batches whose rows have all expired are lost at the next
+  restart. After the clock was set back, a restart can forget keys that were
+  remembered beyond a tenant's share. The index is not in the memory tree.
 - Disk reserve (512 MiB / 2 %) pauses writes before the volume fills; if
   the disk fills anyway (e.g. another process), a WAL write error still puts
   the engine into the failed state (restart required).
@@ -86,8 +99,6 @@
     background minimum share (SYS-11-002).
   - **Admission inputs:** PSI-based overload refusal works only on Linux,
     and admission does not budget estimated CPU.
-  - **Workload stats:** they are an HTTP endpoint and metrics, not a
-    `system.workload_stats` table.
   - **Measured effect:** in the embedded mixed benchmark on a 10-core
     laptop, classes give no measurable interactive-latency gain.
 
@@ -115,8 +126,6 @@
     disk is freed later than before.
   - **Large tenants:** segment lists are per-tenant vectors, so very large
     single tenants copy their list on publish while a snapshot holds it.
-  - **`system.snapshots`:** it is an HTTP endpoint and metrics, not a SQL
-    table.
 
 - P3 (ADR-0040):
   - **Ordered scans:** they need a LIMIT, no pagination and no aggregation,
@@ -124,10 +133,10 @@
     `event_time`, `ingest_time`, `service`, `severity_text`, `body`, the ids,
     or an attribute or resource key. `severity`, `severity_number` and
     computed keys do not qualify.
-  - **Plan cache:** it keys on exact text, so queries differing only in a
-    literal plan separately.
+  - **Plan cache:** queries that differ in a literal are planned separately.
   - **Q-error:** per query for the scan; per operator only for the filter
-    and the aggregation (ADR-0049).
+    and the aggregation (ADR-0049). It is high by design for queries that
+    `LIMIT` stops early.
   - **Wire protocol:** there is no native or columnar protocol.
 
 - Column statistics (ADR-0048):
@@ -141,18 +150,25 @@
   - **Exactness:** exact only up to 256 distinct values per group. Above
     that, the error is ≈ 1.6% standard and up to about 3% in tests.
     `stats.distinct_estimated` tells which case applies.
-  - **Speed:** arguments are read in place and dictionary entries are
-    hashed once per batch (ADR-0051), but updates still run per row, not
-    over a selection vector.
+  - **Large integers:** beyond 2^53 they are hashed as `f64`, so neighbouring
+    64-bit ids count as one. Use `count(DISTINCT x)` for them.
   - **Computed arguments:** aggregates over columns read them in place
     (ADR-0051/0052). Computed arguments (`time_bucket(...)`, comparisons)
     still evaluate per row, on borrowed operands since ADR-0053. Top-k sort keys are read
     in place for the bound test (ADR-0054); kept rows still copy theirs.
-  - **Missing alternatives:**
-    - no exact `count(DISTINCT x)`;
-    - no heavy-hitter (`topK`) sketch;
-    - no `uniq`/`uniqHLL12`/`uniqTheta` spellings.
+  - **Missing:** no `uniq`/`uniqHLL12`/`uniqTheta` spellings.
   - **Not from metadata:** never answered from segment metadata.
+- `count(DISTINCT x)` (ADR-0064):
+  - **Memory:** it holds every value: nearly 200 bytes for a group with one short
+    string. With spilling on, a query with `GROUP BY` can continue on disk, but the
+    set of one group must fit in memory.
+  - **Missing:** one expression only, no `DISTINCT` in other aggregates, never
+    answered from metadata.
+  - **Cancellation** is not checked inside the merge of one very large set.
+- `approx_top_k` (ADR-0065):
+  - An estimate can change within its bounds after a flush or compaction.
+  - No weights. Segments are read in waves of 4 per worker; what that costs with
+    real parallelism was not measured.
 - Cardinality estimation (ADR-0049):
   - **Consumers:** estimates are reported (EXPLAIN, stats, query log,
     metrics), seed the filter's initial conjunct order, and size group
@@ -168,8 +184,6 @@
     numbers.
   - **Memory:** each call keeps its own state (p50 + p99 of one column =
     two states), up to 32 KiB each.
-  - **Speed:** updates are per row, not batch-vectorized.
-  - **Missing:** no `topK` / heavy-hitter sketch.
 - Group-table presizing (ADR-0055):
   - **Merge destination:** with workers, the table that partials merge
     into still grows by doubling. Presizing it before the scan raised the
@@ -208,19 +222,36 @@
 - Partial aggregate cache (ADR-0045):
   - **Opt-in:** it is off by default.
   - **Scope:** aggregates only; memtable windows are always rescanned.
-  - **Q-error:** for cached queries it reads high, because the estimate
-    counts the rows a hit did not scan.
 - Query responses (ADR-0044):
   - **Built whole by default:** without `"stream": true` (ADR-0047, above),
     peak memory holds the result rows and their JSON, bounded by
     `max_query_rows`. The row limit is then checked only after the scan.
 - Sorting (ADR-0043):
-  - **No external sort:** results are bounded by `max_result_rows`.
+  - **Bounded results:** by `max_result_rows`, also with spilling.
   - **Granule skipping:** the top-k bound skips rows, not granules, for
     keys other than `event_time`.
-  - **Group top-k:** it still uses comparison selection.
+  - **Group top-k:** only ranking by one count is done without comparing groups.
   - **Small sorts:** normalized sorts of fewer than 4,096 rows that keep
     half of them measured 0.87× on integer keys.
+- Spilling to disk (ADR-0066):
+  - **Off by default.** How fast a query is that spills was never measured.
+  - **Not covered:** aggregation without `GROUP BY`, rows without `ORDER BY`, and one
+    batch of columns or one group that does not fit in memory.
+  - **One thread** reads the partitions back and does the last merge.
+  - **Small limits:** the lists of blocks count as memory, so a query with a small
+    limit and many workers can fail, not retryably, long before the disk limit (seen
+    at 900 KiB with 4 workers).
+  - A server killed during a spilling query was not tried; the crash test kills a
+    process that writes through the engine's spill area.
+- System tables (ADR-0067):
+  - `labels` of `system.metrics` is text, not a map; use `LIKE`.
+  - `git_commit` is NULL unless `STRATADB_GIT_COMMIT` was set for the build. The
+    allocator is not named.
+  - Pages over `system.snapshots`, `system.metrics` and `system.workload_stats` can
+    repeat or skip a row when rows come or go between pages.
+  - `EXPLAIN` of a built table still speaks of segments and memtable rows.
+  - Segment ids and sequence numbers in `system.parts` are counters of the whole
+    server, so gaps hint at the activity of other tenants.
 - Column cache and StrataStudio (ADR-0041, ADR-0042):
   - **Column cache:** it is off by default and needs `[storage]
     column_cache_bytes`. Shredded keys and projected map reads are not
@@ -228,12 +259,12 @@
   - **StrataStudio limitations:** the complete list is in
     `docs/studio/STATUS.md`. Each connection uses one token (one tenant), and
     sessions are held in memory.
-  - **StrataStudio's UI (ADR-0062) has no automated tests.** It was checked by
-    scripts in headless Chromium on macOS, which are not in the repository.
-    Firefox, Safari, other systems, screen readers, touch and zoom were not
-    tried. It has no import, no tools to create or change tables, holds at most
-    50,000 rows of a result, and shows the time of a whole EXPLAIN ANALYZE, not
-    of its steps.
+  - **StrataStudio's UI is tested in Chromium only** (ADR-0075), so far on macOS.
+    Firefox, Safari, screen readers and touch were not tried, and field borders miss
+    the contrast of WCAG 1.4.11 in the light and dark themes. STATUS.md lists the
+    functions without a test. The UI has no import, no tools to create or change
+    tables, holds at most 50,000 rows of a result, and shows the time of a whole
+    EXPLAIN ANALYZE, not of its steps.
   - **`/api/v1/schema`:** it lists keys from flushed segments only.
 
 ## Durability / testing gaps
@@ -243,16 +274,11 @@
   flush requests ("lying hardware") are out of scope. Damage to the last
   acknowledged WAL record with no later frame is indistinguishable from a torn
   tail (truncated).
-- Power loss while a flush or compaction overlaps with concurrent writers is not
-  simulated; process kills in that situation are tested (crash-matrix.md).
-- `strata wal truncate-damaged` repairs only the tail of the last WAL segment.
-  Damage in another segment, a gap or a damaged segment header needs a restore.
-- Fsync failures poison the WAL by design; recovery requires restart.
-- Tests that close an engine and open it again in one process can, rarely, find
-  the directory "in use by another process": a program started at that moment by
-  another test holds a copy of the lock file until it has started. Seen once in
-  `query_log::tests::entries_are_written_per_tenant_and_survive_reopen`; the
-  release before 2026-12-26 does the same. No data is involved.
+- An fsync that fails, followed by a restart and a power loss, is not simulated. On
+  Linux the next fsync can succeed without writing the data. The engine does stop at
+  the failed one.
+- No test notices when certain directory fsyncs are missing: between the two steps of
+  an audit log rotation, and before a data key is removed. The code has them.
 
 ## Performance
 - **Typed columns (ADR-0034):**
@@ -277,8 +303,8 @@
 - **Memory accounting (ADR-0030):**
   - Sizes are estimates from metadata and approximate sizes, not exact
     allocator figures; the RSS gap metric measures the difference.
-  - Queries cannot spill, so a query that needs more memory than its
-    limits fails.
+  - Queries can spill only when the server allows it (ADR-0066, above); otherwise
+    one that needs more memory than its limits fails.
   - Decoded filters are tracked but cannot be evicted. Only the column,
     partial and result caches give memory back (ADR-0058), so the cache
     region has no hard limit.
@@ -291,9 +317,9 @@
     - on cgroup v1 or macOS there is no pressure signal; only demand
       reclaim works there.
   - Nothing is accounted to the control region.
-  - Segment-encoding buffers during flush are not reserved, and neither is
-    the memory for building the segment indexes: one pointer per attribute
-    value (up to two while a list grows) and 256 KiB per trigram field.
+  - Segment-encoding buffers are not reserved. The memory of index builders is, by an
+    estimate up to 3.5 times the real use, so merges are cut or postponed earlier
+    than needed. During a flush the background region can briefly exceed its limit.
   - Outside Linux, RSS is read with `ps`.
 - **Query log (ADR-0029):**
   - Each tenant sees only its own entries; there is no cluster-admin view.
@@ -329,13 +355,14 @@
   - **One rate per engine:** there are no per-device rates.
   - **Not persisted:** a live change (`PUT /admin/compaction/throttle`) is
     lost on restart.
-  - **Only writes:** compaction reads and CPU have no budget.
+  - **Read and CPU budgets (ADR-0071):** off by default. They hold on average, with a
+    burst of one rewrite, do not cover upgrades and index rebuilds, and cannot be
+    changed live. `POST /admin/compaction` waits for them on a blocking thread.
   - **Defaults before measurement:** the automatic rate is 64 MiB/s until a
     flush of at least 4 MiB has been measured.
-  - **Long merges:** a due flush waits for the merge or retention pass in
-    progress, at unthrottled speed. If the ingest memory region fills during it,
-    writers can still be rejected after `write_stall_timeout`. Retention passes are
-    not split, and rewrites are not aborted.
+  - **Long merges:** a due flush waits for the rewrite in progress, at unthrottled
+    speed. If the ingest memory region fills during it, writers can still be rejected
+    after `write_stall_timeout`. Rewrites are not aborted.
   - **A small effect here:** on the development laptop (fast NVMe,
     CPU-bound compaction), pacing lowered commit p50/p99 during compaction
     by only 3–22%, in 3 noisy rounds. Slow or shared devices, where it
@@ -399,9 +426,15 @@
     not charged to the ingest region.
   - There is no benchmark report for them yet, and no automatic guard against a
     query over many small batches getting slower.
-- Planning runs on the network threads. Removing duplicate conditions compares each
-  with all earlier ones, so a filter of thousands of short terms takes noticeable
-  CPU there before the query is queued.
+- Planning runs on the network threads, before the query is queued.
+- `LIKE` of a column against a long pattern that mixes `%` and `_` costs up to text
+  length times pattern length per row.
+- Partial group tables of parallel workers are merged by one thread, and two or more
+  group keys that are not all codes are copied into a buffer per row.
+- Start-up (ADR-0072): it still grows with the number of segments, since every file is
+  opened and its footer kept in memory. A cold disk and Linux were not measured. The
+  helper threads of an open are not in the thread list. An encrypted database starts
+  a new WAL file at each open, with its fsyncs.
 - Group commit is adaptive (one fsync in flight per WAL). Waking the
   writers of a group uses a condition variable's `notify_all`, not O(1)
   syscalls (STRATA-SYS-07-006). The fsync latency and arrival-rate
@@ -425,10 +458,6 @@
 - **`strata indexes verify`** can call filters of freshly written segments stale
   and recommend a rebuild. The filters are sound and answers are right; the
   cause is not known.
-- **`count(*)` answered from metadata** reports 0 estimated matching rows, which
-  inflates the q-error metrics.
-- **Studio dashboard:** the Errors line of "Queries per second" does not count
-  invalid queries or timeouts.
 - Without `ORDER BY`, unpaginated result order is unspecified (paginated
   queries use commit order).
 - Pagination (ADR-0023) is keyset-based: each page rescans candidate segments
@@ -436,12 +465,13 @@
   pages of other orders cost about as much as the first. Aggregates and EXPLAIN
   cannot be paginated. Rows removed by retention between pages are skipped.
 - Query memory budget is an estimate, not exact accounting.
-- `GROUP BY` takes expressions only, not an output alias or position: a
-  `time_bucket(...)` that is selected and grouped is written twice.
+- StrataQL (ADR-0074): `SELECT DISTINCT … LIMIT` reads all matching rows; `HAVING` does
+  not lower the memory a query needs; errors found after parsing name the part but
+  not its place; no `ORDER BY` over aggregates that are not selected.
 - Fixed limits without a server setting: 100 million rows scanned per query, and
   at most 8 scan workers per query, also on larger machines.
-- `strata query` and `strata shell` cannot read `system.query_log`; only the
-  server can.
+- `strata query` and `strata shell` read `logs`, `system.parts`, `system.build_info`
+  and `system.columns`; the other system tables need the server.
 - `EXPLAIN ANALYZE` bypasses the partial and result caches, so it cannot show
   their effect.
 - `strata` CLI requires exclusive access to the data directory (no server
@@ -453,4 +483,5 @@
   missing from null and is not formula-escaped. An attribute that holds an object
   with serde_json's marker key `$serde_json::private::RawValue` may not survive a
   Parquet round trip (found by reading, not reproduced).
-- Resumable imports rely on the idempotency window (24 h / 100 000 keys).
+- Resumable imports rely on the idempotency window: 7 days / 5 000 000 keys in
+  `strata`, but a server that merges in between keeps only its own window.

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use stratadb_common::TenantId;
@@ -23,10 +24,17 @@ struct Srv {
     big: String,
     ops: String,
     mem: Arc<ServerMemory>,
+    engine: Arc<Engine>,
     _dir: tempfile::TempDir,
 }
 
 async fn start() -> Srv {
+    start_with(|_, _, _| ()).await
+}
+
+async fn start_with(
+    tweak: impl FnOnce(&mut MemorySettings, &mut EngineOptions, &mut ServerConfig),
+) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut store = TokenStore::load(dir.path()).unwrap();
     let mut mk = |t: &str, p: &[Permission]| {
@@ -51,27 +59,31 @@ async fn start() -> Srv {
             ..Default::default()
         },
     );
-    let plan = MemorySettings {
+    let mut settings = MemorySettings {
         max_server_memory_bytes: Some(1 << 30),
         ..MemorySettings::default()
-    }
-    .plan(None)
-    .unwrap();
-    let mem = ServerMemory::new(plan, quotas.clone());
+    };
     let mut o = EngineOptions::new(dir.path().join("data"));
     o.wal.durability = Durability::Sync;
     o.background = false;
+    let mut cfg = ServerConfig {
+        quotas: quotas.clone(),
+        ..ServerConfig::default()
+    };
+    tweak(&mut settings, &mut o, &mut cfg);
+    let plan = settings.plan(None).unwrap();
+    let mem = ServerMemory::new(plan, quotas);
     o.memory = Some(Arc::clone(&mem.ingest));
     o.cache_memory = Some(Arc::clone(&mem.cache));
     o.background_memory = Some(Arc::clone(&mem.background));
     let engine = Arc::new(Engine::open(o).unwrap());
-    let cfg = ServerConfig {
-        quotas,
-        ..ServerConfig::default()
-    };
     let app = router(
-        AppState::new(engine, TokenStore::load(dir.path()).unwrap(), cfg)
-            .with_memory(Arc::clone(&mem)),
+        AppState::new(
+            Arc::clone(&engine),
+            TokenStore::load(dir.path()).unwrap(),
+            cfg,
+        )
+        .with_memory(Arc::clone(&mem)),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -82,6 +94,7 @@ async fn start() -> Srv {
         big,
         ops,
         mem,
+        engine,
         _dir: dir,
     }
 }
@@ -153,11 +166,91 @@ async fn oversized_ingest_batch_is_not_retryable() {
     let ndjson = "application/x-ndjson";
     let (st, b) = http(&s, "POST", path, &s.small, ndjson, &line.repeat(2000)).await;
     let v: Value = serde_json::from_str(&b).unwrap();
-    assert_eq!((st, &v["retryable"]), (429, &json!(false)), "{v}");
+    assert_eq!((st, &v["retryable"]), (413, &json!(false)), "{v}");
     let msg = v["message"].as_str().unwrap();
     assert!(msg.contains("send smaller batches"), "{msg}");
     let (st, b) = http(&s, "POST", path, &s.small, ndjson, &line).await;
     assert_eq!(st, 200, "{b}");
+}
+
+/// Ingest requests that wait for memory (ADR-0073) and queries that wait for it
+/// or continue on disk (ADR-0066) share one limit. Neither waits for the other
+/// for good: each request ends, well or worth repeating, within what it may
+/// wait, and everything is given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_and_spilling_queries_do_not_block_each_other() {
+    const STUCK: Duration = Duration::from_secs(60);
+    let s = start_with(|m, o, c| {
+        m.wait_timeout = Duration::from_secs(2);
+        o.write_stall_timeout = Duration::from_secs(2);
+        o.background = true;
+        c.spill_max_bytes_per_query = 256 << 20;
+        c.spill_max_bytes_total = 256 << 20;
+    })
+    .await;
+    const ROWS: usize = 20_000;
+    ingest(&s, &s.big, ROWS).await;
+    s.engine.flush().unwrap();
+    let sql = "SELECT trace_id, count(*) AS n FROM logs WHERE service = 'api' \
+               GROUP BY trace_id ORDER BY trace_id LIMIT 3";
+    // Far less than the queries need together, and than all requests need.
+    s.mem.root.set_limit(s.mem.root.used() + (3 << 20));
+    let s = Arc::new(s);
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let s = Arc::clone(&s);
+        tasks.spawn(async move {
+            let (mut done, mut refused, mut spilled) = (0, 0, 0);
+            for _ in 0..4 {
+                let (st, v) = if n % 2 == 0 {
+                    query(&s, &s.big, sql).await
+                } else {
+                    let row = json!({"service": "other", "body": "x".repeat(300)}).to_string();
+                    let body = (row + "\n").repeat(1000);
+                    let path = "/api/v1/ingest/batch";
+                    let kind = "application/x-ndjson";
+                    let (st, b) = http(&s, "POST", path, &s.big, kind, &body).await;
+                    (st, serde_json::from_str(&b).unwrap())
+                };
+                if st == 200 {
+                    done += 1;
+                    spilled += v["stats"]["spill_bytes"].as_u64().unwrap_or(0);
+                    if n % 2 == 0 {
+                        assert_eq!(v["rows"].as_array().unwrap().len(), 3);
+                    }
+                } else {
+                    assert_eq!((st, &v["retryable"]), (429, &json!(true)), "{v}");
+                    refused += 1;
+                }
+            }
+            (n % 2 == 0, done, refused, spilled)
+        });
+    }
+    let all = tokio::time::timeout(STUCK, tasks.join_all()).await;
+    let all = all.expect("requests block each other");
+    eprintln!("(query, done, refused, spilled): {all:?}");
+    for queries in [true, false] {
+        let done: usize = all.iter().filter(|t| t.0 == queries).map(|t| t.1).sum();
+        assert!(
+            done > 0,
+            "no {} came through",
+            ["ingest", "query"][usize::from(queries)]
+        );
+    }
+    assert!(all.iter().any(|t| t.3 > 0), "nothing continued on disk");
+    assert_eq!(s.mem.query.used(), 0);
+    assert_eq!(s.engine.spill_area().stats().bytes_in_use, 0);
+    s.engine.flush().unwrap();
+    assert_eq!(s.mem.ingest.used(), 0);
+    // Alone, each gets on.
+    let (st, v) = query(
+        &s,
+        &s.big,
+        "SELECT count(*) AS n FROM logs WHERE service = 'api'",
+    )
+    .await;
+    assert_eq!((st, &v["rows"][0]["n"]), (200, &json!(ROWS)), "{v}");
+    ingest(&s, &s.big, 100).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

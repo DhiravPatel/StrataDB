@@ -1,0 +1,10 @@
+# Configuration inside the strata-studio image (deployments/docker/Dockerfile.studio).
+# The studio listens on all addresses of the container, so it does not start
+# without a password (STRATA_STUDIO_PASSWORD, at least 12 characters) and TLS.
+# Which addresses of the host reach it is decided by the published port.
+listen = "0.0.0.0:7171"
+data_dir = "/data"
+
+[tls]
+cert = "/etc/strata-studio/tls/cert.pem"
+key = "/etc/strata-studio/tls/key.pem"

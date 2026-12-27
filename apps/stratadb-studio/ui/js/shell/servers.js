@@ -8,7 +8,7 @@
 //   servers.isLoading(name)        its objects are being read, also by a refresh
 //   servers.data(name)             { who, schema, backups, retention }, each
 //                                  { ok: true, v } or { ok: false, e }; {} before connect
-//   servers.columnTypes(name)      Map column → declared type
+//   servers.columnTypes(name)      Map column of an event → declared type
 //   servers.tenant(name)           tenant of the token, or null
 //   await servers.reload()         read the registry again
 //   await servers.connect(name)    load the objects (once; refresh() forces it)
@@ -23,6 +23,7 @@
 
 import { studio, server } from '../api.js';
 import { settle } from '../util.js';
+import { hasEvents } from '../schema.js';
 import { emit } from './events.js';
 
 const CHECK_MS = 30000;
@@ -85,7 +86,7 @@ export const servers = {
   columnTypes(name) {
     const { schema } = entry(name).data;
     const out = new Map();
-    for (const t of (schema && schema.ok && schema.v.tables) || []) for (const c of t.columns || []) if (!out.has(c.name)) out.set(c.name, c.type);
+    for (const t of (schema && schema.ok && schema.v.tables) || []) if (hasEvents(t)) for (const c of t.columns) if (!out.has(c.name)) out.set(c.name, c.type);
     return out;
   },
   async reload() {

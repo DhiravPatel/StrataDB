@@ -57,6 +57,7 @@
 .chart .series { fill: none; stroke-linejoin: round; stroke-linecap: round; }
 .chart-legend { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px 6px; margin-left: auto; }
 .legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.legend-item.explained { cursor: help; }
 .swatch { flex: none; width: 16px; height: 16px; }
 .chart-tip { position: absolute; z-index: 20; padding: 5px 8px; border-radius: var(--radius); background: var(--tip); color: var(--tip-text); font-size: 12px; pointer-events: none; white-space: nowrap; }
 .chart-tip .legend-item { display: flex; margin-top: 3px; }

@@ -8,24 +8,37 @@
 //!   probes close the connection, so a dead client stops holding its query
 //!   resources.
 //!
-//! [`serve`] bounds what a slow or silent client can hold ([`ConnLimits`]):
-//! open connections, the wait for a request head, and the wait for a client
-//! that stops reading. It also bounds a graceful shutdown.
+//! [`serve`] bounds what a slow, silent or greedy client can hold
+//! ([`ConnLimits`], ADR-0068): open connections, in all and per client, the
+//! wait for a request, and the wait for a client that stops reading. It also
+//! bounds a graceful shutdown.
 
+mod client;
+mod stats;
+mod stream;
+
+use std::convert::Infallible;
 use std::future::Future;
-use std::io;
-use std::pin::{pin, Pin};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 
+use axum::http::{header, HeaderValue, Request};
 use axum::Router;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::service::Service as _;
+use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+
+pub(crate) use client::same_client;
+pub use client::{current_client, ClientKey, Clients, Proxies};
+pub(crate) use stats::family;
+pub use stats::{ConnStats, Refused, Timeout};
+pub use stream::{ClientIo, ClientListener, ClientStream};
 
 /// Keepalive idle time before the first probe.
 pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
@@ -56,16 +69,26 @@ pub struct ConnLimits {
     /// Open connections. Further clients wait in the listen backlog until
     /// one closes.
     pub max_connections: usize,
-    /// Longest wait for a complete request head, from the start of the
-    /// connection or the end of the previous response. It is therefore also
-    /// how long an idle keep-alive connection stays open.
+    /// Open connections of one client ([`ClientKey`]); further ones are
+    /// closed at once. `None`: a quarter of `max_connections`. Loopback
+    /// addresses and `trusted_proxies` are exempt.
+    pub max_connections_per_client: Option<usize>,
+    /// Peers whose `X-Forwarded-For` names the client of a request.
+    pub trusted_proxies: Proxies,
+    /// Always true in the server; tests have no other addresses.
+    pub exempt_loopback: bool,
+    /// Longest wait for a complete request head, from its first byte or the
+    /// start of the connection.
     pub head_timeout: Duration,
+    /// How long a connection stays open after a response without any part
+    /// of a new request.
+    pub keep_alive_timeout: Duration,
     /// Longest time to receive one request body.
     pub body_timeout: Duration,
-    /// Longest wait for a client that takes no response data. Closing the
-    /// connection cancels a query that is still streaming to it. TCP frees
-    /// buffer space in large steps, so a client that reads only some
-    /// kilobytes per second can reach it too.
+    /// Longest wait for a client that takes nothing of a response the server
+    /// has ready. What it took before buys more time, up to three times this
+    /// limit, so that one reading at least 8 KiB/s on average is kept.
+    /// Closing the connection cancels a query that is still streaming to it.
     pub write_stall_timeout: Duration,
     /// Time open requests get to finish after the shutdown signal.
     pub shutdown_timeout: Duration,
@@ -75,9 +98,13 @@ impl Default for ConnLimits {
     fn default() -> Self {
         Self {
             max_connections: 10_000,
+            max_connections_per_client: None,
+            trusted_proxies: Proxies::default(),
+            exempt_loopback: true,
+            head_timeout: Duration::from_secs(75),
             // Longer than the 60 s idle time common in load balancers, which
             // must not reuse a connection the server is closing.
-            head_timeout: Duration::from_secs(75),
+            keep_alive_timeout: Duration::from_secs(75),
             body_timeout: Duration::from_secs(120),
             write_stall_timeout: Duration::from_secs(30),
             // Leaves half of the service's TimeoutStopSec=60 to flush.
@@ -86,31 +113,48 @@ impl Default for ConnLimits {
     }
 }
 
-/// How often a full connection table is logged.
-const FULL_LOG_INTERVAL: Duration = Duration::from_secs(10);
+impl ConnLimits {
+    /// The limit per client in force.
+    pub fn per_client(&self) -> usize {
+        self.max_connections_per_client
+            .unwrap_or_else(|| (self.max_connections / 4).max(1))
+    }
+}
+
+/// How often a limit in force is logged.
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Serve `app` on `listener` until `signal` completes, then stop accepting
 /// and wait up to `shutdown_timeout` for open requests. Returns how many
 /// connections were still open then; they are closed, which cancels their
 /// queries.
-pub async fn serve<L: axum::serve::Listener>(
+pub async fn serve<L>(
     mut listener: L,
     app: Router,
     limits: &ConnLimits,
+    stats: &ConnStats,
     signal: impl Future<Output = ()>,
-) -> usize {
+) -> usize
+where
+    L: axum::serve::Listener<Addr = SocketAddr>,
+    L::Io: ClientIo,
+{
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let (stop, _) = watch::channel(());
     let mut conns = JoinSet::new();
     let mut full_logged: Option<Instant> = None;
+    let mut was_full = false;
     let mut signal = pin!(signal);
     loop {
         // Takes the slot before accepting, so waiting clients stay in the
         // backlog. Dropping this future loses neither.
         let next = async {
-            if slots.available_permits() == 0
-                && full_logged.is_none_or(|t| t.elapsed() >= FULL_LOG_INTERVAL)
-            {
+            let full = slots.available_permits() == 0;
+            if full && !was_full {
+                stats.full.fetch_add(1, Ordering::Relaxed);
+            }
+            was_full = full;
+            if full && full_logged.is_none_or(|t| t.elapsed() >= LOG_INTERVAL) {
                 full_logged = Some(Instant::now());
                 tracing::warn!(
                     component = "net",
@@ -119,13 +163,14 @@ pub async fn serve<L: axum::serve::Listener>(
                 );
             }
             let slot = Arc::clone(&slots).acquire_owned().await;
-            (slot, listener.accept().await.0)
+            (slot, listener.accept().await)
         };
         tokio::select! {
             () = &mut signal => break,
             Some(_) = conns.join_next() => {}
-            (Ok(slot), io) = next => {
-                conns.spawn(connection(io, app.clone(), limits.clone(), stop.subscribe(), slot));
+            (Ok(slot), (io, addr)) = next => {
+                let (app, limits) = (app.clone(), limits.clone());
+                conns.spawn(connection(io, addr.ip(), app, limits, stop.subscribe(), slot));
             }
         }
     }
@@ -144,23 +189,37 @@ pub async fn serve<L: axum::serve::Listener>(
 }
 
 /// Serve one connection. `stop` closes it after the request in progress.
-async fn connection<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+async fn connection<T: ClientIo>(
     io: T,
+    peer: IpAddr,
     app: Router,
     limits: ConnLimits,
     mut stop: watch::Receiver<()>,
     _slot: OwnedSemaphorePermit,
 ) {
-    let io = StallGuard {
-        io,
-        limit: limits.write_stall_timeout,
-        timer: None,
-        stalled: false,
-    };
+    let shared = Arc::clone(io.conn());
+    let timer = stream::HeadTimer::new(Arc::clone(&shared), &limits);
+    let app = TowerToHyperService::new(app);
+    let proxies = limits.trusted_proxies;
+    let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+        let client = proxies.client(peer, req.headers());
+        let conn = Arc::clone(&shared);
+        let response = app.call(req.map(|b| stream::RequestBody::new(b, &conn)));
+        client::serving(client, async move {
+            let mut r = response.await?;
+            // The rest of the body would have to be read before the next
+            // request, so there is none on this connection.
+            if conn.body_unread() {
+                r.headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            Ok::<_, Infallible>(r)
+        })
+    });
     let mut conn = pin!(hyper::server::conn::http1::Builder::new()
-        .timer(TokioTimer::new())
+        .timer(timer)
         .header_read_timeout(limits.head_timeout)
-        .serve_connection(TokioIo::new(io), TowerToHyperService::new(app)));
+        .serve_connection(TokioIo::new(io), service));
     let mut stopping = false;
     loop {
         tokio::select! {
@@ -176,87 +235,6 @@ async fn connection<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 conn.as_mut().graceful_shutdown();
             }
         }
-    }
-}
-
-/// Fails a write once the peer has taken no data for `limit`, so a client
-/// that stops reading cannot hold its connection (and its query) forever.
-struct StallGuard<T> {
-    io: T,
-    limit: Duration,
-    /// Created at the first wait, then reused.
-    timer: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// The timer runs since the first write that could not proceed.
-    stalled: bool,
-}
-
-impl<T> StallGuard<T> {
-    fn check<R>(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<R>>) -> Poll<io::Result<R>> {
-        if r.is_ready() {
-            self.stalled = false;
-            return r;
-        }
-        let limit = self.limit;
-        let timer = self
-            .timer
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
-        if !self.stalled {
-            self.stalled = true;
-            timer.as_mut().reset(tokio::time::Instant::now() + limit);
-        }
-        ready!(timer.as_mut().poll(cx));
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the client stopped reading",
-        )))
-    }
-}
-
-impl<T: AsyncRead + Unpin> AsyncRead for StallGuard<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
-    }
-}
-
-impl<T: AsyncWrite + Unpin> AsyncWrite for StallGuard<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let me = self.get_mut();
-        let r = Pin::new(&mut me.io).poll_write(cx, buf);
-        me.check(cx, r)
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let me = self.get_mut();
-        let r = Pin::new(&mut me.io).poll_write_vectored(cx, bufs);
-        me.check(cx, r)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
-        let r = Pin::new(&mut me.io).poll_flush(cx);
-        me.check(cx, r)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
-        let r = Pin::new(&mut me.io).poll_shutdown(cx);
-        me.check(cx, r)
     }
 }
 

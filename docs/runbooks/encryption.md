@@ -57,17 +57,64 @@ Dry runs, checks and commands that only read (`query`, `export`, `shell`,
   `strata keys generate --output kek-2.hex` then
   `strata keys rotate-kek --data-dir D --key-file kek-1.hex --new-key-file kek-2.hex`.
   Instant (rewraps the KEYRING, and the one of the query log). Point the
-  server at the new file. If it is interrupted, or the server then answers
-  `permission_denied` for the query log (older versions left its KEYRING out),
-  run the same command again with the same two keys. **Keep the
+  server at the new file. If the server then answers `permission_denied` for the
+  query log (older versions left its KEYRING out), run the same command again
+  with the same two keys. **Keep the
   old key file until every backup taken with it has expired** — a backup
   carries the KEYRING of its time.
 * **Data key:** `strata keys rotate-dek --data-dir D --key-file K`. New files
-  use the new key. Old segments keep theirs until compaction rewrites them;
-  `strata upgrade` leaves segments alone that are encrypted already, whatever
-  their data key. The query log keeps its own data key.
+  use the new key, of the database and of its query log (each has its own data
+  keys). Old files keep theirs until compaction or a rewrite (below) replaces
+  them; `strata upgrade` leaves segments alone that are encrypted already,
+  whatever their data key.
 
-Both need exclusive access (stop the server).
+Both need exclusive access (stop the server), and name both databases in the
+output (`databases`). They change one after the other. If a rotation stops in
+between, nothing is lost and each database opens as it is: run the same command
+again, and it does only what is missing. Do that before you start the server:
+after half a `rotate-kek` the two need different key files, and the server, which
+has one, does not start with either.
+
+### Move everything to the new data key
+After `rotate-dek`, for example because the old data key may be known to someone:
+
+```bash
+strata keys status  --data-dir D --key-file K                      # who uses which key
+strata keys rewrite --data-dir D --key-file K --dry-run            # changes nothing
+strata keys rewrite --data-dir D --key-file K --remove-old-keys
+```
+
+It rewrites every segment that is not under the newest data key (plaintext ones
+too), flushes and deletes old WAL files, and does the same for the query log.
+- **Contents:** segments are copied, not rebuilt. Rows, sequence numbers,
+  idempotency keys, filters and statistics stay as they are; only segment ids
+  change.
+- **Space:** old files are deleted after every batch, so it needs room for 64 MiB
+  (or the largest segment) on top of the disk reserve. If that is not free, it
+  stops before it writes anything.
+- **Interrupting it** is safe at any time; the next run continues. Progress goes
+  to standard error, one JSON line per batch.
+- **`--remove-old-keys`** removes each older data key that no file needs any
+  more. Without it the old keys stay in the KEYRING, wrapped, and nothing depends
+  on them. Backups are not affected: they carry their own KEYRING.
+- **Exit code 3** means that an older key had to stay. `needed_by` names the
+  files: usually something in `D/quarantine/`, which may be the only copy of
+  some events. Inspect it ([recovery.md](recovery.md)), delete it, and run the
+  command again. While there is a discarded WAL tail (`*.encrypted-from-*`), a
+  file StrataDB does not recognise or a symbolic link, every older key stays:
+  these do not tell which key is needed.
+- **Files you moved elsewhere are not seen.** It looks at `MANIFEST`, `wal/`,
+  `segments/` and `quarantine/` with everything below them. Before you use
+  `--remove-old-keys`, copy `D/KEYRING` to any file of this database that you
+  keep outside of them: without it, nobody can read that file again.
+
+### What `keys status` shows
+`usage` has the files and bytes of each data key, in total and by kind
+(`segments`, `wal`, `manifest`, `quarantine`); `not_encrypted`, `key_not_known`,
+`key_missing` (the KEYRING does not have the key: the file cannot be read) and
+`not_recognized` count the rest. `query_log` has the same for the query log.
+Judged by file headers, also while the server runs. Exit code 3: the KEYRING of
+the query log does not open with this key.
 
 ## Lost or wrong key
 * Wrong key → `permission_denied: the configured key (...) is not the
@@ -82,7 +129,9 @@ Backups of an encrypted database stay encrypted and include the KEYRING.
 Segments are copied as they are, so any that were written before encryption
 was enabled and not rewritten since are plaintext in the backup too.
 `strata backup verify|restore ... --key-file K` needs the key that was current
-when the backup was taken.
+when the backup was taken. Without it, `strata backup verify --without-key` can
+still tell whether the files are damaged
+([backup-restore.md](backup-restore.md)).
 
 ## Not covered
 Memory, swap and core dumps (disable core dumps, use encrypted swap); file

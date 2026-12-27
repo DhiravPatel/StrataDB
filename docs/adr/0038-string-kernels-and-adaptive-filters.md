@@ -56,6 +56,16 @@ The workspace forbids `unsafe`, so SIMD must come from dependencies.
 - **Reporting:** `QueryStats.filter_reorders`, and a line in EXPLAIN
   ANALYZE.
 
+*Update 2026-12-27:* a conjunction's first operand sees every row of a chunk, so
+its rows are one run. Integer, severity and dictionary-code tests then read the
+column as a slice (`kernels::map_rows`), and `integer OP literal` of the same
+type is one range test (`kernels::IntRange`). The first operand writes the
+result directly; later operands run on the rows it did not reject, as before.
+An attribute of a small map is looked for by key length first
+(`kernels::attribute`). Measured as in ADR-0037's update of this date,
+instructions per row: a time range on segments 196 to 56, `service = .. AND
+severity = ..` 99 to 53, an attribute comparison in memory 322 to 270.
+
 ### Constant folding (`plan::fold`, STRATA-SYS-08-018)
 - **What folds:** comparisons, `IN`, `LIKE`, `IS [NOT] NULL` /
   `IS [NOT] MISSING` and `time_bucket` over literals; `AND`/`OR`

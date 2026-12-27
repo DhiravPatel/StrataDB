@@ -14,6 +14,11 @@
 //! - **Bypass.** Each wait slice asks the caller's `bypass` closure whether
 //!   to stop waiting (a flush waiting for the manifest lock, shutdown). A
 //!   bypassed wait forgives the debt and is counted.
+//! - **Paying afterwards.** Work whose size is only known when it is done, or
+//!   that must not wait while it holds a lock, is charged afterwards
+//!   ([`RateLimiter::charge`]) and waits before the next piece
+//!   ([`RateLimiter::pay`]). The bypass closure ends that wait too, but the
+//!   debt stays: the rate holds on average whatever interrupts the waiting.
 //!
 //! Time comes from a [`Clock`], so tests run on a manual clock without
 //! sleeping.
@@ -129,30 +134,66 @@ impl RateLimiter {
         self.bucket.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Refill for the time since the last refill (capped at the burst).
-    fn refill(&self, b: &mut Bucket, rate: u64) {
+    /// Refill for the time since the last refill, less `spent` in that time;
+    /// what is left is capped at the burst.
+    fn refill(&self, b: &mut Bucket, rate: u64, spent: u64) {
         let now = self.clock.now();
         let dt = now.saturating_duration_since(b.last).as_secs_f64();
         b.last = now;
-        b.tokens = (b.tokens + dt * rate as f64).min(self.burst as f64);
+        b.tokens = (b.tokens + dt * rate as f64 - spent as f64).min(self.burst as f64);
     }
 
     /// Take `bytes` tokens, waiting while the bucket is in debt. `bypass`
     /// is asked before every wait slice; when it returns true the wait ends
     /// at once and the debt is forgiven.
     pub fn acquire(&self, bytes: u64, bypass: &dyn Fn() -> bool) -> Acquired {
+        let rate = self.rate();
+        if rate != 0 {
+            // The time before this call is worth the burst at most.
+            self.refill(&mut self.lock(), rate, 0);
+        }
+        self.charge(bytes);
+        let paid = self.pay(bypass);
+        if paid == Acquired::Bypassed {
+            self.forgive();
+        }
+        paid
+    }
+
+    /// Take `bytes` tokens for work done since the last [`Self::pay`], into
+    /// debt if needed. The time it took counts in full: work slower than the
+    /// rate owes nothing.
+    pub fn charge(&self, bytes: u64) {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let mut b = self.lock();
+        let rate = self.rate();
+        if rate == 0 {
+            // Unlimited: keep the bucket full for when a limit returns.
+            b.tokens = self.burst as f64;
+            b.last = self.clock.now();
+            return;
+        }
+        self.refill(&mut b, rate, bytes);
+    }
+
+    /// Drop the debt, if any.
+    pub fn forgive(&self) {
+        let mut b = self.lock();
+        b.tokens = b.tokens.max(0.0);
+        b.last = self.clock.now();
+    }
+
+    /// Wait until the bucket is out of debt. `bypass` is asked before every
+    /// wait slice and ends the wait; the debt remains.
+    pub fn pay(&self, bypass: &dyn Fn() -> bool) -> Acquired {
         {
             let mut b = self.lock();
             let rate = self.rate();
             if rate == 0 {
-                // Unlimited: keep the bucket full for when a limit returns.
                 b.tokens = self.burst as f64;
-                b.last = self.clock.now();
                 return Acquired::Granted;
             }
-            self.refill(&mut b, rate);
-            b.tokens -= bytes as f64;
+            self.refill(&mut b, rate, 0);
             if b.tokens >= 0.0 {
                 return Acquired::Granted;
             }
@@ -161,9 +202,6 @@ impl RateLimiter {
         let started = self.clock.now();
         let outcome = loop {
             if bypass() {
-                let mut b = self.lock();
-                b.tokens = b.tokens.max(0.0);
-                b.last = self.clock.now();
                 self.bypassed.fetch_add(1, Ordering::Relaxed);
                 break Acquired::Bypassed;
             }
@@ -174,7 +212,7 @@ impl RateLimiter {
                     b.tokens = self.burst as f64;
                     break Acquired::Granted;
                 }
-                self.refill(&mut b, rate);
+                self.refill(&mut b, rate, 0);
                 if b.tokens >= 0.0 {
                     break Acquired::Granted;
                 }
@@ -336,6 +374,49 @@ mod tests {
         l.acquire(MIB / 2, &never);
         let d = (clock.elapsed() - before).as_secs_f64();
         assert!((d - 0.5).abs() < 0.01, "{d}");
+    }
+
+    #[test]
+    fn work_can_be_paid_for_afterwards_and_an_interrupted_debt_remains() {
+        let (clock, l) = limiter(MIB, 0);
+        assert_eq!(l.pay(&never), Acquired::Granted, "no debt, no wait");
+        assert_eq!(clock.elapsed(), Duration::ZERO);
+        l.charge(10 * MIB);
+        assert_eq!(clock.elapsed(), Duration::ZERO, "charging never waits");
+        let c = Arc::clone(&clock);
+        let after = move || c.elapsed() >= Duration::from_secs(4);
+        assert_eq!(l.pay(&after), Acquired::Bypassed);
+        // Whatever happens meanwhile also pays; the rest is still owed.
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(l.pay(&never), Acquired::Granted);
+        let t = clock.elapsed().as_secs_f64();
+        assert!((t - 10.0).abs() < 0.2, "{t}");
+        l.charge(100 * MIB);
+        l.forgive();
+        assert_eq!(l.pay(&never), Acquired::Granted);
+        assert!((clock.elapsed().as_secs_f64() - t).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_time_work_takes_pays_for_it() {
+        let (clock, l) = limiter(MIB, MIB);
+        for _ in 0..5 {
+            // 12 MiB in ten seconds: two more are owed, less the burst once.
+            assert_eq!(l.pay(&never), Acquired::Granted);
+            clock.advance(Duration::from_secs(10));
+            l.charge(12 * MIB);
+        }
+        l.pay(&never);
+        let t = clock.elapsed().as_secs_f64();
+        assert!((t - 59.0).abs() < 0.01, "{t}");
+        // Slow work owes nothing, and saves the burst at most.
+        clock.advance(Duration::from_secs(100));
+        l.charge(MIB);
+        l.charge(2 * MIB);
+        let t = clock.elapsed();
+        l.pay(&never);
+        let waited = (clock.elapsed() - t).as_secs_f64();
+        assert!((waited - 1.0).abs() < 0.01, "{waited}");
     }
 
     #[test]

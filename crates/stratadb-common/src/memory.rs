@@ -174,6 +174,12 @@ impl MemoryTracker {
         self.chain().map(Self::limit).filter(|l| *l != 0).min()
     }
 
+    /// Whether `bytes` more fit now (nothing is reserved or reclaimed).
+    pub fn fits(&self, bytes: u64) -> bool {
+        self.chain()
+            .all(|n| n.limit() == 0 || n.used().saturating_add(bytes) <= n.limit())
+    }
+
     /// Change the limit (live settings). Usage above a lowered limit is not
     /// reclaimed; new reservations fail until usage drops below it.
     pub fn set_limit(&self, limit: u64) {
@@ -442,6 +448,17 @@ impl Reservation {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+
+    /// Hand up to `most` bytes to the caller, who releases them on `tracker`.
+    /// Returns how many; none if this is a reservation on another tracker.
+    pub fn hand_over(&mut self, tracker: &Arc<MemoryTracker>, most: u64) -> u64 {
+        if !Arc::ptr_eq(&self.tracker, tracker) {
+            return 0;
+        }
+        let bytes = self.bytes.min(most);
+        self.bytes -= bytes;
+        bytes
+    }
 }
 
 impl Drop for Reservation {
@@ -544,6 +561,16 @@ impl Accountant {
                 self.reserved = usage;
             }
         }
+    }
+
+    /// The reservation for `usage` bytes, already covered, on its own; the
+    /// rest is released. `None` without a tracker.
+    pub fn into_reservation(mut self, usage: u64) -> Option<Reservation> {
+        self.trim(usage);
+        self.tracker.as_ref().map(|t| Reservation {
+            tracker: Arc::clone(t),
+            bytes: std::mem::take(&mut self.reserved),
+        })
     }
 
     /// Take over `other`'s reservation (merging a worker's partial result)
@@ -700,6 +727,33 @@ pub fn untracked_is_alarming(resident: u64, tracked: u64, ratio: f64, min_bytes:
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_reservation_passes_from_the_accountant_to_another_owner() {
+        let root = MemoryTracker::root("process", 0);
+        let ingest = root.child("ingest", 1000);
+        let mut a = Accountant::new(Some(Arc::clone(&ingest)), 400, Duration::ZERO);
+        a.set_usage(500).unwrap();
+        assert_eq!(ingest.used(), 800);
+        assert!(ingest.fits(200) && !ingest.fits(201));
+        let mut r = a.into_reservation(500).unwrap();
+        assert_eq!((r.bytes(), root.used()), (500, 500));
+        // The new owner releases what it took, the reservation the rest.
+        assert_eq!(r.hand_over(&ingest, 300), 300);
+        assert_eq!((r.bytes(), ingest.used()), (200, 500));
+        assert_eq!(r.hand_over(&ingest, 300), 200);
+        drop(r);
+        assert_eq!(ingest.used(), 500);
+        ingest.release(500);
+        // One on another tracker is only released.
+        let mut r = Reservation::new(&root, 10, Duration::ZERO).unwrap();
+        assert_eq!(r.hand_over(&ingest, 10), 0);
+        drop(r);
+        assert_eq!((root.used(), ingest.used()), (0, 0));
+        assert!(Accountant::new(None, 1, Duration::ZERO)
+            .into_reservation(5)
+            .is_none());
+    }
 
     #[test]
     fn reservations_are_hierarchical_and_all_or_nothing() {

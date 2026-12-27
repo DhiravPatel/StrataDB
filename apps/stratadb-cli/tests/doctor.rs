@@ -261,6 +261,19 @@ fn doctor_checks_host_tls_backups_and_indexes() {
     assert!(v.to_string().contains("newest backup `b1`"), "{v:#}");
     assert!(v.to_string().contains("unfinished: b2.tmp"), "{v:#}");
     std::fs::remove_dir(&killed).unwrap();
+    // Backups inside the data directory are refused.
+    let inside = config(t.path(), &c2, &k2, Some(&Path::new(d).join("backups")));
+    let inside = [
+        "doctor",
+        "--data-dir",
+        d,
+        "--config",
+        inside.to_str().unwrap(),
+    ];
+    let (_, v) = strata(&inside);
+    assert_eq!(status_of(&v, "backups"), "warn", "{v:#}");
+    assert!(v.to_string().contains("inside the data directory"), "{v:#}");
+    let cfg2 = config(t.path(), &c2, &k2, Some(&backups));
     // ...unless it is older than the allowed age.
     let (_, v) = strata(&[
         "doctor",
@@ -451,4 +464,62 @@ fn find_status(v: &serde_json::Value, id: &str) -> String {
         .find(|c| c["id"] == id)
         .map(|c| c["status"].as_str().unwrap().to_owned())
         .unwrap_or_default()
+}
+
+/// The audit check covers all files, reports their size, and tells an end cut
+/// off by a crash (which it leaves alone) from an altered log.
+#[test]
+fn doctor_reports_the_audit_log() {
+    use stratadb_server::audit::{AuditLog, Rotation};
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("d");
+    let d = data.to_str().unwrap();
+    let input = tmp.path().join("e.ndjson");
+    std::fs::write(&input, "{\"body\":\"m\"}\n").unwrap();
+    let ingest = ["ingest", "--data-dir", d, "--tenant", "t", "--file"];
+    assert_eq!(
+        strata(&[&ingest[..], &[input.to_str().unwrap()]].concat()).0,
+        0
+    );
+    let audit = || {
+        let (_, v) = strata(&["doctor", "--data-dir", d]);
+        let checks = v["checks"].as_array().unwrap().clone();
+        let c = checks.into_iter().find(|c| c["check"] == "audit").unwrap();
+        (
+            c["status"].as_str().unwrap().to_owned(),
+            c["detail"].as_str().unwrap().to_owned(),
+        )
+    };
+    assert_eq!(audit(), ("ok".into(), "no audit log".into()));
+
+    let log = AuditLog::open(&data).unwrap().with_rotation(Rotation {
+        max_bytes: Some(1),
+        ..Rotation::default()
+    });
+    for i in 0..4 {
+        log.record("test", None, serde_json::json!({"i": i}))
+            .unwrap();
+    }
+    let files: Vec<_> = std::fs::read_dir(data.join("audit"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let bytes: u64 = files.iter().map(|p| p.metadata().unwrap().len()).sum();
+    let intact = format!("hash chain intact (6 records, 3 files, {bytes} bytes)");
+    assert_eq!(audit(), ("ok".into(), intact));
+
+    let path = AuditLog::path_for(&data);
+    let whole = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &whole[..whole.len() - 5]).unwrap();
+    let before = snapshot(&data);
+    let (status, detail) = audit();
+    assert_eq!(status, "warn", "{detail}");
+    assert!(detail.contains("cut off by a crash"), "{detail}");
+    assert_eq!(snapshot(&data), before);
+
+    std::fs::write(&path, &whole).unwrap();
+    std::fs::remove_file(data.join("audit/audit-00000000000000000000.log")).unwrap();
+    let (status, detail) = audit();
+    assert_eq!(status, "fail", "{detail}");
+    assert!(detail.contains("2 files"), "{detail}");
 }

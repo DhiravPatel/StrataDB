@@ -426,7 +426,7 @@ fn shell_runs_piped_statements() {
     .success());
     let script = "SELECT service, count(*) AS n\n  FROM logs GROUP BY service ORDER BY service;\n\
                   \\rows 5\nSELECT event_id FROM logs;\n\\format json\nSELECT event_id FROM logs WHERE event_id = 'e3';\n\
-                  SELECT nope FROM logs;\n\\bogus\n\\q\nSELECT 'never reached';\n";
+                  SELECT sevrity\n  FROM logs;\nSELECT service,\n  cuont(*) FROM logs;\n\\bogus\n\\q\nSELECT 'never reached';\n";
     let o = strata_stdin(&["shell", "--data-dir", &s("d"), "--tenant", "t"], script);
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("| service | n |"), "{out}");
@@ -435,7 +435,15 @@ fn shell_runs_piped_statements() {
     assert!(out.contains("Display limit is 5 rows."), "{out}");
     assert!(out.contains("(5 rows; more rows exist"), "{out}");
     assert!(out.contains("{\"event_id\":\"e3\"}"), "{out}");
-    assert!(out.contains("ERROR: invalid_input"), "{out}");
+    assert!(
+        out.contains(
+            "ERROR: invalid_input: syntax error at offset 7 (line 1, column 8): \
+             unknown column `sevrity`; did you mean `severity`?\n\
+             ERROR: invalid_input: syntax error at offset 18 (line 2, column 3): \
+             unknown function `cuont`; did you mean `count`?\n"
+        ),
+        "{out}"
+    );
     assert!(out.contains("ERROR: unknown command \\bogus"), "{out}");
     assert!(!out.contains("never reached"), "{out}");
     assert_eq!(o.status.code(), Some(3), "a failed statement → exit 3");

@@ -35,9 +35,9 @@ and from monitoring (for example daily with `--config`, alerting on `warn`).
 | `fd_limit` | soft `RLIMIT_NOFILE` < segments + WAL segments + 256 | limit < 4× that |
 | `clock` | — | a segment was created in the future (clock moved backwards) |
 | `tls` (with `--config` and `[tls]`) | cert/key does not load, or the certificate has expired | expires within 30 days; key file readable by group/other |
-| `backups` (with `--config` and `[backup] dir`) | — | no backup, an unreadable `BACKUP` manifest, an unfinished one (`<name>.tmp`: running, or left by a killed process), or the newest is older than `--max-backup-age-hours` |
+| `backups` (with `--config` and `[backup] dir`) | — | the directory is inside the data directory, so that every backup is refused; no backup, an unreadable `BACKUP` manifest, an unfinished one (`<name>.tmp`: running, or left by a killed process), or the newest is older than `--max-backup-age-hours` |
 | `tokens` | — | token store mode is not 600 |
-| `audit` | hash chain broken | — |
+| `audit` | hash chain broken in any audit file, or a file removed without a record | the end was cut off by a crash (the next server start or token command moves it to a separate file); the log is locked. The detail gives records, files and bytes |
 
 ### Notes
 

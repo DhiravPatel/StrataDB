@@ -66,6 +66,25 @@
 *Update 2026-12-26:* `time_bucket` keys are coded per batch and take part in dense
 grouping, within limits (ADR-0063).
 
+*Update 2026-12-27:* rows are grouped a chunk at a time (`exec/coded.rs`,
+`exec.rs`).
+- **Codes column by column:** a chunk's combined codes are computed in one loop
+  per key column, with the range check of every code in the same loop. A code
+  outside its key's space sends the whole chunk to the regular path, which
+  reports it.
+- **Encoded keys looked up in place:** a single key whose `group_key_bytes`
+  already lie in the column's buffer (a short string of an attribute chunk) is
+  hashed and compared there. The group table hashes key bytes without the
+  length of the first key, so both ways give one hash. A key that is not found
+  is inserted through the regular path.
+- **Ranking by a count:** `ORDER BY count(..) LIMIT k` over groups keeps the
+  best `k` in one pass over the counts (`sort::first_k`). Ties keep first-seen
+  order, as before.
+- **Measured** (instructions per row, 100,000 generated rows, minimum of 8 runs,
+  one worker, all updates of this date together): `GROUP BY severity` 70 to 29,
+  `GROUP BY service, time_bucket` 250 to 143, `GROUP BY attributes['user_id']
+  ORDER BY count(*) LIMIT 10` 721 to 518. Results are identical.
+
 ### Group-table accounting and statistics
 - **Reserve before growing:** `GroupTable::growth_bytes(key_len)` is an
   upper bound on what the next insert allocates: the table's buckets and

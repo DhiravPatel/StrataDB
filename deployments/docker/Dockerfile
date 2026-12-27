@@ -7,6 +7,8 @@
 FROM rust:1.95-slim-bookworm AS build
 WORKDIR /src
 COPY . .
+# The commit in system.build_info; empty means unknown.
+ARG STRATADB_GIT_COMMIT=
 RUN cargo build --release --locked -p stratadb-server -p stratadb-cli \
  && strip target/release/strata-server target/release/strata
 

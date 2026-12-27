@@ -22,9 +22,13 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use stratadb_common::{Error, Result, TenantId};
 
+use crate::budget::{
+    map_copy_heap, map_heap, push_item, MemoryBudget, Meter, Refused, Unlimited, EVENT_SLOT,
+};
 use crate::event::{Event, Severity};
 use crate::tape::{MapBuilder, Node, Tape};
 use crate::validate::{validate_event, Limits};
@@ -155,7 +159,8 @@ fn any_value(t: &mut Tape<'_>, at: usize, depth: usize, lim: &Limits) -> Result<
                 if matches!(t.node(values), Node::Array(_)) {
                     let (mut i, end) = (values + 1, t.after(values));
                     while i < end {
-                        list.push(any_value(t, i, depth + 1, lim)?);
+                        let v = any_value(t, i, depth + 1, lim)?;
+                        push_item(&mut list, v, &t.meter)?;
                         i = t.after(i);
                     }
                 }
@@ -186,6 +191,8 @@ fn key_values(
     }
     let (mut kv, end) = (at + 1, t.after(at));
     let mut m = MapBuilder::new((end - kv) / 7); // nodes of a {key, value}
+    let expected = map_heap((end - kv) / 3); // of one without a value
+    t.meter.add(expected)?;
     let (mut n, mut failed) = (0, None);
     while kv < end {
         match key_value(t, kv, depth, lim) {
@@ -199,6 +206,7 @@ fn key_values(
         kv = t.after(kv);
     }
     let m = m.finish();
+    t.meter.sub(expected.saturating_sub(map_heap(m.len())));
     if m.len() < n {
         let mut seen = BTreeSet::new();
         let repeated = t
@@ -262,6 +270,21 @@ pub struct OtlpBatch {
     pub records: Vec<Result<Event>>,
 }
 
+/// Run a mapping of `payload` bytes whose memory `budget` grants.
+pub(crate) fn within<'m>(
+    budget: &'m mut dyn MemoryBudget,
+    payload: usize,
+    map: impl FnOnce(&Rc<Meter<'m>>) -> Result<OtlpBatch>,
+) -> Result<OtlpBatch> {
+    let meter = Meter::new(budget);
+    // All strings of the payload together are no longer than it.
+    let r = meter
+        .add(payload)
+        .map_err(Error::from)
+        .and_then(|()| map(&meter));
+    meter.take_refusal().map_or(r, Err)
+}
+
 /// What the records of one `ScopeLogs` have in common.
 struct Shared<'l> {
     tenant: &'l TenantId,
@@ -299,11 +322,28 @@ pub fn events_from_json(
     ingest_time: i64,
     lim: &Limits,
 ) -> Result<OtlpBatch> {
-    let mut t = Tape::default();
-    t.read_slice(body)
-        .map_err(|e| bad(format!("invalid JSON: {e}")))?;
-    map_export_request(&mut t, tenant, ingest_time, lim)
+    events_from_json_within(body, tenant, ingest_time, lim, &mut Unlimited)
 }
+
+/// [`events_from_json`], its memory granted by `budget`.
+pub fn events_from_json_within(
+    body: &[u8],
+    tenant: &TenantId,
+    ingest_time: i64,
+    lim: &Limits,
+    budget: &mut dyn MemoryBudget,
+) -> Result<OtlpBatch> {
+    within(budget, body.len(), |meter| {
+        let mut t = Tape::new(meter);
+        t.read_slice(body)
+            .map_err(|e| bad(format!("invalid JSON: {e}")))?;
+        map_export_request(&mut t, tenant, ingest_time, lim)
+    })
+}
+
+/// A record's place in the batch, and the short strings its mapping adds (hex
+/// ids, `otel.*` keys) or the message of its error.
+const RECORD: usize = EVENT_SLOT + 256;
 
 /// Map the `ExportLogsServiceRequest` on `t`, in its JSON shape.
 pub(crate) fn map_export_request(
@@ -341,6 +381,7 @@ pub(crate) fn map_export_request(
             scope_attrs: BTreeMap::new(),
         };
         let resource_size = copy_size(&[&shared.service], &shared.resource);
+        let resource_heap = map_copy_heap(&shared.resource);
         let sls = t.get(rl, "scopeLogs");
         for sl in positions(t, sls) {
             let scope = t.get(sl, "scope");
@@ -352,8 +393,19 @@ pub(crate) fn map_export_request(
             shared.scope_attrs = key_values(t, attrs, 1, lim)?;
             let scope = [&shared.scope_name, &shared.scope_version];
             let size = resource_size + copy_size(&scope, &shared.scope_attrs);
+            // What a record's copy of the shared fields takes.
+            let copy = resource_heap
+                + map_copy_heap(&shared.scope_attrs)
+                + [&shared.service, scope[0], scope[1]]
+                    .into_iter()
+                    .flatten()
+                    .map(String::len)
+                    .sum::<usize>();
             let lrs = t.get(sl, "logRecords");
-            for lr in positions(t, lrs) {
+            let lrs = positions(t, lrs);
+            t.meter.add(lrs.len().saturating_mul(RECORD))?;
+            records.reserve(lrs.len());
+            for lr in lrs {
                 copied = copied.saturating_add(size);
                 if copied > lim.max_event_bytes.saturating_mul(MAX_SHARED_EVENTS) {
                     return Err(bad(
@@ -361,7 +413,16 @@ pub(crate) fn map_export_request(
                          send fewer records per request",
                     ));
                 }
-                records.push(log_record(t, lr, &shared));
+                let before = t.meter.used();
+                t.meter.add(copy)?;
+                let r = log_record(t, lr, &shared);
+                if t.meter.refused() {
+                    return Err(Refused.into());
+                }
+                if r.is_err() {
+                    t.meter.reset(before);
+                }
+                records.push(r);
             }
         }
     }
@@ -434,6 +495,7 @@ fn log_record(t: &mut Tape<'_>, at: usize, shared: &Shared<'_>) -> Result<Event>
             .unwrap_or(Severity::Unspecified)
     };
     let attrs = &mut e.attributes;
+    let own = attrs.len();
     if num != 0 && i64::from(e.severity.as_u8()) != num {
         put_reserved(attrs, "otel.severity_number", Value::Int(num))?;
     }
@@ -468,6 +530,7 @@ fn log_record(t: &mut Tape<'_>, at: usize, shared: &Shared<'_>) -> Result<Event>
             Value::Map(shared.scope_attrs.clone()),
         )?;
     }
+    t.meter.add(map_heap(attrs.len()) - map_heap(own))?;
     validate_event(&e, lim)?;
     Ok(e)
 }

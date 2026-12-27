@@ -63,6 +63,31 @@ fn run(e: &Engine, tenant: &str, sql: &str, o: &QueryOptions) -> QueryOutput {
 
 const HOUR: Option<Duration> = Some(Duration::from_secs(3600));
 
+/// A cached result stands for every row behind it, also those its own run
+/// took from cached partials: else its estimate looks wrong by the whole scan.
+#[test]
+fn a_result_made_of_partials_counts_their_rows() {
+    let d = tempfile::tempdir().unwrap();
+    let e = engine(d.path());
+    let cache = Arc::new(ResultCache::new(16 << 20, None));
+    let partials = Arc::new(stratadb_query::PartialCache::new(16 << 20, None));
+    let with = |ttl| QueryOptions {
+        partial_cache: Some(Arc::clone(&partials)),
+        ..opts(&cache, ttl)
+    };
+    let sql = "SELECT service, count(body) AS n FROM logs GROUP BY service";
+    let work = |o: &QueryOutput| (o.stats.rows_scanned, o.stats.rows_from_cache);
+    // 300 rows in segments, 50 in the memtable.
+    let first = run(&e, "a", sql, &with(None));
+    assert_eq!(work(&first), (350, 0));
+    let second = run(&e, "a", sql, &with(HOUR));
+    assert_eq!(work(&second), (50, 300));
+    let hit = run(&e, "a", sql, &with(HOUR));
+    assert!(hit.stats.result_from_cache);
+    assert_eq!(work(&hit), (0, 350));
+    assert_eq!(hit.stats.scan_q_error(350), Some(1.0));
+}
+
 #[test]
 fn hits_are_opt_in_and_identical() {
     let d = tempfile::tempdir().unwrap();
@@ -117,6 +142,37 @@ fn hits_are_opt_in_and_identical() {
         );
         assert!(!x.stats.result_from_cache && x.explain.is_some());
     }
+}
+
+/// A repeated estimate is still reported as one: 0 means exact.
+#[test]
+fn a_hit_says_which_values_are_estimates() {
+    let d = tempfile::tempdir().unwrap();
+    let e = engine(d.path());
+    let mut events = batch(&t("a"), 1000, 1500);
+    for (i, ev) in events.iter_mut().enumerate() {
+        ev.attributes.insert("n".into(), Value::Int(i as i64));
+    }
+    e.write_batch(&t("a"), events).unwrap();
+    let cache = Arc::new(ResultCache::new(16 << 20, None));
+    let sql = "SELECT approx_top_k(body, 3), approx_count_distinct(body), count(DISTINCT body), \
+               approx_quantile(attributes['n'], 0.5) FROM logs";
+    let miss = run(&e, "a", sql, &opts(&cache, HOUR));
+    let hit = run(&e, "a", sql, &opts(&cache, HOUR));
+    assert!(!miss.stats.result_from_cache && hit.stats.result_from_cache);
+    assert_eq!(hit.rows, miss.rows);
+    let of = |o: &QueryOutput| {
+        let s = &o.stats;
+        [
+            s.top_k_estimated,
+            s.distinct_estimated,
+            s.distinct_values_held,
+            s.quantile_estimated,
+            s.quantile_folded,
+        ]
+    };
+    assert_eq!(of(&miss), [1, 1, 1850, 1, 0]);
+    assert_eq!(of(&hit), of(&miss));
 }
 
 #[test]

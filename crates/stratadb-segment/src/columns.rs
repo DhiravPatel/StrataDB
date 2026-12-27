@@ -434,7 +434,7 @@ fn get_dict_codes(d: &mut Decoder<'_>, rows: usize, entries: usize) -> Result<Ve
     if entries < 0x80 && d.remaining() == rows {
         // Every code of such a dictionary is a single byte.
         let raw = d.get_raw(rows)?;
-        if raw.iter().max().is_some_and(|c| usize::from(*c) > entries) {
+        if usize::from(raw.iter().fold(0, |m, c| m.max(*c))) > entries {
             return Err(out_of_range());
         }
         return Ok(raw.iter().map(|c| u32::from(*c)).collect());

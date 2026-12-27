@@ -30,6 +30,9 @@
 
 use std::collections::VecDeque;
 
+use stratadb_common::codec::{Decoder, Encoder};
+use stratadb_common::Result;
+
 /// Relative accuracy of the sketch phase (1%).
 pub const ALPHA: f64 = 0.01;
 /// Values kept exactly before switching to the sketch.
@@ -129,6 +132,19 @@ impl Store {
     fn heap_bytes(&self) -> usize {
         self.counts.capacity() * 8
     }
+
+    fn encode(&self, e: &mut Encoder) {
+        e.put_uvarint(self.counts.len() as u64);
+        e.put_ivarint(i64::from(self.lo));
+        self.counts.iter().for_each(|c| e.put_uvarint(*c));
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self> {
+        let n = d.get_len(MAX_BINS, 1)?;
+        let lo = i32::try_from(d.get_ivarint()?).unwrap_or_default();
+        let counts = (0..n).map(|_| d.get_uvarint()).collect::<Result<_>>()?;
+        Ok(Self { lo, counts })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,6 +159,29 @@ pub(crate) struct Bins {
 }
 
 impl Bins {
+    /// Count `x` in its bin if that is held already: nothing grows or
+    /// folds. False, with nothing changed, for any other value.
+    #[inline]
+    fn count_held(&mut self, x: f64) -> bool {
+        let (store, magnitude) = if x > 0.0 {
+            (&mut self.pos, x)
+        } else {
+            (&mut self.neg, -x)
+        };
+        // Not zeros, infinities or NaN.
+        if !(magnitude > 0.0 && magnitude < f64::INFINITY) {
+            return false;
+        }
+        let at = usize::try_from(index(magnitude) - store.lo).ok();
+        match at.and_then(|at| store.counts.get_mut(at)) {
+            Some(n) => {
+                *n += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn add(&mut self, x: f64, n: u64) {
         if x == f64::INFINITY {
             self.pos_inf += n;
@@ -230,7 +269,17 @@ impl QuantileSketch {
     }
 
     /// Add one value (NaN is skipped); returns the heap growth in bytes.
+    #[inline]
     pub(crate) fn insert(&mut self, x: f64) -> usize {
+        if let QuantileSketch::Bins(b) = self {
+            if b.count_held(x) {
+                return 0;
+            }
+        }
+        self.insert_new(x)
+    }
+
+    fn insert_new(&mut self, x: f64) -> usize {
         if x.is_nan() {
             return 0;
         }
@@ -280,6 +329,40 @@ impl QuantileSketch {
                 *self = QuantileSketch::Bins(bins);
             }
         }
+    }
+
+    /// For a temporary spill file (ADR-0066); not a storage format.
+    pub(crate) fn encode(&self, e: &mut Encoder) {
+        match self {
+            QuantileSketch::Exact(v) => {
+                e.put_uvarint(v.len() as u64);
+                v.iter().for_each(|x| e.put_f64(*x));
+            }
+            QuantileSketch::Bins(b) => {
+                e.put_uvarint(EXACT_MAX as u64 + 1);
+                for n in [b.zero, b.neg_inf, b.pos_inf, u64::from(b.collapsed)] {
+                    e.put_uvarint(n);
+                }
+                b.neg.encode(e);
+                b.pos.encode(e);
+            }
+        }
+    }
+
+    pub(crate) fn decode(d: &mut Decoder<'_>) -> Result<Self> {
+        let n = d.get_len(EXACT_MAX + 1, 0)?;
+        if n <= EXACT_MAX {
+            let v = (0..n).map(|_| d.get_f64()).collect::<Result<_>>()?;
+            return Ok(QuantileSketch::Exact(v));
+        }
+        Ok(QuantileSketch::Bins(Box::new(Bins {
+            zero: d.get_uvarint()?,
+            neg_inf: d.get_uvarint()?,
+            pos_inf: d.get_uvarint()?,
+            collapsed: d.get_uvarint()? != 0,
+            neg: Store::decode(d)?,
+            pos: Store::decode(d)?,
+        })))
     }
 
     /// The result is an estimate (more than `EXACT_MAX` values).
@@ -361,6 +444,34 @@ mod tests {
         assert_eq!(rank(0.5, 10), 4); // 4.5 → 4
         assert_eq!(rank(0.5, 11), 5);
         assert_eq!(rank(0.99, 1), 0);
+    }
+
+    #[test]
+    fn a_spilled_sketch_is_the_same_sketch() {
+        let wide = |n: usize| -> Vec<f64> {
+            (0..n)
+                .map(|i| match i % 7 {
+                    0 => 0.0,
+                    1 => f64::INFINITY,
+                    2 => f64::NEG_INFINITY,
+                    k => (1.0 - 2.0 * (k % 2) as f64) * 10f64.powi(i as i32 % 40 - 20),
+                })
+                .collect()
+        };
+        for n in [0, 1, EXACT_MAX, EXACT_MAX + 1, 5000] {
+            let s = sketch(&wide(n));
+            let mut e = Encoder::new();
+            s.encode(&mut e);
+            let b = e.into_inner();
+            let mut d = Decoder::new(&b, "sketch");
+            assert_eq!(QuantileSketch::decode(&mut d).unwrap(), s);
+            assert!(d.is_empty());
+            for cut in [0, b.len() / 2, b.len() - 1] {
+                let mut d = Decoder::new(&b[..cut], "sketch");
+                assert!(QuantileSketch::decode(&mut d).is_err(), "{n} cut at {cut}");
+            }
+        }
+        assert!(sketch(&wide(5000)).collapsed());
     }
 
     #[test]

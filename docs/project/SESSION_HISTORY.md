@@ -578,3 +578,45 @@ Per-device I/O latency is **done** (ADR-0061).
   - an io_uring backend must fill the same histograms;
   - `oom_score_adj` (SYS-02-034);
   - CPU and read budgets for compaction.
+
+## ADRs 0062 and 0063: the work of 2026-12-26
+Committed as `f817f26`. The UI of StrataStudio after pgAdmin 4 (ADR-0062), late
+materialization (ADR-0063), memtable parts (ADR-0033), and fixes for lost writes of
+encrypted databases and for requests that stopped the server. The first CI run on it
+found one more defect, an overflow in the page cursor.
+
+## ADRs 0064 to 0075: the work of 2026-12-27
+Fifteen changes to `f817f26`, each in a worktree of its own: an author, then a reviewer
+who broke the code on purpose to test the tests. They were joined in two groups
+(query, engine and server) and then into one tree.
+- **Where the code is:**
+  - **Query:** `parser/errors.rs`, `having.rs`, `diag.rs` (0074); `values.rs`, `topk.rs`,
+    `exec/held.rs` (0064, 0065); `exec/spill/` (0066); `systable.rs` (0067);
+    `kernels.rs`, `exec/coded.rs`, `exec/fold.rs` (chunk loops); `expr_index.rs`,
+    `fingerprint.rs` (planning, plan keys).
+  - **Storage:** `spill.rs`, `budget.rs`, `idempotency.rs` and, in `engine/`,
+    `startup.rs`, `retention.rs`, `maintenance.rs`, `keys.rs`, `rekey.rs`,
+    `destination.rs`, `ingest_memory.rs`, `parts.rs`.
+  - **Server:** `net/`, `logins.rs`, `tls.rs` (0068); `audit/` (0069);
+    `ingest_request.rs` (0073); `systables.rs` (0067).
+- **Found only when the changes met:** `HAVING` on groups read back from disk; plan keys
+  that ignored the case of the new reserved words; `GROUP BY 1` and `GROUP BY 2` with one
+  fingerprint; the mark of a clean shutdown against offline tools; a key rewrite that
+  could have been refused memory. Each has a test (`query/tests/model.rs`,
+  `storage/tests/combined.rs`, `power_cut.rs`).
+- **Rules for later changes:**
+  - A new aggregate needs an arm in `exec/spill/codec.rs`. A new expression or token
+    needs `expr_index::hash_node`, `having::class` and `PlanKey::of`.
+  - A new cache keyed by query or snapshot must skip tables with `is_built()`.
+  - A new metric belongs in `metrics_text()`, or `system.metrics` lacks it, and no label
+    may name a tenant or a path.
+  - A new kind of file sealed with a data key must be added to `data_dirs` in
+    `engine/keys.rs`, or `keys rewrite --remove-old-keys` can remove its key.
+  - Changes to a data directory go through `fsutil` or the I/O engine, or
+    `power_cut.rs` fails. For a directory that an earlier process may have created, use
+    `adopt_dir_durable`.
+  - The mark of a clean shutdown stays the last write of `close`. An fsync that opening
+    relies on belongs under `!clean`.
+  - Never build a release with `--all-features`: it compiles in failpoints and `simfs`.
+- **Longer runs:** `STRATADB_POWER_CUT_SECONDS` and `STRATADB_CRASH_SEED` for
+  `power_cut.rs`.

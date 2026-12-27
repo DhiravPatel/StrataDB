@@ -22,9 +22,17 @@
 //! max_concurrent_queries = 16
 //! max_query_timeout_ms = 60000
 //! max_query_rows = 100000
+//! spill_max_bytes_per_query = 0   # temporary disk space of a GROUP BY or ORDER BY over its memory limit; 0 = off (ADR-0066)
+//! spill_max_bytes_total = 0       # of all queries together (default: 4 x the above)
 //! scan_threads = 8          # shared scan worker pool (default: effective CPUs)
 //! net_threads = 8           # async network runtime (default: effective CPUs)
 //! blocking_threads = 24     # blocking request workers (default: rest of the budget)
+//! max_connections = 10000
+//! max_connections_per_client = 2500   # default: a quarter of max_connections
+//! head_timeout_ms = 75000
+//! keep_alive_timeout_ms = 75000
+//! body_timeout_ms = 120000
+//! write_stall_timeout_ms = 30000
 //! # net + scan + blocking + 7 must not exceed 2 x effective CPUs + 32
 //!
 //! [storage]
@@ -37,12 +45,16 @@
 //! disk_reserve_ratio = 0.02
 //! old_segments_lifetime_s = 480        # keep replaced segments this long after their last reader
 //! default_retention_days = 30          # omit to keep data indefinitely
+//! idempotency_window_s = 86400         # how long an Idempotency-Key is remembered
+//! idempotency_max_keys = 100000        # of all tenants, shared fairly (ADR-0073)
 //! bloom_attribute_keys = ["request_id", "user_id", "session_id", "correlation_id"]
 //! ngram_index = true                   # trigram filters on body for LIKE/ILIKE
 //! ngram_attribute_keys = []            # string attributes to index the same way
 //! column_stats = true                  # per-segment min/max/presence: pruning, top-k (ADR-0048)
 //! column_sketches = true               # per-segment NDV/common values/histograms: estimates (ADR-0049)
 //! merge_max_write_bytes_per_sec = 104857600  # compaction write limit; 0 = unlimited; default 50% of measured device bandwidth (ADR-0059)
+//! merge_max_read_bytes_per_sec = 0     # average read budget of compaction and retention; 0 = unlimited (ADR-0071)
+//! merge_max_cpu_percent = 0            # their average CPU budget in percent of one CPU; 0 = unlimited (ADR-0071)
 //!
 //! [workload]                           # query classes and admission (spec VIII.11)
 //! interactive_slots = 16    # default: limits.max_concurrent_queries
@@ -60,9 +72,18 @@
 //!
 //! [security]
 //! insecure_allow_remote_without_tls = false
+//! trusted_proxies = ["10.0.0.5", "10.1.0.0/16"]   # their X-Forwarded-For is believed
+//! auth_failures_per_client_per_sec = 10
+//! auth_failures_per_sec = 50
 //!
 //! [encryption]
 //! key_file = "/etc/stratadb/kek.hex"    # enables encryption at rest (ADR-0024)
+//!
+//! [audit]                              # rotation of the audit log (ADR-0069)
+//! rotate_bytes = 67108864              # start a new file at this size; 0 = never by size
+//! rotate_days = 30                     # and when the file is this old (default: never by age)
+//! keep_files = 100                     # rotated files kept (default: all)
+//! keep_days = 365                      # remove rotated files older than this (default: never)
 //! ```
 
 use std::net::SocketAddr;
@@ -71,11 +92,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use stratadb_common::{Error, Result};
-use stratadb_storage::{Durability, EngineOptions};
+use stratadb_storage::{idempotency, Durability, EngineOptions};
 
 use crate::ServerConfig;
 
 pub const CONFIG_VERSION: u32 = 1;
+
+/// Largest temporary disk space that can be configured.
+const MAX_SPILL_BYTES: u64 = 16 << 40;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +127,58 @@ pub struct FileConfig {
     pub memory: MemorySection,
     #[serde(default)]
     pub workload: WorkloadSection,
+    #[serde(default)]
+    pub audit: AuditSection,
+}
+
+/// `[audit]` — rotation of the audit log (ADR-0069).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditSection {
+    /// Start a new file at this size (0 = never by size, or >= 1 MiB;
+    /// default 64 MiB).
+    pub rotate_bytes: Option<u64>,
+    /// Start a new file when the first record is this old (days, 1..=3650;
+    /// default: never by age).
+    pub rotate_days: Option<u64>,
+    /// Rotated files kept (1..=1000000; default: all).
+    pub keep_files: Option<usize>,
+    /// Remove a rotated file when its last record is this old (days,
+    /// 1..=3650; default: never).
+    pub keep_days: Option<u64>,
+}
+
+impl AuditSection {
+    fn rotation(&self) -> Result<crate::audit::Rotation> {
+        let days = |name: &str, v: Option<u64>| match v {
+            Some(d) if !(1..=3650).contains(&d) => Err(Error::invalid_input(format!(
+                "audit.{name} must be within 1..=3650"
+            ))),
+            v => Ok(v.map(|d| Duration::from_secs(d * 86_400))),
+        };
+        if self.rotate_bytes.is_some_and(|n| n != 0 && n < 1 << 20) {
+            return Err(Error::invalid_input(
+                "audit.rotate_bytes must be 0 or at least 1048576",
+            ));
+        }
+        if self
+            .keep_files
+            .is_some_and(|n| !(1..=1_000_000).contains(&n))
+        {
+            return Err(Error::invalid_input(
+                "audit.keep_files must be within 1..=1000000",
+            ));
+        }
+        let d = crate::audit::Rotation::default();
+        Ok(crate::audit::Rotation {
+            max_bytes: self
+                .rotate_bytes
+                .map_or(d.max_bytes, |n| (n > 0).then_some(n)),
+            max_age: days("rotate_days", self.rotate_days)?,
+            keep_files: self.keep_files,
+            keep_age: days("keep_days", self.keep_days)?,
+        })
+    }
 }
 
 /// `[workload]` — query classes, slots and admission (spec VIII.11).
@@ -239,6 +315,12 @@ pub struct LimitsSection {
     /// Whole-query result cache (0 disables; default 0; queries opt in;
     /// capped at the cache memory region; ADR-0046).
     pub result_cache_bytes: Option<usize>,
+    /// Temporary disk space a query may use when it outgrows its memory
+    /// limit (0 = off, the default; at most 16 TiB; ADR-0066).
+    pub spill_max_bytes_per_query: Option<u64>,
+    /// The same for all running queries together (default: 4 times the limit
+    /// per query; at least that limit).
+    pub spill_max_bytes_total: Option<u64>,
     pub max_query_timeout_ms: Option<u64>,
     pub max_query_rows: Option<usize>,
     /// Threads of the shared scan worker pool (1..=256; default: effective
@@ -252,6 +334,22 @@ pub struct LimitsSection {
     /// Open client connections (1..=1000000; default 10000; at most a
     /// quarter of the soft RLIMIT_NOFILE).
     pub max_connections: Option<usize>,
+    /// Open connections of one client address (IPv6: /64 network) beyond
+    /// which further ones are closed (1..=1000000; default: a quarter of
+    /// `max_connections`). Not for loopback and `security.trusted_proxies`.
+    pub max_connections_per_client: Option<usize>,
+    /// Longest wait for a complete request head (1000..=3600000 ms; default
+    /// 75000).
+    pub head_timeout_ms: Option<u64>,
+    /// How long an idle keep-alive connection stays open (1000..=3600000
+    /// ms; default 75000).
+    pub keep_alive_timeout_ms: Option<u64>,
+    /// Longest time to receive a request body (1000..=3600000 ms; default
+    /// 120000).
+    pub body_timeout_ms: Option<u64>,
+    /// Longest wait for a client that stopped reading its response
+    /// (1000..=3600000 ms; default 30000).
+    pub write_stall_timeout_ms: Option<u64>,
     /// Time open requests get to finish after SIGTERM (1..=3600000 ms;
     /// default 30000). Keep it below the service manager's stop timeout.
     pub shutdown_timeout_ms: Option<u64>,
@@ -295,6 +393,17 @@ pub struct StorageSection {
     /// per second (0 = unlimited; default: 50% of the measured device write
     /// bandwidth; at least 1 MiB/s when set; ADR-0059).
     pub merge_max_write_bytes_per_sec: Option<u64>,
+    /// Segment bytes compaction and retention read per second on average
+    /// (0 = unlimited, the default; at least 1 MiB/s when set; ADR-0071).
+    pub merge_max_read_bytes_per_sec: Option<u64>,
+    /// CPU time they use on average, in percent of one CPU (0 = unlimited,
+    /// the default; at most 100; ADR-0071).
+    pub merge_max_cpu_percent: Option<u32>,
+    /// Seconds an idempotency key is remembered (60..=604800; default 86400).
+    pub idempotency_window_s: Option<u64>,
+    /// Idempotency keys remembered for all tenants together
+    /// (1000..=5000000; default 100000; ADR-0073).
+    pub idempotency_max_keys: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -307,6 +416,16 @@ pub struct BackupSection {
 #[serde(deny_unknown_fields)]
 pub struct SecuritySection {
     pub insecure_allow_remote_without_tls: Option<bool>,
+    /// Addresses and networks (CIDR) of the reverse proxies in front of the
+    /// server: `X-Forwarded-For` is believed from them alone, and the
+    /// connection limit per client does not apply to them.
+    pub trusted_proxies: Option<Vec<String>>,
+    /// Failed logins per second and client before 429 (1..=1000000; default
+    /// 10).
+    pub auth_failures_per_client_per_sec: Option<u32>,
+    /// Failed logins per second, of all clients, with an audit record of
+    /// their own (1..=1000000; default 50); the rest is counted.
+    pub auth_failures_per_sec: Option<u32>,
 }
 
 impl FileConfig {
@@ -353,6 +472,8 @@ pub struct Resolved {
     /// Memory budget settings (turned into byte limits at startup, once the
     /// host's memory is known).
     pub memory: crate::memory::MemorySettings,
+    /// Rotation of the audit log.
+    pub audit: crate::audit::Rotation,
 }
 
 /// Values from flags/environment that override the file (None = not given).
@@ -502,6 +623,23 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
         }
         server.result_cache_bytes = v;
     }
+    let per_query = l.spill_max_bytes_per_query.unwrap_or(0);
+    let total = l
+        .spill_max_bytes_total
+        .unwrap_or(per_query.saturating_mul(4));
+    if per_query > MAX_SPILL_BYTES || l.spill_max_bytes_total.is_some_and(|t| t > MAX_SPILL_BYTES) {
+        return Err(Error::invalid_input(
+            "limits.spill_max_bytes_per_query and limits.spill_max_bytes_total must be at most \
+             16 TiB",
+        ));
+    }
+    if total < per_query {
+        return Err(Error::invalid_input(
+            "limits.spill_max_bytes_total must be at least limits.spill_max_bytes_per_query",
+        ));
+    }
+    server.spill_max_bytes_per_query = per_query;
+    server.spill_max_bytes_total = total;
     if let Some(v) = positive("limits.max_query_timeout_ms", l.max_query_timeout_ms)? {
         server.max_query_timeout = Duration::from_millis(v);
     }
@@ -515,6 +653,64 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
             ));
         }
         server.conn.max_connections = v;
+    }
+    if let Some(v) = l.max_connections_per_client {
+        if !(1..=1_000_000).contains(&v) {
+            return Err(Error::invalid_input(
+                "limits.max_connections_per_client must be within 1..=1000000",
+            ));
+        }
+        server.conn.max_connections_per_client = Some(v);
+    }
+    let conn = &mut server.conn;
+    for (name, v, to) in [
+        ("head", l.head_timeout_ms, &mut conn.head_timeout),
+        (
+            "keep_alive",
+            l.keep_alive_timeout_ms,
+            &mut conn.keep_alive_timeout,
+        ),
+        ("body", l.body_timeout_ms, &mut conn.body_timeout),
+        (
+            "write_stall",
+            l.write_stall_timeout_ms,
+            &mut conn.write_stall_timeout,
+        ),
+    ] {
+        if let Some(v) = v {
+            if !(1_000..=3_600_000).contains(&v) {
+                return Err(Error::invalid_input(format!(
+                    "limits.{name}_timeout_ms must be within 1000..=3600000"
+                )));
+            }
+            *to = Duration::from_millis(v);
+        }
+    }
+    let sec = &file.security;
+    if let Some(p) = &sec.trusted_proxies {
+        conn.trusted_proxies = crate::net::Proxies::parse(p)
+            .map_err(|e| Error::invalid_input(format!("security.trusted_proxies: {e}")))?;
+    }
+    for (name, v, to) in [
+        (
+            "auth_failures_per_client_per_sec",
+            sec.auth_failures_per_client_per_sec,
+            &mut server.auth_failures_per_client_per_sec,
+        ),
+        (
+            "auth_failures_per_sec",
+            sec.auth_failures_per_sec,
+            &mut server.auth_failures_per_sec,
+        ),
+    ] {
+        if let Some(v) = v {
+            if !(1..=1_000_000).contains(&v) {
+                return Err(Error::invalid_input(format!(
+                    "security.{name} must be within 1..=1000000"
+                )));
+            }
+            *to = v;
+        }
     }
     if let Some(v) = l.shutdown_timeout_ms {
         if !(1..=3_600_000).contains(&v) {
@@ -707,6 +903,38 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
         crate::validate_merge_rate(Some(r))?;
         engine.merge_max_write_bytes_per_sec = Some(r);
     }
+    if let Some(r) = s.merge_max_read_bytes_per_sec {
+        if r != 0 && !((1 << 20)..=(1 << 40)).contains(&r) {
+            return Err(Error::invalid_input(
+                "storage.merge_max_read_bytes_per_sec must be 0 (unlimited) or between 1 MiB/s and 1 TiB/s",
+            ));
+        }
+        engine.merge_max_read_bytes_per_sec = r;
+    }
+    if let Some(p) = s.merge_max_cpu_percent {
+        if p > 100 {
+            return Err(Error::invalid_input(
+                "storage.merge_max_cpu_percent must be at most 100 (percent of one CPU; 0 = unlimited)",
+            ));
+        }
+        engine.merge_max_cpu_percent = p;
+    }
+    if let Some(secs) = s.idempotency_window_s {
+        if !(60..=idempotency::MAX_WINDOW.as_secs()).contains(&secs) {
+            return Err(Error::invalid_input(
+                "storage.idempotency_window_s must be within 60..=604800",
+            ));
+        }
+        engine.idempotency_window = Duration::from_secs(secs);
+    }
+    if let Some(n) = s.idempotency_max_keys {
+        if !(1_000..=idempotency::MAX_KEYS).contains(&n) {
+            return Err(Error::invalid_input(
+                "storage.idempotency_max_keys must be within 1000..=5000000",
+            ));
+        }
+        engine.idempotency_max_keys = n;
+    }
     if let Some(b) = s.column_cache_bytes {
         if b > 1 << 40 {
             return Err(Error::invalid_input(
@@ -794,6 +1022,7 @@ pub fn resolve(file: &FileConfig, o: &Overrides) -> Result<Resolved> {
     };
     memory.validate()?;
     Ok(Resolved {
+        audit: file.audit.rotation()?,
         memory,
         query_log,
         data_dir,
@@ -829,6 +1058,9 @@ impl Resolved {
             "durability": format!("{:?}", self.durability),
             "tls": self.tls.as_ref().map(|t| serde_json::json!({"cert": t.cert, "key": t.key})),
             "insecure_allow_remote_without_tls": self.insecure_allow_remote_without_tls,
+            "trusted_proxies": self.server.conn.trusted_proxies.to_string(),
+            "auth_failures_per_client_per_sec": self.server.auth_failures_per_client_per_sec,
+            "auth_failures_per_sec": self.server.auth_failures_per_sec,
             "limits": {
                 "max_body_bytes": self.server.max_body_bytes,
                 "max_decompressed_bytes": self.server.max_decompressed_bytes,
@@ -838,9 +1070,16 @@ impl Resolved {
                 "plan_cache_bytes": self.server.plan_cache_bytes,
                 "partial_cache_bytes": self.server.partial_cache_bytes,
                 "result_cache_bytes": self.server.result_cache_bytes,
+                "spill_max_bytes_per_query": self.server.spill_max_bytes_per_query,
+                "spill_max_bytes_total": self.server.spill_max_bytes_total,
                 "max_query_timeout_ms": self.server.max_query_timeout.as_millis() as u64,
                 "max_query_rows": self.server.max_query_rows,
                 "max_connections": self.server.conn.max_connections,
+                "max_connections_per_client": self.server.conn.per_client(),
+                "head_timeout_ms": self.server.conn.head_timeout.as_millis() as u64,
+                "keep_alive_timeout_ms": self.server.conn.keep_alive_timeout.as_millis() as u64,
+                "body_timeout_ms": self.server.conn.body_timeout.as_millis() as u64,
+                "write_stall_timeout_ms": self.server.conn.write_stall_timeout.as_millis() as u64,
                 "shutdown_timeout_ms": self.server.conn.shutdown_timeout.as_millis() as u64,
                 "scan_threads": self.threads.scan,
                 "net_threads": self.threads.net,
@@ -860,6 +1099,10 @@ impl Resolved {
                 "old_segments_lifetime_s": self.engine.old_segments_lifetime.as_secs(),
                 "column_cache_bytes": self.engine.column_cache_bytes,
                 "merge_max_write_bytes_per_sec": self.engine.merge_max_write_bytes_per_sec,
+                "merge_max_read_bytes_per_sec": self.engine.merge_max_read_bytes_per_sec,
+                "merge_max_cpu_percent": self.engine.merge_max_cpu_percent,
+                "idempotency_window_s": self.engine.idempotency_window.as_secs(),
+                "idempotency_max_keys": self.engine.idempotency_max_keys,
                 "default_retention_days": self.engine.default_retention.map(|d| d.as_secs() / 86_400),
                 "bloom_attribute_keys": self.engine.bloom_attribute_keys,
                 "ngram_index": self.engine.ngram_enabled,
@@ -884,6 +1127,12 @@ impl Resolved {
                 "query_log_flush_ms": self.query_log.flush_interval.as_millis() as u64,
                 "query_log_retention_days": self.query_log.retention.as_secs() / 86_400,
                 "query_log_queue": self.query_log.queue,
+            },
+            "audit": {
+                "rotate_bytes": self.audit.max_bytes.unwrap_or(0),
+                "rotate_days": self.audit.max_age.map(|d| d.as_secs() / 86_400),
+                "keep_files": self.audit.keep_files,
+                "keep_days": self.audit.keep_age.map(|d| d.as_secs() / 86_400),
             },
             "backup_dir": self.server.backup_root,
             "encryption": self.engine.encryption.as_ref().map(|p| p.describe()),
@@ -940,6 +1189,90 @@ mod tests {
             "max_connections = 1000001",
             "shutdown_timeout_ms = 0",
             "shutdown_timeout_ms = 3600001",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_per_client_and_timeouts() {
+        let with = |s: &str| {
+            let f = parse(&format!("config_version = 1\ndata_dir = \"/x\"\n{s}\n"))?;
+            resolve(&f, &Overrides::default())
+        };
+        // One client cannot take all connections, whatever their number.
+        let d = with("[limits]\nmax_connections = 400").unwrap();
+        assert_eq!(d.server.conn.per_client(), 100);
+        let r = with(
+            "[limits]\nmax_connections_per_client = 7\nhead_timeout_ms = 1000\n\
+             keep_alive_timeout_ms = 2000\nbody_timeout_ms = 3000\nwrite_stall_timeout_ms = 4000\n\
+             [security]\ntrusted_proxies = [\"10.0.0.5\", \"10.1.0.0/16\"]\n\
+             auth_failures_per_client_per_sec = 3\nauth_failures_per_sec = 20",
+        )
+        .unwrap();
+        let c = &r.server.conn;
+        assert_eq!(c.per_client(), 7);
+        assert_eq!(
+            [
+                c.head_timeout,
+                c.keep_alive_timeout,
+                c.body_timeout,
+                c.write_stall_timeout
+            ],
+            [1, 2, 3, 4].map(Duration::from_secs)
+        );
+        assert!(c.trusted_proxies.contains([10, 1, 2, 3].into()));
+        assert_eq!(r.server.auth_failures_per_client_per_sec, 3);
+        assert_eq!(r.server.auth_failures_per_sec, 20);
+        let shown = r.display();
+        assert_eq!(shown["limits"]["max_connections_per_client"], 7);
+        assert_eq!(shown["limits"]["keep_alive_timeout_ms"], 2000);
+        assert_eq!(shown["trusted_proxies"], "10.0.0.5/32, 10.1.0.0/16");
+        for bad in [
+            "[limits]\nmax_connections_per_client = 0",
+            "[limits]\nhead_timeout_ms = 999",
+            "[limits]\nkeep_alive_timeout_ms = 0",
+            "[limits]\nbody_timeout_ms = 3600001",
+            "[limits]\nwrite_stall_timeout_ms = 0",
+            "[security]\ntrusted_proxies = [\"0.0.0.0/0\"]",
+            "[security]\ntrusted_proxies = [\"proxy\"]",
+            "[security]\nauth_failures_per_client_per_sec = 0",
+            "[security]\nauth_failures_per_sec = 0",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn spill_limits() {
+        let with = |limits: &str| {
+            let f = parse(&format!(
+                "config_version = 1\ndata_dir = \"/x\"\n[limits]\n{limits}\n"
+            ))
+            .unwrap();
+            resolve(&f, &Overrides::default())
+        };
+        let of = |limits: &str| {
+            let r = with(limits).unwrap();
+            let s = (
+                r.server.spill_max_bytes_per_query,
+                r.server.spill_max_bytes_total,
+            );
+            assert_eq!(r.display()["limits"]["spill_max_bytes_per_query"], s.0);
+            assert_eq!(r.display()["limits"]["spill_max_bytes_total"], s.1);
+            s
+        };
+        assert_eq!(of(""), (0, 0), "off unless asked for");
+        assert_eq!(of("spill_max_bytes_total = 7"), (0, 7));
+        assert_eq!(of("spill_max_bytes_per_query = 1000"), (1000, 4000));
+        assert_eq!(
+            of("spill_max_bytes_per_query = 1000\nspill_max_bytes_total = 1000"),
+            (1000, 1000)
+        );
+        for bad in [
+            "spill_max_bytes_per_query = 1000\nspill_max_bytes_total = 999",
+            "spill_max_bytes_per_query = 17592186044417",
+            "spill_max_bytes_total = 17592186044417",
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
@@ -1134,6 +1467,126 @@ mod tests {
     }
 
     #[test]
+    fn merge_read_and_cpu_budget_settings() {
+        let r = |s: &str| {
+            let base = "config_version = 1\ndata_dir = \"/d\"\n[storage]\n";
+            resolve(&parse(&format!("{base}{s}"))?, &Overrides::default())
+        };
+        let budgets = |s: &str| {
+            let x = r(s).unwrap();
+            let shown = &x.display()["storage"];
+            let e = &x.engine;
+            assert_eq!(
+                shown["merge_max_read_bytes_per_sec"],
+                e.merge_max_read_bytes_per_sec
+            );
+            assert_eq!(shown["merge_max_cpu_percent"], e.merge_max_cpu_percent);
+            (e.merge_max_read_bytes_per_sec, e.merge_max_cpu_percent)
+        };
+        assert_eq!(budgets(""), (0, 0), "unlimited by default");
+        assert_eq!(
+            budgets("merge_max_read_bytes_per_sec = 52428800\nmerge_max_cpu_percent = 25"),
+            (50 << 20, 25)
+        );
+        assert_eq!(
+            budgets("merge_max_read_bytes_per_sec = 0\nmerge_max_cpu_percent = 100"),
+            (0, 100)
+        );
+        for bad in [
+            "merge_max_read_bytes_per_sec = 1000",
+            "merge_max_read_bytes_per_sec = 2000000000000",
+            "merge_max_cpu_percent = 101",
+            "merge_max_cpu_percent = -1",
+        ] {
+            assert!(r(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_examples_are_accepted_and_shown_as_set() {
+        let doc: Vec<&str> = include_str!("config.rs")
+            .lines()
+            .skip_while(|l| *l != "//! ```toml")
+            .skip(1)
+            .take_while(|l| *l != "//! ```")
+            // How many threads are allowed depends on the machine.
+            .filter(|l| !l.contains("_threads ="))
+            .map(|l| l.trim_start_matches("//!"))
+            .collect();
+        let installed = include_str!("../../../deployments/examples/strata.toml");
+        let manual = include_str!("../../../docs/operations/configuration.md");
+        // The files they name have to exist.
+        let etc = tempfile::tempdir().unwrap();
+        std::fs::create_dir(etc.path().join("tls")).unwrap();
+        for f in ["tls/cert.pem", "tls/key.pem", "kek.hex"] {
+            std::fs::write(etc.path().join(f), "").unwrap();
+        }
+        let etc = etc.path().to_str().unwrap();
+        for text in [doc.join("\n").as_str(), installed] {
+            let file = parse(&text.replace("/etc/stratadb", etc)).unwrap();
+            let shown = resolve(&file, &Overrides::default()).unwrap().display();
+            for (section, group) in [
+                ("limits", serde_json::to_value(&file.limits).unwrap()),
+                ("storage", serde_json::to_value(&file.storage).unwrap()),
+                ("audit", serde_json::to_value(&file.audit).unwrap()),
+            ] {
+                for (key, set) in group.as_object().unwrap() {
+                    let is = &shown[section][key];
+                    assert!(
+                        set.is_null() || is.is_null() || is == set,
+                        "{section}.{key}: {set} is shown as {is}"
+                    );
+                    assert!(
+                        manual.contains(&format!("{key}`")),
+                        "{section}.{key} is not in configuration.md"
+                    );
+                    // Shown, whether it is set or not.
+                    let new = [
+                        "max_connections_per_client",
+                        "head_timeout_ms",
+                        "keep_alive_timeout_ms",
+                        "body_timeout_ms",
+                        "write_stall_timeout_ms",
+                        "spill_max_bytes_per_query",
+                        "spill_max_bytes_total",
+                        "idempotency_window_s",
+                        "idempotency_max_keys",
+                        "merge_max_read_bytes_per_sec",
+                        "merge_max_cpu_percent",
+                        "rotate_bytes",
+                    ];
+                    assert!(!new.contains(&key.as_str()) || !is.is_null(), "{key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idempotency_settings() {
+        let r = |s: &str| resolve(&parse(s)?, &Overrides::default());
+        let base = "config_version = 1\ndata_dir = \"/d\"\n";
+        let d = r(base).unwrap();
+        assert_eq!(d.engine.idempotency_window, Duration::from_secs(86_400));
+        assert_eq!(d.engine.idempotency_max_keys, 100_000);
+        let x = r(&format!(
+            "{base}[storage]\nidempotency_window_s = 3600\nidempotency_max_keys = 1000\n"
+        ))
+        .unwrap();
+        assert_eq!(x.engine.idempotency_window, Duration::from_secs(3600));
+        assert_eq!(x.engine.idempotency_max_keys, 1000);
+        assert_eq!(x.display()["storage"]["idempotency_window_s"], 3600);
+        assert_eq!(x.display()["storage"]["idempotency_max_keys"], 1000);
+        for bad in [
+            "idempotency_window_s = 59",
+            "idempotency_window_s = 604801",
+            "idempotency_max_keys = 999",
+            "idempotency_max_keys = 5000001",
+        ] {
+            assert!(r(&format!("{base}[storage]\n{bad}\n")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn memory_settings() {
         let r = |s: &str| resolve(&parse(s)?, &Overrides::default());
         let base = "config_version = 1\ndata_dir = \"/d\"\n";
@@ -1253,6 +1706,45 @@ mod tests {
         assert!(bad(
             "config_version = 1\ndata_dir = \"/d\"\n[quotas.tenants.\"../x\"]\nstorage_bytes = 1\n"
         ));
+    }
+
+    #[test]
+    fn audit_rotation() {
+        let with = |audit: &str| {
+            let f = parse(&format!(
+                "config_version = 1\ndata_dir = \"/x\"\n[audit]\n{audit}\n"
+            ))
+            .unwrap();
+            resolve(&f, &Overrides::default())
+        };
+        let d = with("").unwrap();
+        assert_eq!(d.audit, crate::audit::Rotation::default());
+        assert_eq!(d.audit.max_bytes, Some(64 << 20));
+        assert_eq!((d.audit.keep_files, d.audit.keep_age), (None, None));
+        let r = with("rotate_bytes = 1048576\nrotate_days = 30\nkeep_files = 5\nkeep_days = 365")
+            .unwrap();
+        assert_eq!(
+            r.audit,
+            crate::audit::Rotation {
+                max_bytes: Some(1 << 20),
+                max_age: Some(Duration::from_secs(30 * 86_400)),
+                keep_files: Some(5),
+                keep_age: Some(Duration::from_secs(365 * 86_400)),
+            }
+        );
+        assert_eq!(r.display()["audit"]["rotate_days"], 30);
+        assert_eq!(with("rotate_bytes = 0").unwrap().audit.max_bytes, None);
+        for bad in [
+            "rotate_bytes = 1048575",
+            "rotate_days = 0",
+            "rotate_days = 3651",
+            "keep_files = 0",
+            "keep_files = 1000001",
+            "keep_days = 0",
+            "keep_days = 3651",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

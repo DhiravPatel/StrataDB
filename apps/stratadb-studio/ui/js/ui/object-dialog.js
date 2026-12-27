@@ -89,7 +89,7 @@ export function objectDialog({ title, icon, tabs, help, info = null, looks, onCh
     } }));
     const dlg = openDialog({
       title, icon, modal: false, width, height, maximise, cls: 'form-dialog dialog-object',
-      body: h('form', { class: 'dialog-form', novalidate: true, onsubmit: e => { e.preventDefault(); save.click(); } }, content),
+      body: h('form', { class: 'dialog-form', novalidate: true, onsubmit: e => e.preventDefault(), onkeydown: enter }, content),
       left: [
         iconButton({ icon: 'info', label: 'SQL help for this object type.', enabled: info ? true : NO_INFO, onClick: () => infoDialog({ title: `${title}: what it does`, message: info, width: 700 }) }),
         iconButton({ icon: 'help', label: 'Help for this dialog.', onClick: help }),
@@ -107,6 +107,14 @@ export function objectDialog({ title, icon, tabs, help, info = null, looks, onCh
       dlg.setError(errors.length ? errors[0].message : null);
       setEnabled(reset, dirty() || UNCHANGED);
       setEnabled(save, errors.length ? errors[0].message : dirty() || !requireChange || UNCHANGED);
+    }
+
+    /** Enter in a text field saves: the browser does that only for a form with one field. */
+    function enter(e) {
+      if (e.key !== 'Enter' || e.isComposing || !e.target.matches('input:not([type=checkbox])')) return;
+      e.preventDefault();
+      e.target.dispatchEvent(new Event('change', { bubbles: true })); // as when the field is left
+      save.click();
     }
 
     async function submit() {

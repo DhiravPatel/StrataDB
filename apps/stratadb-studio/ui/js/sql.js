@@ -77,7 +77,7 @@ export function statementAt(src, pos) {
   return before && pos < list[i].from && !src.slice(before.to, pos).includes('\n') ? before : list[i];
 }
 
-const CLAUSES = new Set(['SELECT', 'FROM', 'WHERE', 'GROUP', 'ORDER', 'LIMIT']);
+const CLAUSES = new Set(['SELECT', 'FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT']);
 const cased = (text, how) => (how === 'upper' ? text.toUpperCase() : how === 'lower' ? text.toLowerCase() : text);
 
 /** Tokens for the formatter: { kind, text }, operators one by one, no blanks. own: a comment on a line of its own. */
@@ -110,30 +110,33 @@ export function formatSql(src, o) {
   const list = atoms(src, o);
   const tab = o.useSpaces ? ' '.repeat(o.tabSize) : '\t';
   const open = [];  // the brackets around this place: { inline, indent }
+  const between = [];  // for each BETWEEN whose AND is still to come, the brackets around it
   const rows = [];
   let row = '', indent = 0, glue = true;
   const inline = () => open.length > 0 && open[open.length - 1].inline;
   const newline = () => { if (row.trim()) rows.push(row.trimEnd()); row = tab.repeat(indent); glue = true; };
   const put = (text, { before = true, after = true } = {}) => { row += (before && !glue ? ' ' : '') + text; glue = !after; };
 
-  const between = next => { if (next) rows.push(...Array(o.linesBetween).fill('')); };
+  const gap = next => { if (next) rows.push(...Array(o.linesBetween).fill('')); };
 
   list.forEach((t, i) => {
     const next = list[i + 1];
     if (t.kind === 'comment') {
       put(t.text);
       newline();
-      if (!t.own && i > 0 && list[i - 1].text === ';') between(next);
+      if (!t.own && i > 0 && list[i - 1].text === ';') gap(next);
       return;
     }
     if (t.kind === 'keyword' && CLAUSES.has(t.up) && !open.length) {
       indent = 0;
       newline();
       put(t.text);
-      if (!next || next.up !== 'BY') { indent = 1; newline(); }
+      if (!next || (next.up !== 'BY' && next.up !== 'DISTINCT')) { indent = 1; newline(); }
       return;
     }
-    if (t.up === 'BY' && !open.length) { put(t.text); indent = 1; newline(); return; }
+    if ((t.up === 'BY' || (t.up === 'DISTINCT' && i > 0 && list[i - 1].up === 'SELECT')) && !open.length) { put(t.text); indent = 1; newline(); return; }
+    if (t.up === 'BETWEEN') { between.push(open.length); put(t.text); return; }
+    if (t.up === 'AND' && between[between.length - 1] === open.length) { between.pop(); put(t.text); return; }
     if ((t.up === 'AND' || t.up === 'OR') && !inline()) {
       if (o.logicalNewline === 'before') { newline(); put(t.text); } else { put(t.text); newline(); }
       return;
@@ -146,7 +149,7 @@ export function formatSql(src, o) {
         // A comment on the same line belongs to the statement that ends here.
         if (next && next.kind === 'comment' && !next.own) return;
         newline();
-        between(next);
+        gap(next);
         return;
       case '(': {
         const call = i > 0 && list[i - 1].kind === 'function';

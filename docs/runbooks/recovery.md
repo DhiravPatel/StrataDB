@@ -20,7 +20,10 @@ memory budget. Non-zero exit if any check fails. See docs/operations/doctor.md.
 | `MANIFEST is missing but WAL or segment files exist` | manifest deleted | restore from backup; StrataDB refuses to reinitialize over data |
 | `segment referenced by the manifest is missing` / `does not match its manifest entry` | segment deleted/replaced | restore from backup |
 | report `segments_quarantined > 0` | unreferenced segment moved to `quarantine/` | inspect; delete manually only if proven redundant (it stays plaintext if it was: [encryption.md](encryption.md)) |
+| report `tmp_files_removed > 0` | unfinished files of a killed process were deleted: segments being written, and temporary files of queries in `spill/` | none; they held no acknowledged data that is not elsewhere |
+| query error `corruption: temporary spill file …` | a temporary file of that query was damaged on disk (ADR-0066); stored events are not affected | run the query again; if it recurs, check the disk and run `strata doctor --deep` |
 | `engine is in failed state` | WAL/manifest I/O failed (e.g. disk full) | free space / fix disk, restart; recovery re-establishes the durable state |
+| `corruption: … audit/…` | the audit log was altered, or one of its files is missing | see [Audit log](#audit-log) |
 
 Always copy the whole data directory before manual intervention.
 
@@ -61,3 +64,30 @@ The command refuses while another process uses the directory. It does nothing
 to a tail that a normal start truncates by itself (`"result": "not needed"`),
 and it cannot repair the other WAL errors in the table (damage in a non-final
 segment, a gap, a damaged segment header): those need a restore.
+
+## Audit log
+After a crash the last line may be cut off. The next process that writes moves it
+to `D/audit/audit-<number>-<hash>.torn` and adds a record `audit_tail_moved`
+(doctor shows `warn` until then). Nothing to do.
+
+A corruption error for a file in `D/audit` means that something else changed the
+log (or, very rarely, a power loss during a flood of failed logins: ADR-0069,
+"Not covered"). If the damage is at the end, or `audit.log` is missing, the
+server refuses to start and refuses administrative actions, because it could not
+record them. Damage further up is found by `audit-verify` and doctor only.
+
+1. Copy `D/audit` to a safe place, with its times and modes. It is evidence.
+2. Find out what is affected. `audit-verify` names the file and the line, and
+   `audit-show` prints every record that still matches its own hash, also those
+   after the damage:
+
+   ```bash
+   strata-server audit-verify --data-dir D
+   strata-server audit-show --data-dir D --last 20
+   ```
+3. If a complete copy exists (finished files are shipped off the host, or a file
+   system snapshot), stop the server, put the original files back, and verify.
+4. Otherwise start a new log: stop the server, move the whole directory away
+   (`mv D/audit D-audit-<date>`), and start it. Do not edit the files and do not
+   delete single lines. Keep the old directory; it still verifies up to the
+   damage.

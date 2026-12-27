@@ -6,6 +6,7 @@
 //! - Errors before the first block keep their status codes; an error after
 //!   rows were sent ends the body with `"partial": true` and `"error"`.
 //! - A client that goes away cancels the query.
+//! - A sorted result larger than the query's memory comes from disk.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code: panics are failures
 
@@ -16,17 +17,27 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use stratadb_common::TenantId;
 use stratadb_server::auth::{Permission, TokenStore};
-use stratadb_server::{router, AppState, ServerConfig};
+use stratadb_server::memory::{MemorySettings, ServerMemory};
+use stratadb_server::{router, AppState, Quotas, ServerConfig};
 use stratadb_storage::{Durability, Engine, EngineOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Srv {
     addr: std::net::SocketAddr,
     token: String,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 async fn start(rows: usize) -> Srv {
+    let cfg = ServerConfig {
+        max_query_rows: 1_000_000,
+        ..ServerConfig::default()
+    };
+    start_with(rows, cfg, None).await
+}
+
+/// `per_query`: memory limit of a query.
+async fn start_with(rows: usize, cfg: ServerConfig, per_query: Option<u64>) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut store = TokenStore::load(dir.path()).unwrap();
     let token = store
@@ -44,23 +55,25 @@ async fn start(rows: usize) -> Srv {
     o.wal.durability = Durability::Async;
     o.background = false;
     let engine = Arc::new(Engine::open(o).unwrap());
-    let cfg = ServerConfig {
-        max_query_rows: 1_000_000,
-        ..ServerConfig::default()
-    };
-    let app = router(AppState::new(
+    let mut state = AppState::new(
         Arc::clone(&engine),
         TokenStore::load(dir.path()).unwrap(),
         cfg,
-    ));
+    );
+    if let Some(bytes) = per_query {
+        let settings = MemorySettings {
+            max_server_memory_bytes: Some(1 << 30),
+            ..MemorySettings::default()
+        };
+        let mut plan = settings.plan(None).unwrap();
+        plan.per_query = bytes;
+        state = state.with_memory(ServerMemory::new(plan, Quotas::default()));
+    }
+    let app = router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let srv = Srv {
-        addr,
-        token,
-        _dir: dir,
-    };
+    let srv = Srv { addr, token, dir };
     for chunk in (0..rows).collect::<Vec<_>>().chunks(2000) {
         let lines: Vec<String> = chunk
             .iter()
@@ -73,6 +86,9 @@ async fn start(rows: usize) -> Srv {
             .collect();
         let (st, _, b) = post(&srv, "/api/v1/ingest", &format!("[{}]", lines.join(","))).await;
         assert_eq!(st, 200, "{b}");
+        if per_query.is_some() {
+            engine.flush().unwrap(); // a segment is read whole: keep them small
+        }
     }
     engine.flush().unwrap();
     srv
@@ -165,6 +181,41 @@ async fn large_results_stream_and_equal_the_whole_response() {
         serde_json::from_str(&plain).unwrap(),
     );
     assert_eq!(a["rows"], b["rows"]);
+}
+
+/// A sorted result over the query's memory limit comes from temporary files,
+/// block by block (ADR-0066).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sorted_result_over_the_memory_limit_streams_from_disk() {
+    let cfg = ServerConfig {
+        spill_max_bytes_per_query: 64 << 20,
+        spill_max_bytes_total: 64 << 20,
+        ..ServerConfig::default()
+    };
+    let s = start_with(30_000, cfg, Some(2 << 20)).await;
+    let sql = "SELECT body FROM logs ORDER BY body";
+    let (st, _, b) = post(&s, "/api/v1/query", &q(sql, false, 100_000)).await;
+    assert_eq!(st, 429, "{b}");
+    assert!(b.contains("request it as a stream"), "{b}");
+    let (st, head, b) = post(&s, "/api/v1/query", &q(sql, true, 100_000)).await;
+    assert_eq!(st, 200, "{b}");
+    assert!(head.contains("x-stratadb-streamed: true"), "{head}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["partial"], false, "{}", v["error"]);
+    let mut want: Vec<String> = (0..30_000)
+        .map(|i| format!("line {i} with some text"))
+        .collect();
+    want.sort();
+    let want: Vec<Value> = want.into_iter().map(|b| json!({"body": b})).collect();
+    let got = v["rows"].as_array().unwrap();
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g, w);
+    }
+    assert!(v["stats"]["spill_runs"].as_u64().unwrap() > 1);
+    assert!(v["stats"]["rows_streamed"].as_u64().unwrap() > 0);
+    let left = std::fs::read_dir(s.dir.path().join("data/spill")).unwrap();
+    assert_eq!(left.count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

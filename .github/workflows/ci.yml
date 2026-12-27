@@ -11,18 +11,21 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
           components: rustfmt, clippy
       # SDK conformance tests drive these toolchains (they skip if absent).
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           # 1.22 is the oldest version sdk/go supports, but its binaries lack
           # LC_UUID and do not start on the macOS 26 runner.
           go-version: ${{ matrix.os == 'macos-latest' && '1.26' || '1.22' }}
-      - uses: actions/setup-python@v5
+      # setup-go sets GOTOOLCHAIN=local since v6, but tools/otlp-interop needs a
+      # newer Go than 1.22: let `go` download the version its go.mod names.
+      - run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       # Modules for the official-OTel-exporter interop test (built offline in the test).
       - run: cd tools/otlp-interop && go mod download
@@ -42,30 +45,50 @@ jobs:
     # assertions and open-loop generator; timings are archived, not gated.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.95.0" }
       - run: python3 scripts/spec_inventory.py --check
       - run: cargo build --release --locked -p stratadb-bench
       - run: target/release/strata-bench scenario benchmarks/scenarios/smoke.toml --out perf-smoke --hw-profile CI-SHARED
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: perf-smoke
           path: perf-smoke/
 
+  studio-ui:
+    # StrataStudio's interface in the Chrome of the runner (ADR-0075).
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          components: rustfmt, clippy # as in parquet-interop
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - run: cargo build --locked -p stratadb-server -p stratadb-studio
+      - run: scripts/studio_ui_test.py --require-browser --out "$RUNNER_TEMP/studio-ui"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: studio-ui
+          path: ${{ runner.temp }}/studio-ui/
+
   parquet-interop:
     # Parquet export read back by independent implementations (ADR-0025).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
           # rust-toolchain.toml asks for these. Without them here, cargo adds
           # them in the middle of the job, which failed in most runs.
           components: rustfmt, clippy
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with: { python-version: "3.12" }
       - run: pip install pyarrow duckdb
       - run: scripts/parquet_interop.sh
@@ -73,13 +96,13 @@ jobs:
   audit-and-sbom:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with: { toolchain: "1.95.0" }
       - run: cargo install cargo-audit cargo-cyclonedx --locked
       - run: cargo audit
       - run: cargo cyclonedx --format json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: "**/*.cdx.json"
@@ -87,7 +110,7 @@ jobs:
   fuzz-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - run: cargo install cargo-fuzz --locked
       # Without seeds, checksums reject almost every input before a decoder
@@ -99,16 +122,34 @@ jobs:
       - name: 30 s per target
         run: |
           cd fuzz
+          crashed=
+          # A crash in one target must not keep the later ones from running.
           for t in wal_frames wal_recovery segment segment_internals manifest event_codec query json_event otlp_proto config security_files cursor sealed map_projection; do
-            cargo +nightly fuzz run "$t" -- -max_total_time=30 -rss_limit_mb=2048
+            cargo +nightly fuzz run "$t" -- -max_total_time=30 -rss_limit_mb=2048 || crashed="$crashed $t"
           done
+          test -z "$crashed" || { echo "failed:$crashed"; exit 1; }
 
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -f deployments/docker/Dockerfile -t stratadb:ci .
       - name: image runs as non-root and the binary starts
         run: |
           test "$(docker run --rm --entrypoint id stratadb:ci -u)" = "10001"
           docker run --rm --entrypoint strata-server stratadb:ci --version
+      - run: docker build -f deployments/docker/Dockerfile.studio -t strata-studio:ci .
+      - name: the studio's image runs as non-root, needs a password and answers over TLS
+        run: |
+          test "$(docker run --rm --entrypoint id strata-studio:ci -u)" = "10001"
+          docker run --rm strata-studio:ci --version
+          mkdir "$RUNNER_TEMP/tls" && cd "$RUNNER_TEMP/tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
+          chmod 0644 key.pem # a key for this job only, read by UID 10001
+          confined="--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true -v $PWD:/etc/strata-studio/tls:ro"
+          out="$(timeout 60 docker run --rm $confined strata-studio:ci 2>&1)" && exit 1
+          echo "$out" | grep "requires studio authentication"
+          docker run -d --name studio $confined -e STRATA_STUDIO_PASSWORD=only-for-this-job -p 127.0.0.1:7171:7171 strata-studio:ci
+          curl -sS --fail --retry 20 --retry-delay 1 --retry-all-errors --cacert cert.pem https://localhost:7171/api/session | grep '"auth_required":true' || { docker logs studio; exit 1; }
+      - name: the compose file is valid
+        run: docker compose -f deployments/compose/docker-compose.yml --profile studio config --quiet

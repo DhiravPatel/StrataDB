@@ -46,8 +46,8 @@ function structure(value) {
   }
 }
 
-function jsonBody(value, original) {
-  const pre = h('pre', { class: 'viewer-text', tabindex: 0 });
+function jsonBody(column, value, original) {
+  const pre = h('pre', { class: 'viewer-text', tabindex: 0, role: 'group', 'aria-label': `Value of ${column}` });
   const show = text => { replace(pre, coloured(text)); };
   const bar = createToolbar({ label: 'JSON', groups: [[
     { icon: 'format', label: 'Format JSON data, with proper indentation', onClick: () => show(stringify(value, 2)) },
@@ -82,8 +82,8 @@ export function openViewer({ column, value, rect, onClosed }) {
   const none = value === undefined || value === null;
   const data = none ? null : structure(value);
   const text = valueText(value);
-  const main = none ? { el: h('p', { class: 'viewer-none', tabindex: 0 }, NOTHING[value === null ? 'null' : 'missing']), dispose() {} }
-    : data ? jsonBody(data, text) : textBody(column, value);
+  const main = none ? { el: h('p', { class: 'viewer-none', tabindex: 0, role: 'group', 'aria-label': `Value of ${column}` }, NOTHING[value === null ? 'null' : 'missing']), dispose() {} }
+    : data ? jsonBody(column, data, text) : textBody(column, value);
   const el = h('div', { class: ['value-viewer', data ? 'json' : ''], role: 'dialog', 'aria-label': `Value of ${column}` }, main.el,
     h('footer', { class: 'viewer-foot' },
       none ? null : copyButton(text),

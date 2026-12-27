@@ -13,6 +13,7 @@ import { objectDialog } from '../ui/object-dialog.js';
 import { toast } from '../ui/toast.js';
 import { createToggles } from '../ui/toggles.js';
 import { servers } from '../shell/servers.js';
+import { hasEvents, whyClosed } from '../schema.js';
 import { checkFilter } from '../explorer/filter.js';
 import { showHelp } from './help.js';
 import { place, runProcess } from './servers.js';
@@ -75,7 +76,7 @@ function startExport(name, table, sql, o) {
 /** The statement in three parts: before the filter, the filter, and after it. */
 function exportSql(table, v) {
   const filter = v.filter.trim();
-  return [`SELECT ${v.columns.split('\n').join(', ')}\nFROM ${table}${filter ? '\nWHERE ' : ''}`, filter, `\nORDER BY event_time${v.order === 'newest' ? ' DESC' : ''}\nLIMIT ${v.limit}`];
+  return [`SELECT ${v.columns.split('\n').join(', ')}\nFROM ${table}${filter ? '\nWHERE ' : ''}`, filter, `${v.order ? `\nORDER BY event_time${v.order === 'newest' ? ' DESC' : ''}` : ''}\nLIMIT ${v.limit}`];
 }
 
 /** format: () => the chosen format; the options are those of csv files. */
@@ -88,9 +89,9 @@ function exportTabs(table, columns, format) {
       { name: 'file', label: 'Filename', required: true, value: `${table}-${stamp()}`, maxlength: 200, validate: v => (/[\\/:]/.test(v) ? "'Filename' is a name without a directory: the browser decides where it is saved." : null) },
       { name: 'format', label: 'Format', type: 'select', value: 'csv', options: ['csv', 'json'], help: 'csv: one line per row. json: one object per line.' },
       { name: 'encoding', label: 'Encoding', type: 'static', value: 'UTF8' },
-      { name: 'order', label: 'Order', type: 'select', value: 'newest', options: [['newest', 'Newest first'], ['oldest', 'Oldest first']] },
+      ...(columns.includes('event_time') ? [{ name: 'order', label: 'Order', type: 'select', value: 'newest', options: [['newest', 'Newest first'], ['oldest', 'Oldest first']] }] : []),
       { name: 'limit', label: 'Row limit', type: 'number', required: true, value: 10000, min: 1, max: EXPORT_MAX_ROWS, step: 1, validate: v => (Number.isInteger(v) ? null : "'Row limit' must be a whole number.") },
-      { name: 'filter', label: 'Filter', type: 'textarea', rows: 2, placeholder: "severity = 'ERROR' AND service = 'auth'", help: 'A condition as in WHERE. Leave it empty to export all rows, up to the limit.' },
+      { name: 'filter', label: 'Filter', type: 'textarea', rows: 2, placeholder: columns.includes('severity') ? "severity = 'ERROR' AND service = 'auth'" : undefined, help: 'A condition as in WHERE. Leave it empty to export all rows, up to the limit.' },
     ] },
     { id: 'options', label: 'Options', fields: [
       { name: 'header', label: 'Header', type: 'switch', value: true, enabled, help: 'The first line has the names of the columns.' },
@@ -111,10 +112,11 @@ export async function exportDialog(name, table) {
   const { schema } = servers.data(name);
   const t = schema && schema.ok ? schema.v.tables.find(x => x.name === table) : null;
   if (!t) { toast('The columns of this table are not known. Refresh the server and try again.', 'warn'); return; }
+  if (t.enabled === false) { toast(whyClosed(t), 'warn'); return; }
   let format = 'csv';
   const v = await objectDialog({
     title: `Export data - table '${table}'`, help: () => showHelp('export'), saveText: 'OK', saveIcon: 'check', requireChange: false,
-    info: 'SELECT <columns> FROM <table> WHERE <filter> ORDER BY event_time LIMIT <row limit>\n\nRead in pages of 2,000 rows, as work of the class batch. The token needs the permission query.',
+    info: `SELECT <columns> FROM <table> WHERE <filter>${hasEvents(t) ? ' ORDER BY event_time' : ''} LIMIT <row limit>\n\nRead in pages of 2,000 rows, as work of the class batch. The token needs the permission query.`,
     tabs: exportTabs(table, t.columns.map(c => c.name), () => format), onSave: async values => { await checkFilter(name, ...exportSql(table, values)); return values; },
     onChange(name, value, form) {
       if (name !== 'format') return;

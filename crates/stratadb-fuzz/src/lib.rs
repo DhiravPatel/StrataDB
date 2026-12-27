@@ -178,7 +178,8 @@ fn query_engine() -> &'static (tempfile::TempDir, stratadb_storage::Engine) {
     })
 }
 
-/// Parse, plan and execute (with tight budgets) arbitrary query text.
+/// Parse, plan and execute (with tight budgets) arbitrary query text. An
+/// error message repeats only a short piece of it and points into it.
 pub fn fuzz_query(data: &[u8]) {
     let Ok(sql) = std::str::from_utf8(data) else {
         return;
@@ -191,7 +192,15 @@ pub fn fuzz_query(data: &[u8]) {
         max_memory_bytes: 8 << 20,
         ..Default::default()
     };
-    let _ = stratadb_query::execute(&e.snapshot(&tenant()), sql, &opts);
+    let Err(e) = stratadb_query::execute(&e.snapshot(&tenant()), sql, &opts) else {
+        return;
+    };
+    let m = e.to_string();
+    assert!(m.len() < 1_000, "a message of {} bytes", m.len());
+    if let Some(at) = m.strip_prefix("invalid_input: syntax error at offset ") {
+        let at = at.split(' ').next().and_then(|n| n.parse().ok());
+        assert!(at.is_some_and(|n| sql.is_char_boundary(n)), "{m}");
+    }
 }
 
 pub fn fuzz_json_event(data: &[u8]) {

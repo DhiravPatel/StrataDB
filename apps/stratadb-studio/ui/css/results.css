@@ -9,7 +9,8 @@
 .output-bar .input { width: 88px; height: 26px; }
 .output-bar .input[type="number"] { appearance: textfield; }
 .output-bar .input::-webkit-inner-spin-button { display: none; }
-.output-body { position: relative; flex: 1; min-height: 0; background: var(--bg); }
+/* Some rows stay in view: in a low panel, and at a large zoom, the panel scrolls instead. */
+.output-body { position: relative; flex: 1; min-height: calc(var(--grid-head-h) + 4 * var(--grid-row-h)); background: var(--bg); }
 .output-area { height: 100%; }
 .output-area > .state { height: 100%; background: var(--bg-empty); }
 

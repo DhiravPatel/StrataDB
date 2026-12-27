@@ -339,7 +339,8 @@ impl StrColumn {
     /// A dictionary-encoded column: `codes[i] == 0` is missing, `k` is
     /// `dict[k - 1]`. Fails on an out-of-range code.
     pub fn from_dict(dict: Vec<String>, codes: Vec<u32>) -> Result<Self> {
-        if codes.iter().max().is_some_and(|c| *c as usize > dict.len()) {
+        // A fold over values, not `max` over references: it is vectorized.
+        if codes.iter().fold(0, |m, c| m.max(*c)) as usize > dict.len() {
             return Err(Error::corruption("column", "dictionary code out of range"));
         }
         let missing = codes.iter().filter(|c| **c == 0).count();

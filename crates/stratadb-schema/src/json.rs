@@ -15,10 +15,12 @@
 //!   appears inside `attributes`, is rejected rather than silently resolved.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use stratadb_common::time::parse_rfc3339;
 use stratadb_common::{Error, Result, TenantId};
 
+use crate::budget::{map_heap, push_item, MemoryBudget, Meter, Refused, EVENT_SLOT};
 use crate::event::{Event, Severity};
 use crate::tape::{MapBuilder, Node, Tape};
 use crate::validate::{validate_event, Limits};
@@ -28,8 +30,8 @@ fn invalid(field: &str, why: impl std::fmt::Display) -> Error {
     Error::invalid_input(format!("field `{field}`: {why}"))
 }
 
-/// The value at `at` as a typed [`Value`], or `None` if it nests too deeply
-/// ([`limited`]). Integers that fit in i64 become `Int`; larger non-negative
+/// The value at `at` as a typed [`Value`], or `None` if it nests too deeply or
+/// there is no memory for it ([`limited`]). Integers that fit in i64 become `Int`; larger non-negative
 /// integers become `UInt`; other numbers `Float`.
 fn value_at(t: &mut Tape<'_>, at: usize, depth: usize, lim: &Limits) -> Option<Value> {
     if depth > lim.max_depth {
@@ -46,7 +48,8 @@ fn value_at(t: &mut Tape<'_>, at: usize, depth: usize, lim: &Limits) -> Option<V
         Node::Array(_) => {
             let (mut items, mut i, end) = (Vec::new(), at + 1, t.after(at));
             while i < end {
-                items.push(value_at(t, i, depth + 1, lim)?);
+                let v = value_at(t, i, depth + 1, lim)?;
+                push_item(&mut items, v, &t.meter).ok()?;
                 i = t.after(i);
             }
             Value::List(items)
@@ -67,6 +70,8 @@ fn map_at(
         return None;
     }
     let mut m = MapBuilder::new((end - k) / 2);
+    let expected = map_heap((end - k) / 2);
+    t.meter.add(expected).ok()?;
     // Keys of values nested too deeply, unless a repeat of the key replaced them.
     let mut failed = BTreeSet::new();
     while k < end {
@@ -76,17 +81,26 @@ fn map_at(
                 failed.remove(&key);
             }
             m.insert(key, v);
+        } else if t.meter.refused() {
+            return None;
         } else {
             failed.insert(key);
         }
         k = t.after(k + 1);
     }
-    failed.is_empty().then(|| m.finish())
+    let m = failed.is_empty().then(|| m.finish())?;
+    t.meter.sub(expected.saturating_sub(map_heap(m.len())));
+    Some(m)
 }
 
 /// The error for a `None` of [`value_at`] and [`map_at`].
-fn limited<T>(v: Option<T>, lim: &Limits) -> Result<T> {
-    v.ok_or_else(|| invalid("attributes", format!("nesting exceeds {}", lim.max_depth)))
+fn limited<T>(t: &Tape<'_>, v: Option<T>, lim: &Limits) -> Result<T> {
+    v.ok_or_else(|| {
+        if t.meter.refused() {
+            return Refused.into();
+        }
+        invalid("attributes", format!("nesting exceeds {}", lim.max_depth))
+    })
 }
 
 /// Position of the field given as `a` or `b`, which exclude each other.
@@ -125,7 +139,10 @@ fn opt_map(
 ) -> Result<BTreeMap<String, Value>> {
     match at.map(|at| (at, t.node(at))) {
         None | Some((_, Node::Null)) => Ok(BTreeMap::new()),
-        Some((at, Node::Object(_))) => limited(map_at(t, at, 1, lim), lim),
+        Some((at, Node::Object(_))) => {
+            let m = map_at(t, at, 1, lim);
+            limited(t, m, lim)
+        }
         Some(_) => Err(invalid(field, "must be an object")),
     }
 }
@@ -199,8 +216,32 @@ fn canonical_severity(s: &str) -> Option<Severity> {
 
 const RESERVED: &[&str] = &["ingest_time", "schema_version"];
 
+/// [`event_at`], counting what the event takes. `None` after the budget's
+/// refusal, which is reported once.
+fn next_event(
+    t: &mut Tape<'_>,
+    at: usize,
+    tenant: &TenantId,
+    ingest_time: i64,
+    lim: &Limits,
+) -> Option<Result<Event>> {
+    let before = t.meter.used();
+    let ev = t
+        .meter
+        .add(EVENT_SLOT)
+        .map_err(Error::from)
+        .and_then(|()| event_at(t, at, tenant, ingest_time, lim));
+    if ev.is_err() {
+        if t.meter.refused() {
+            return t.meter.take_refusal().map(Err);
+        }
+        t.meter.reset(before);
+    }
+    Some(ev)
+}
+
 /// Build a canonical event from the value at `at` and validate it.
-fn event_at(
+pub(crate) fn event_at(
     t: &mut Tape<'_>,
     at: usize,
     tenant: &TenantId,
@@ -251,7 +292,8 @@ fn event_at(
         }
     }
     if let Some(at) = alias(("body", f.body), ("message", f.message))? {
-        ev.body = Some(limited(value_at(t, at, 1, lim), lim)?);
+        let body = value_at(t, at, 1, lim);
+        ev.body = Some(limited(t, body, lim)?);
     }
     ev.trace_id = opt_id(t, "trace_id", f.trace_id)?;
     ev.span_id = opt_id(t, "span_id", f.span_id)?;
@@ -267,6 +309,7 @@ fn event_at(
     let mut other = f.other;
     other.sort_by(|a, b| t.str(a - 1).cmp(&t.str(b - 1)));
     let mut extra = MapBuilder::new(other.len());
+    t.meter.add(map_heap(other.len()))?;
     for (i, &at) in other.iter().enumerate() {
         if other
             .get(i + 1)
@@ -281,7 +324,8 @@ fn event_at(
         if ev.attributes.contains_key(&k) {
             return Err(invalid(&k, "present both at top level and in `attributes`"));
         }
-        extra.insert(k, limited(value_at(t, at, 1, lim), lim)?);
+        let v = value_at(t, at, 1, lim);
+        extra.insert(k, limited(t, v, lim)?);
     }
     let extra = extra.finish();
     if ev.attributes.is_empty() {
@@ -301,7 +345,7 @@ pub fn event_from_json(
     lim: &Limits,
 ) -> Result<Event> {
     let mut t = Tape::default();
-    t.push_json(v);
+    t.push_json(v)?;
     event_at(&mut t, 0, tenant, ingest_time, lim)
 }
 
@@ -330,10 +374,42 @@ pub fn events_from_ndjson<'a>(
     ingest_time: i64,
     lim: &'a Limits,
 ) -> impl Iterator<Item = Result<Event>> + 'a {
-    let mut t = Tape::default();
-    text.lines().filter(|l| !l.trim().is_empty()).map(move |l| {
-        parse(&mut t, l)?;
-        event_at(&mut t, 0, tenant, ingest_time, lim)
+    ndjson(text, tenant, ingest_time, lim, Rc::new(Meter::unlimited()))
+}
+
+/// [`events_from_ndjson`], its memory granted by `budget`. If that refuses, its
+/// error is the last item; the errors of records are of kind `InvalidInput`.
+pub fn events_from_ndjson_within<'a>(
+    text: &'a str,
+    tenant: &'a TenantId,
+    ingest_time: i64,
+    lim: &'a Limits,
+    budget: &'a mut dyn MemoryBudget,
+) -> impl Iterator<Item = Result<Event>> + 'a {
+    ndjson(text, tenant, ingest_time, lim, Meter::new(budget))
+}
+
+fn ndjson<'a>(
+    text: &'a str,
+    tenant: &'a TenantId,
+    ingest_time: i64,
+    lim: &'a Limits,
+    meter: Rc<Meter<'a>>,
+) -> impl Iterator<Item = Result<Event>> + 'a {
+    let mut t = Tape::new(&meter);
+    // All strings of the payload together are no longer than it.
+    let _ = t.meter.add(text.len());
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    std::iter::from_fn(move || {
+        if t.meter.refused() {
+            return t.meter.take_refusal().map(Err);
+        }
+        let parsed = parse(&mut t, lines.next()?);
+        match parsed {
+            Ok(()) => next_event(&mut t, 0, tenant, ingest_time, lim),
+            Err(_) if t.meter.refused() => t.meter.take_refusal().map(Err),
+            Err(e) => Some(Err(e)),
+        }
     })
 }
 
@@ -345,8 +421,33 @@ pub fn events_from_document<'a>(
     ingest_time: i64,
     lim: &'a Limits,
 ) -> Result<impl Iterator<Item = Result<Event>> + 'a> {
-    let mut t = Tape::default();
-    parse(&mut t, text)?;
+    document(text, tenant, ingest_time, lim, Rc::new(Meter::unlimited()))
+}
+
+/// [`events_from_document`], its memory granted by `budget`. If that refuses,
+/// its error is returned or, later, the last item.
+pub fn events_from_document_within<'a>(
+    text: &'a str,
+    tenant: &'a TenantId,
+    ingest_time: i64,
+    lim: &'a Limits,
+    budget: &'a mut dyn MemoryBudget,
+) -> Result<impl Iterator<Item = Result<Event>> + 'a> {
+    document(text, tenant, ingest_time, lim, Meter::new(budget))
+}
+
+fn document<'a>(
+    text: &'a str,
+    tenant: &'a TenantId,
+    ingest_time: i64,
+    lim: &'a Limits,
+    meter: Rc<Meter<'a>>,
+) -> Result<impl Iterator<Item = Result<Event>> + 'a> {
+    let mut t = Tape::new(&meter);
+    let _ = t.meter.add(text.len());
+    if let Err(e) = parse(&mut t, text) {
+        return Err(t.meter.take_refusal().unwrap_or(e));
+    }
     // From the first to the end of the last record.
     let (mut at, end) = match t.node(0) {
         Node::Array(_) => (1, t.after(0)),
@@ -354,11 +455,12 @@ pub fn events_from_document<'a>(
         _ => return Err(Error::invalid_input("expected a JSON object or array")),
     };
     Ok(std::iter::from_fn(move || {
-        (at < end).then(|| {
-            let ev = event_at(&mut t, at, tenant, ingest_time, lim);
-            at = t.after(at);
-            ev
-        })
+        if at >= end || t.meter.refused() {
+            return None;
+        }
+        let ev = next_event(&mut t, at, tenant, ingest_time, lim);
+        at = t.after(at);
+        ev
     }))
 }
 

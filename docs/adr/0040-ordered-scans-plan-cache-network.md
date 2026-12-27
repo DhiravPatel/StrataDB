@@ -85,3 +85,24 @@
   - a block cache and result cache (16-002/003);
   - `SO_REUSEPORT` listeners (06-008);
   - a columnar wire protocol (06-001).
+
+## Update 2026-12-26: plans are keyed by tokens; what an estimate covers
+- **Key.** The plan cache maps the query's tokens (`stratadb_query::PlanKey`),
+  not its text, to the plan. The lexer already runs for the fingerprint, so
+  the key costs one more pass over its tokens.
+  - White space, comments and the case of reserved words and function names
+    are not part of it. Everything else is, by type: a string, a number and a
+    quoted name are never equal, and the case of a name stays, since that of
+    an output alias is visible in the result.
+  - The key is compared whole, not only its hash.
+  - Plans are still shared across tenants, for the same reason as before.
+  - A plan taken from the cache carries the text of the request, not of the
+    query it was made for: pagination cursors stay bound to their query text.
+- **`est_rows`** is what the query is expected to scan: rows of segments and
+  memtable windows that are neither ruled out nor answered from metadata. A
+  plain `count(*)` is estimated at 0 rows (and classified by that), so its
+  q-error is 1 and no longer the size of the table. Rows counted from metadata
+  are part of `est_rows_matched`, as they are of `rows_matched`.
+- **Actual rows** include those a cached partial stood for
+  (`rows_from_cache`). `EXPLAIN` runs nothing and has no q-error. Early stops
+  still show as a high one: work avoided.

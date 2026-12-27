@@ -163,6 +163,8 @@ pub struct QueryResult {
     /// Missing values are absent from the row objects; null is `Value::Null`.
     pub rows: Vec<Map<String, Value>>,
     pub explain: Option<String>,
+    /// What the query cost, as the server reports it (`rows_scanned`,
+    /// `rows_materialized`, `q_error`, ...): `docs/api/http.md`.
     pub stats: Value,
     /// Cursor for the next page of a paginated query; `None` on the last page
     /// and for unpaginated queries.

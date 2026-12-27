@@ -15,6 +15,7 @@ ahash.workspace = true
 memchr.workspace = true
 
 [dev-dependencies]
+stratadb-crypto.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 

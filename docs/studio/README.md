@@ -31,6 +31,9 @@ strata-studio serve                             # http://127.0.0.1:7171/
 You can also add servers in the UI: **Object › Register › Server...**, or Add
 New Server on the Welcome page.
 
+To run it as a service, with systemd or in a container, see
+[Deployment](../operations/deployment.md#stratastudio).
+
 There is no command to edit a server. Change it in the UI, or remove it and
 add it again, which reads the token again. Use the commands while the studio
 is stopped: it reads the registry only when it starts.
@@ -104,7 +107,9 @@ keeps its place there and is disabled; its tooltip says why.
     Shortcuts, About StrataStudio.
 - **Object Explorer:** Servers › *server* › Databases › default › Tables ›
   `logs` | `system.query_log` › Columns, Attribute Keys and Resource
-  Attribute Keys. Below a server are also Login Roles (the tenant and the
+  Attribute Keys. The other [system tables](../query-language/system-tables.md)
+  have only Columns; one that the token may not read says which permission it
+  needs, and its columns can still be seen. Below a server are also Login Roles (the tenant and the
   permissions of the token), Retention, Backups, Query Log and
   Administration.
   - Expanding a server connects it and loads its objects.
@@ -119,7 +124,11 @@ keeps its place there and is disabled; its tooltip says why.
   puts them back.
 - **Dashboard:** the Welcome page, or for a connected server
   - **Activity:** graphs of sessions, queries, events, rows, block I/O and
-    latencies;
+    latencies. Queries per second has a line for all queries that ended, and
+    one each for those among them that ended badly: Errors (invalid
+    queries, timeouts, and queries that a failure or an overload of the server
+    stopped), Refused (over a limit: rows, memory or query slots) and Cancelled. The tooltips of the legend say the
+    same. All of it counts the whole server, not one tenant;
   - **State:** sessions (the tenant's queries, which can be cancelled), work
     classes and snapshots;
   - **Configuration:** the settings that the server reports;
@@ -247,11 +256,23 @@ tls_verify = true
 cargo build -p stratadb-studio
 cargo test -p stratadb-studio          # unit tests + tests/studio.rs (real in-process server)
 cargo clippy -p stratadb-studio --all-targets -- -D warnings
+
+# The interface in a headless Chrome, Chromium or Edge (skipped without one).
+cargo build -p stratadb-server -p stratadb-studio
+scripts/studio_ui_test.py                              # all tests; --list: their names
+scripts/studio_ui_test.py paging --ui-dir apps/stratadb-studio/ui    # one, with the files as they are now
 ```
 
+The browser tests need Python 3.12 and nothing else (ADR-0075). They start
+their own server and studios on free ports, with generated data in a temporary
+directory, and use none of your browser's profiles. A failure saves pictures of
+the pages and the logs of the programs outside the source tree, and says where.
+A new screen belongs in `screens()` in `scripts/studio_ui/tests.py`, which the
+checks of names, focus, contrast and layout go through.
+
 The UI lives in `apps/stratadb-studio/ui/` and is embedded at compile time,
-so rebuild after editing it. Every file there must also be listed in
-`src/web.rs` (`ASSETS`): a test compares the list with the directory, and
+so rebuild after editing it (or use `--ui-dir`, as above). Every file there
+must also be listed in `src/web.rs` (`ASSETS`): a test compares the list with the directory, and
 fails if a module, stylesheet or page refers to a file that is not embedded.
 The fonts in `ui/fonts/` (Roboto, Source Code Pro) are third-party files
 under the licences next to them; everything else, icons included, is our own.

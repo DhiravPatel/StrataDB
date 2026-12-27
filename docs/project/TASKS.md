@@ -27,8 +27,8 @@ Legend: ✅ done (tested) · ▶ next · ☐ pending. IDs follow spec §35.
 12. ✅ **H-011** fuzz targets (WAL parser, segment reader, manifest, query parser).
 13. ✅ Disk high-watermark admission control (spec §28.4).
 14. ☐ Parquet evaluation per ADR-0001.
-15. ✅ **H-003** TLS. ✅ token hot-reload; ✅ per-tenant ingest rate, storage and query-memory quotas (☐ CPU and I/O quotas, SYS-01-023).
-16. ✅ **H-004** audit log.
+15. ✅ **H-003** TLS. ✅ certificate reload (ADR-0068); ✅ token hot-reload; ✅ per-tenant ingest rate, storage and query-memory quotas (☐ CPU and I/O quotas, SYS-01-023).
+16. ✅ **H-004** audit log. ✅ rotation and repair (ADR-0069).
 17. ✅ OpenAPI document; ☐ SDK generation from it.
 
 ## Performance engineering (spec Parts IV–IX, ADR-0026)
@@ -51,7 +51,7 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
   (SYS-18-001/005).
 - ✅ **P0-9** Release declaration (SYS-38-001/002) and CI perf smoke.
 - ☐ **P0-10** Sustained-ingest mode (≥ 3 compaction cycles, sustained/first-5-min ratio; SYS-01-004/005).
-- ☐ **P0-11** fio/STREAM baselines in manifests (SYS-01-008); startup-vs-part-count benchmark (SYS-01-013).
+- ☐ **P0-11** fio/STREAM baselines in manifests (SYS-01-008); report on startup against part count with `strata-bench startup` (SYS-01-013).
 - ☐ **P0-12** Dedicated HW-REF-1 runner + CI gate (SYS-01-002, SYS-19-006). Owner action.
 
 ### Phase 10: P1 + A0 (done, except the ☐ items)
@@ -76,8 +76,8 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
    - the pacing stops when foreground work waits for the manifest lock,
      or at close;
    - `stats()` no longer waits for the manifest lock.
-   ☐ CPU and read budgets for compaction (SYS-01-021);
-   `sync_file_range` (SYS-04-021).
+   ◐ CPU and read budgets for compaction (SYS-01-021 PARTIAL, ADR-0071): off by
+   default. ☐ `sync_file_range` (SYS-04-021).
    ✅ **P1-3d** Per-device I/O latency (SYS-04-023, ADR-0061):
    - read, write and flush histograms per device:
      `strata_io_latency_seconds{device,op}`;
@@ -130,7 +130,7 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
      PSI) the caches drop to the minimum, and regrow in ⅛ steps after 3
      calm seconds.
    Report 2026-12-05-elastic-cache-pool.
-   ☐ Spill (SYS-05-019..022, phase 12); evictable index filters;
+   ◐ Spill (SYS-05-019..022 PARTIAL, ADR-0066). ☐ Evictable index filters;
    accounting for the control region; flush-buffer reservations; PSI
    `poll()` triggers (SYS-02-030).
 9. ✅ **P1-7** Columnar WAL payload (ADR-0031):
@@ -241,8 +241,9 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
         retained-bytes metrics and a warning (17-005 PARTIAL);
       - snapshot cost flat at about 0.25 µs, against linear before (17-003
         PARTIAL).
+      - a `system.snapshots` SQL table (17-005 IMPLEMENTED, ADR-0067).
       ☐ Persistent maps for huge single-tenant lists; a publish-rate
-      benchmark; a `system.snapshots` SQL table.
+      benchmark.
 
 ### Phase 12: P3 (in order)
 1. ✅ **P3-1** Ordered `ORDER BY event_time LIMIT` scans with early stop
@@ -301,13 +302,18 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
        within 1% relative error; deterministic merges; estimates flagged
        (ADR-0056).
 
+     - ✅ `approx_top_k(x, k)`: Space-Saving counters with stated errors
+       (ADR-0065).
+
+     - ✅ `count(DISTINCT x)`, exact; with `GROUP BY` it can continue on disk
+       (ADR-0064, ADR-0066).
+
      Open:
      - recheck the 0.91–0.99× on the vectorized filter query (ADR-0053) on
        an idle machine;
-     - `topK` / heavy hitters; one shared state for several quantiles of
-       one column;
+     - one shared state for several quantiles of one column;
      - `uniq*` spellings;
-     - exact `count(DISTINCT x)` with spilling (Q-WEB-004).
+     - weighted top-k; the set of one group larger than memory (Q-WEB-004).
    - ✅ Per-segment column statistics: pruning on every column
      (ARCH-08-007) and segment skipping against the top-k bound for any
      column key (14-003 IMPLEMENTED, ADR-0048).
@@ -338,30 +344,72 @@ Requirement-level status: PERF_INVENTORY.md (generated; `scripts/spec_inventory.
     workspaces, object dialogs, a new Query Tool (scripts, completion, Explain
     diagram, Graph Visualiser, exact numbers), preferences with a shortcut editor,
     three themes, embedded fonts. A saved token stays with its server.
-    ☐ Automated UI tests (needs a decision on a JavaScript toolchain, ADR-0041).
-    ☐ Firefox and Safari, Windows and Linux, a screen reader, touch, zoom of 200 %,
-    TLS servers through the UI.
-    ☐ An image or unit for `strata-studio`.
+    ✅ Automated UI tests, without a JavaScript toolchain (ADR-0075).
+    ☐ Firefox and Safari, Windows and Linux, a screen reader, touch,
+    TLS servers through the UI; contrast of icons and field borders (WCAG 1.4.11).
+    ✅ A unit, an image and a compose service for `strata-studio`: written, not run.
+17. ✅ **Work of 2026-12-27** on the engine and the server:
+    - StrataQL: `HAVING`, `DISTINCT`, `BETWEEN`, grouping by alias or position, error
+      messages (ADR-0074); system tables (ADR-0067);
+    - spilling for `GROUP BY` and `ORDER BY`, off by default (ADR-0066; SYS-05-019 to
+      022 and 14-005 PARTIAL);
+    - chunk loops for filters, group keys and aggregates (ADRs 0037, 0038, 0052, 0063);
+    - planning in time proportional to the query, plans keyed by tokens (ADR-0040);
+    - limits per client and certificate reload (ADR-0068); audit log rotation
+      (ADR-0069); a new data key for old files (ADR-0070); ingest memory and fair
+      idempotency keys (ADR-0073);
+    - background work in bounded steps (ADR-0071); quick start (ADR-0072).
+18. ☐ **Benchmark** the work of 2026-12-27 with clock times on a quiet machine; so far
+    there are instruction counts only. Spilling first: it stays off until then.
 
 ### Open from the reviews of 2026-12-26
-- ☐ Tie the OTLP copy limit (`MAX_SHARED_EVENTS`) to the memory budget, or share
-  resource fields between records.
-- ☐ Parquet import: map JSON columns through the tape instead of `serde_json::Value`.
-- ☐ Audit log: rotation, repair of a torn last line; login limits per client.
-- ☐ A connection limit per client; configurable HTTP timeouts.
-- ☐ End a retention pass early for a due flush; account the memory of index builders.
-- ☐ Duplicate conditions in a filter: a hash set instead of comparing all pairs.
-- ☐ Simulate power loss while a flush or merge overlaps with writers.
-- ☐ Refuse a backup destination that is a symlink before copying.
-- ☐ `keys rotate-dek` for the query log.
+- ✅ OTLP copies tied to the memory budget; Parquet import through the tape (ADR-0073).
+- ✅ Audit log: rotation, repair of a torn last line (ADR-0069).
+- ✅ Limits per client for logins and connections; HTTP timeouts as settings (ADR-0068).
+- ✅ A retention pass ends early for a due flush; index builders accounted (ADR-0071).
+- ✅ Duplicate conditions in a filter found through an index of expressions.
+- ✅ Power loss while flushes, merges, retention and backups overlap with writers
+  (`storage/tests/power_cut.rs`).
+- ✅ Backup destinations that are links refused before copying; `keys rotate-dek` for
+  the query log (ADR-0070).
+- ✅ `rows_materialized` in the query stats and `system.query_log`.
+- ✅ `fuzz/Cargo.lock` regenerated.
 - ☐ Tests for the memory reservation of the top-k stage, and a cost guard for
   queries over memtables filled by small batches.
-- ☐ `rows_materialized` in the query stats JSON and `system.query_log`.
-- ☐ Regenerate `fuzz/Cargo.lock`.
+
+### Open from the reviews of 2026-12-27
+**Storage**
+- ☐ A merge that streams, or a flush thread of its own; then a second size level and a
+  manifest of deltas (ADR-0071).
+- ☐ Rewrite an oversized segment into several outputs; skip a damaged segment in its
+  own tenant's merges.
+- ☐ Keep the idempotency keys of segments that retention drops whole (needs a change of
+  the manifest format).
+- ☐ Simulate a failed fsync followed by a restart and a power loss.
+- ☐ Start-up on Linux and with a cold cache.
+- ☐ Decide whether an existing empty directory stays allowed as a backup or restore
+  destination (ADR-0010 promises it).
+
+**Queries**
+- ☐ Spilling: larger blocks or shorter block lists for small limits; more than one
+  thread for reading back; kill a server in the middle of a spilling query.
+- ☐ Merge the partial group tables of workers in parallel; no key buffer for two or
+  more keys that are not all codes; one read of the key per column cache hit.
+- ☐ `SELECT DISTINCT … LIMIT k` that stops after `k` groups; places in errors found
+  after parsing.
+- ☐ Check cancellation inside the merge of one large set.
+- ☐ A cheaper matcher for `LIKE` patterns that mix `%` and `_`.
+
+**Server and CI**
+- ☐ Limit request bodies in transit by memory, not only by `max_connections`.
+- ☐ `cargo audit` for `fuzz/Cargo.lock`; fail in CI, not skip, when Go, Python or the
+  interop modules are missing.
+- ☐ Fuzz the changed decoders with libFuzzer (long varints, short strings, tagged
+  floats).
+- ☐ Run the units, the images and the compose file once.
 
 ### Other open items
-- ☐ Query 08: cheaper validation of raw group keys (UTF-8 checks dominate), and
-  ranking without a `Vec` per group.
+- ☐ Query 08: cheaper validation of raw group keys (UTF-8 checks dominate).
 - ☐ `oom_score_adj` (SYS-02-034).
 - ☐ OTLP interop with an OpenTelemetry Collector binary; serve traffic from the
   Docker image, the compose file and the systemd unit once.
